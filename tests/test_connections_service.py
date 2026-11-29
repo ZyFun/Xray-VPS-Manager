@@ -16,7 +16,7 @@ from tests.test_client_characterization import (
 from tests.test_client_command_read import script_caddy
 from tests.test_client_manager_lock import lock_is_free
 from tests.test_connection_menu_characterization import script_menu_processes
-from xray_vps_manager.caddy import model as caddy_model, sites as caddy_sites
+from xray_vps_manager.caddy import model as caddy_model, service as caddy_service, sites as caddy_sites
 from xray_vps_manager.clients import connections, connections_service, links, repository
 from xray_vps_manager.core import fs, locks
 from xray_vps_manager.core.errors import ValidationError
@@ -1328,8 +1328,39 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
             self.assertEqual(selector, ["cascade-new"])
             box.assert_restarted(times=1)
 
+    def test_retry_with_caddy_completes_pending_package_setup_before_connection_write(self):
+        with Sandbox() as box, running_xray(box):
+            self.start(box)
+            pending = box.paths.caddy_apt_pending
+            pending.parent.mkdir(parents=True)
+            pending.write_text("fixture package identity\n")
+            before = state(box)
+            command = ("bash", caddy_service.PACKAGE_INSTALLER, "package-recover")
+            box.processes.script({command: box.processes.result(1, stderr="pin write rejected")})
+
+            rejected = box.run_cli("client", *TROJAN)
+
+            self.assertNotEqual(rejected.exit_code, 0)
+            self.assertIn("Не удалось завершить закрепление", rejected.stderr)
+            self.assertEqual(state(box), before)
+            self.assertTrue(pending.exists())
+
+            def recover(*args, **kwargs):
+                self.assertEqual(state(box), before)
+                pending.unlink()
+                return box.processes.ok()
+
+            box.processes.script({command: recover})
+            result = box.run_cli("client", *TROJAN)
+
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertFalse(pending.exists())
+            self.assertIn("trojan-tls", repository.load_db()["connections"])
+            self.assertFalse(any(call[2:3] in (("package-download",), ("package-install-staged",))
+                                 for call in box.processes.calls))
+
     def test_first_caddy_install_waits_for_xray_and_starts_with_checked_site(self):
-        for failure in ("xray", "reload", None):
+        for failure in ("xray", "concurrent_install", "reload", None):
             with self.subTest(failure=failure), Sandbox() as box, running_xray(box):
                 self.start(box)
                 box.processes.executables.pop("caddy")
@@ -1348,13 +1379,14 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                     events.append("validate site")
                     return box.processes.ok()
 
-                def apt(call, **kwargs):
-                    if call[1:] == ["download", "caddy"]:
-                        archive = kwargs["cwd"] / "caddy_1.2.3_linux.deb"
+                def package_installer(call, **kwargs):
+                    self.assertEqual(Path(call[1]).name, "install-caddy-download-proxy.sh")
+                    if call[2] == "package-download":
+                        archive = Path(call[3]) / "caddy_fixture_linux.deb"
                         archive.write_bytes(b"fixture package")
                         archive_paths.append(archive)
                         return box.processes.ok()
-                    self.assertEqual(call[1:], ["install", "-y", str(archive_paths[0])])
+                    self.assertEqual(call[2:], ["package-install-staged", str(archive_paths[0])])
                     self.assertEqual(kwargs["env"]["SYSTEMD_OFFLINE"], "1")
                     self.assertIsNotNone(repository.load_db()["connections"].get("trojan-tls"))
                     box.assert_restarted(times=1)
@@ -1363,6 +1395,10 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                     box.paths.caddyfile.write_text(packaged_caddyfile)
                     box.processes.executables["caddy"] = "/usr/bin/caddy"
                     unit["enabled"] = True
+                    if failure == "concurrent_install":
+                        unit["active"] = True
+                        events.append("parallel install")
+                        return box.processes.result(75, stderr="Caddy appeared during installation")
                     events.append("install package")
                     return box.processes.ok()
 
@@ -1418,11 +1454,10 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                     events.append("disable Caddy")
                     return box.processes.ok()
 
-                box.processes.script_program("apt-get", apt)
+                box.processes.script_program("bash", package_installer)
                 box.processes.script_program("dpkg-deb", extract)
                 candidate = box.paths.config.with_suffix(".json.tmp")
                 box.processes.script({
-                    "apt-get update": box.processes.ok(),
                     (box.paths.xray_bin, "run", "-test", "-format", "json", "-config", candidate): validate_xray,
                     ("caddy", "validate", "--config", box.paths.caddyfile): validate_installed_caddy,
                     CADDY_BEFORE_INSTALL: show_before_install,
@@ -1441,6 +1476,17 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                                      "start Caddy"])
                     self.assertIn(RELOAD, box.processes.calls)
                     self.assertEqual(unit, {"active": True, "enabled": True})
+                elif failure == "concurrent_install":
+                    self.assertEqual(result.exit_code, 1, result.stderr)
+                    self.assertIn("Caddy was installed by another operation", result.stderr)
+                    expected.extend(["read initial activation", "parallel install"])
+                    self.assertEqual(unit, {"active": True, "enabled": True})
+                    self.assertNotIn(("systemctl", "daemon-reload"), box.processes.calls)
+                    self.assertFalse(site.exists())
+                    files, rows = state(box)
+                    self.assertEqual(files.pop(box.paths.caddyfile), packaged_caddyfile.encode())
+                    self.assertEqual((files, rows), before)
+                    box.assert_restarted(times=2)
                 elif failure == "reload":
                     self.assertEqual(result.exit_code, 1, result.stderr)
                     self.assertIn("Caddy rejected reload", result.stderr)

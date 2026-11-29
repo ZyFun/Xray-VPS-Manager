@@ -306,9 +306,16 @@ client upload   -> api.example.com -> основной Caddy/Xray
 client download -> cdn.example.com -> второй Caddy -> https://api.example.com -> основной Caddy/Xray
 ```
 
-На втором сервере не нужен Xray, `xray-menu`, `manager.db`, Telegram bot или клиенты. Для такого сценария есть отдельный установщик:
+На втором сервере не нужен Xray, `xray-menu`, `manager.db`, Telegram bot или клиенты. Скопируй отдельный установщик и меню из корня checkout или распакованного архива.
 
 ```bash
+scp install-caddy-download-proxy.sh caddy-menu root@SERVER_HOST:/root/
+```
+
+Запусти установщик на целевом сервере.
+
+```bash
+cd /root
 bash install-caddy-download-proxy.sh
 ```
 
@@ -317,6 +324,8 @@ bash install-caddy-download-proxy.sh
 ```bash
 caddy-menu
 ```
+
+При отсутствии Caddy устанавливается закреплённый пакет из официального Caddy Stable. Установленная версия сохраняется. [Обновление Caddy](updates.md#обновление-caddy)
 
 В меню можно установить/проверить Caddy, открыть интерактивную настройку `DOWNLOAD_DOMAIN -> UPSTREAM_DOMAIN`, показать текущий Caddy config, вывести готовый JSON для `downloadSettings`, проверить DNS/TLS/proxy, сделать `validate + reload` и посмотреть статус/логи Caddy.
 

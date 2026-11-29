@@ -8,5 +8,8 @@ readme = "README.md"
 [project.scripts]
 xray-vps-manager = "xray_vps_manager.cli:main"
 
+[tool.setuptools.package-data]
+"xray_vps_manager.caddy" = ["install-caddy-download-proxy.sh"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
