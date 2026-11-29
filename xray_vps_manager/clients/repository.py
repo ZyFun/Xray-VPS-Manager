@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,14 +61,23 @@ def get_client(conn, name):
     return _normalize_client(entry) if entry is not None else None
 
 
-def client_exists_in_sqlite(name: str) -> bool:
-    """Проверить наличие клиента перед изменением без запуска миграций SQLite."""
+@contextmanager
+def _read_without_migrations(*, read_only: bool):
+    db_path = paths().manager_db
     with database.report_errors(message="SQLite clients cannot be read"), \
-            closing(database.open_database(paths().manager_db, initialize=False)) as conn:
+            closing(database.connect(db_path, read_only=read_only)) as conn, database.transaction(conn):
+        database.initialized_schema_version(conn, db_path)
         try:
             schema.pending_migrations(conn)
         except RuntimeError as exc:
             raise StateError(str(exc)) from exc
+        yield conn
+
+
+def client_exists_in_sqlite(name: str) -> bool:
+    """Проверить наличие клиента перед изменением без запуска миграций SQLite."""
+    # Режим rw позволяет SQLite откатить незавершённую транзакцию из rollback-журнала.
+    with _read_without_migrations(read_only=False) as conn:
         return sqlite_clients.client_exists(conn, name)
 
 
@@ -242,6 +251,20 @@ def load_db_sql(
         raise
     except Exception as exc:
         raise SQLiteReadUnavailable(f"SQLite clients cannot be read: {exc}") from exc
+
+
+def load_connection_snapshot() -> dict[str, Any]:
+    """Прочитать метаданные подключений до принятия решения о записи."""
+    try:
+        with _read_without_migrations(read_only=True) as conn:
+            return {"connections": list_connections(conn)}
+    except StateError as exc:
+        if not database.is_readonly_rollback(exc.__cause__):
+            raise
+        raise StateError(
+            "SQLite не может прочитать manager.db до отката незавершённой транзакции.",
+            hint="Выполни xray-vps-manager sqlite migrate, затем повтори обновление Trojan-подключения.",
+        ) from exc
 
 
 def load_db_from_sqlite(connection) -> dict[str, Any]:

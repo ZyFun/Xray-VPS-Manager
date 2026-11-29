@@ -311,6 +311,64 @@ class CaddyConfigTests(unittest.TestCase):
         self.assertEqual(item.upstream_transport, "http")
         self.assertEqual(item.match_path, "/trojan-private")
 
+    def test_parse_site_config_reads_active_tls_protocols_of_selected_site(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vpn.example.com.caddy"
+            path.write_text(
+                "(common_headers) {\n"
+                "    header X-Demo demo\n"
+                "}\n"
+                "vpn.example.com {\n"
+                "    tls /cert.pem /key.pem { # custom certificate\n"
+                "        # protocols tls1.2 tls1.2\n"
+                "        protocols tls1.3 # maximum uses the Caddy default\n"
+                "    }\n"
+                "    handle /brace {\n"
+                "        respond \"{\" 200\n"
+                "    }\n"
+                "}\n"
+                "other.example.com {\n"
+                "    tls {\n"
+                "        protocols tls1.2 tls1.2\n"
+                "    }\n"
+                "}\n"
+            )
+
+            item = sites.parse_site_config(path)
+
+        self.assertEqual((item.tls_min_version, item.tls_max_version), ("tls1.3", "tls1.3"))
+
+    def test_site_tls_versions_returns_default_for_requested_site_with_quoted_brace(self) -> None:
+        text = (
+            "vpn.example.com:8443 {\n"
+            "    tls {\n"
+            "        protocols tls1.3 tls1.3\n"
+            "    }\n"
+            "}\n"
+            "vpn.example.com {\n"
+            "    respond \"{\" 200\n"
+            "}\n"
+        )
+
+        self.assertEqual(model.site_tls_versions(text, host="vpn.example.com"), ("default", "default"))
+        self.assertEqual(model.site_tls_versions(text, host="vpn.example.com", public_port=8443),
+                         ("tls1.3", "tls1.3"))
+        with_import = text.replace("    respond", "    import tls_profile\n    respond", 1)
+        self.assertIsNone(model.site_tls_versions(with_import, host="vpn.example.com"))
+
+    def test_set_address_tls_versions_preserves_certificate_arguments_and_crlf(self) -> None:
+        before = "vpn.example.com {\r\n    tls /cert.pem /key.pem # certificate\r\n    respond \"site\" 200\r\n}\r\n"
+        expected = before.replace(
+            "    tls /cert.pem /key.pem # certificate\r\n",
+            "    tls /cert.pem /key.pem { # certificate\r\n        protocols tls1.3 tls1.3\r\n    }\r\n",
+        )
+
+        updated = model.set_address_tls_versions_in_text(before, "vpn.example.com", 443, "tls1.3", "tls1.3")
+
+        self.assertEqual(updated, expected)
+        reset = model.set_address_tls_versions_in_text(updated, "vpn.example.com", 443, "default", "default")
+        self.assertEqual(reset, expected.replace("        protocols tls1.3 tls1.3\r\n", ""))
+
     def test_parse_site_config_normalizes_xhttp_wildcard_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "files.example.com.caddy"

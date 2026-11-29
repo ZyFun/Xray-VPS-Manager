@@ -28,6 +28,7 @@ class ConnectionChange[T]:
     backup: Path | None = None
     site: Path | None = None
     link_error: str | None = None
+    changed: bool = True
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class _Edit[T]:
     caddy_site: caddy_service.SiteCandidate | None = None
     install_caddy: bool = False
     env_tag: str = ""
+    changed: bool = True
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ def _retire_connection_traffic(conn, config, previous, result, owner):
 def _prepare_edit(edit, config, db, *, preview=False):
     try:
         change = edit(config, db)
-        if preview:
+        if preview or not change.changed:
             return change, None
         env = _values_for_connection(config, db, change.env_tag) if change.env_tag else None
         routes.ensure_all_client_route_config(config, db)
@@ -120,7 +122,7 @@ def _prepare_edit(edit, config, db, *, preview=False):
 
 
 def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, precheck_caddy=False,
-            new_inbound_port: _NewInboundPort | None = None):
+            new_inbound_port: _NewInboundPort | None = None, load_preview_db=None):
     with manager_lock(purpose=purpose), ExitStack() as guards:
         config = service.load_working_config()
         if new_inbound_port is not None:
@@ -131,9 +133,11 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
         parser_locked = False
         if precheck_caddy or retires_traffic:
             # Проверка Caddy и ожидание парсера проходят до пишущей транзакции.
-            preview_db = repository.load_db_sql()
+            preview_db = (load_preview_db or repository.load_db_sql)()
             client_names = set(preview_db["clients"]) if retires_traffic else set()
             preview, _ = _prepare_edit(edit, deepcopy(config), preview_db, preview=True)
+            if not preview.changed:
+                return ConnectionChange(preview.result, changed=False)
             if retires_traffic and client_names.intersection(preview.deletions.clients):
                 guards.enter_context(activity_lock(purpose=purpose))
                 parser_locked = True
@@ -141,8 +145,10 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                 if preview.install_caddy and not caddy_service.binary_available():
                     directory = guards.enter_context(TemporaryDirectory(prefix="xray-caddy-package-"))
                     caddy_package = caddy_service.stage_caddy_package(Path(directory))
-                preview.caddy_site.validate(binary=caddy_package.binary if caddy_package else "caddy")
                 validated_site = preview.caddy_site
+                validated_site.validate(binary=caddy_package.binary if caddy_package else "caddy")
+                if validated_site.source is not None:
+                    validated_site.source.require_current()
 
         undo = None
         applied = None
@@ -171,6 +177,8 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                 db = repository.load_db_from_sqlite(conn)
                 previous = deepcopy(db)
                 change, env = _prepare_edit(edit, config, db)
+                if not change.changed:
+                    return ConnectionChange(change.result, changed=False)
                 if change.caddy_site != validated_site:
                     raise ConflictError("Connection settings changed after Caddy validation. Reload them and retry.")
                 if retires_traffic:
@@ -472,24 +480,69 @@ def _update_reality(purpose: str, tag: str, *, port: int | None = None, sni: str
         return ConnectionChange(result, applied.backup if applied else None, link_error=link_error)
 
 
-def update_trojan_connection(identifier, **options):
+def update_trojan_connection(identifier, *, expected_connection: dict | None = None, **options):
     # Повторное построение плана использует ту же проверку для того же адреса.
     port_in_use = cache(process.tcp_port_in_use)
+    build_tls_site = cache(caddy_service.site_tls_candidate)
+    check_tls_min = options.get("tls_min_version") is not None
+    check_tls_max = options.get("tls_max_version") is not None
+
+    def site_tls_matches(result):
+        if not result.caddy_enabled or not (check_tls_min or check_tls_max):
+            return True
+        try:
+            site_tls_min, site_tls_max = caddy_sites.read_site_tls_versions(result.public_host, result.public_port)
+        except FileNotFoundError:
+            return False
+        return (
+            (not check_tls_min or result.tls_min_version == site_tls_min)
+            and (not check_tls_max or result.tls_max_version == site_tls_max)
+        )
 
     def edit(config, db):
-        result = connections.update_trojan_connection(config, db, identifier, **options)
-        if result.caddy_enabled and result.public_host != result.previous_public_host:
-            caddy_sites.require_site_config_absent(result.public_host)
+        if expected_connection is not None and connections.connection_snapshot(config, db, identifier) != expected_connection:
+            raise ConflictError("Подключение изменилось. Выбери его заново.")
+        result = connections.update_trojan_connection(config, db, identifier, allow_existing_public_port=True, **options)
+        same_non_tls_parameters = (
+            result.public_host == result.previous_public_host.strip().lower()
+            and result.public_port == result.previous_public_port
+            and result.local_port == result.previous_local_port
+            and result.ws_path == result.previous_ws_path
+            and result.fingerprint == result.previous_fingerprint
+        )
+        if (
+            same_non_tls_parameters
+            and result.tls_min_version == result.previous_tls_min_version.strip().lower()
+            and result.tls_max_version == result.previous_tls_max_version.strip().lower()
+            and site_tls_matches(result)
+        ):
+            return _Edit(result, changed=False)
+        if result.caddy_enabled:
+            connections.validate_managed_caddy_public_port(result.public_port)
+            if result.public_host != result.previous_public_host:
+                caddy_sites.require_site_config_absent(result.public_host)
         if result.local_port != result.previous_local_port:
             inbound = xray.find_inbound_by_tag(config, result.tag)
             if port_in_use(result.local_port, str(inbound.get("listen") or "")):
                 raise ValidationError(f"LOCAL_PORT is already in use on this server by another process: {result.local_port}")
         site = None
         if result.caddy_enabled:
-            site = _site_candidate(result, trojan=True, previous_domain=result.previous_public_host)
+            if same_non_tls_parameters and (check_tls_min or check_tls_max):
+                try:
+                    site = build_tls_site(result.public_host, result.public_port,
+                                          result.tls_min_version, result.tls_max_version)
+                except FileNotFoundError:
+                    pass
+                if site is not None:
+                    site.source.require_current()
+            if site is None:
+                site = _site_candidate(result, trojan=True, previous_domain=result.previous_public_host)
         return _Edit(result, caddy_site=site)
 
-    return _change("update-trojan-connection", edit, refresh_link=True, precheck_caddy=True)
+    return _change(
+        "update-trojan-connection", edit, refresh_link=True, precheck_caddy=True,
+        load_preview_db=repository.load_connection_snapshot,
+    )
 
 
 def _connections_routed_by_site(

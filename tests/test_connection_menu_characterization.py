@@ -302,7 +302,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             action(CONNECTIONS, "3")
 
     def test_trojan_menu(self):
-        """XR-REV-064: настройка Caddy использует 443 без запроса PUBLIC_PORT."""
+        """XR-REV-064: Caddy использует 443 при создании; VIREI-236 (корзина B): повтор не применяет конфиг."""
         with self.scenario("trojan_menu") as (box, action):
             self.seed_legacy_vless_file(box)
             action(TROJAN, "1")
@@ -310,6 +310,23 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             action(REALITY, "3", "5443")
             action(TROJAN, "2", "Trojan", "18101", "trojan.example", "/tunnel", "3", "2", "")
             self.seed_cli(box, "add", "alice", "--connection", "trojan-tls")
+
+            def check_unchanged(*answers):
+                before = snapshot(box)
+                db_before = box.paths.manager_db.read_bytes()
+                calls = len(box.processes.calls)
+                output = action(TROJAN, *answers)
+                self.assertIn("Параметры подключения не изменились", output)
+                self.assertNotIn("Выведи клиентам новые Trojan-ссылки", output)
+                self.assertEqual([call for call in box.processes.calls[calls:]
+                                  if call != ("/usr/local/bin/xray", "version")], [])
+                self.assertEqual(box.paths.manager_db.read_bytes(), db_before)
+                self.assertEqual(snapshot(box), before)
+
+            check_unchanged("5", "1", "", "18101", "", "", "", "", "")
+            update = ("5", "1", "", "", "", "/updated", "", "", "")
+            self.assertIn("Выведи клиентам новые Trojan-ссылки", action(TROJAN, *update))
+            check_unchanged(*update)
             action(TROJAN, "1")
             action(TROJAN, "4", "1", "Renamed Trojan")
             action(TROJAN, "3", "1", "n")

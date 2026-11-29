@@ -1,7 +1,7 @@
 """Модели Caddy и чистые операции над конфигурацией."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -12,8 +12,12 @@ REVERSE_PROXY_RE = re.compile(
     r"reverse_proxy(?:\s+@[A-Za-z0-9_.-]+)?\s+(?P<scheme>h2c://)?127\.0\.0\.1:(?P<port>[0-9]+)"
 )
 PATH_MATCHER_RE = re.compile(r"^\s*@[A-Za-z0-9_.-]+\s+path\s+(?P<path>/\S+)\s*(?:#.*)?$", re.MULTILINE)
-PROTOCOLS_RE = re.compile(r"protocols\s+(?P<min>tls1\.[23])\s+(?P<max>tls1\.[23])")
+PROTOCOLS_RE = re.compile(r"protocols[ \t]+(?P<min>tls1\.[23])(?:[ \t]+(?P<max>tls1\.[23]))?")
 PROTOCOLS_LINE_RE = re.compile(r"^\s*protocols\s+tls1\.[23]\s+tls1\.[23]\s*(?:#.*)?$")
+CADDY_HEREDOC_PATTERN = r'<<(?P<heredoc_marker>[A-Za-z0-9_-]+)\r?\n(?s:.*?)^[ \t]*(?P=heredoc_marker)'
+_CADDY_TOKENS_RE = re.compile(
+    rf'#[^\n]*|\n|"(?:\\[\s\S]|[^"\\])*"|`[^`]*`|{CADDY_HEREDOC_PATTERN}|\S+', re.MULTILINE,
+)
 ROOT_DIRECTIVE_RE = re.compile(r"(?m)^\s*root\s+(?:\*\s+)?(?P<path>/\S+)")
 
 
@@ -235,6 +239,185 @@ def top_level_tls_block_line_span(lines: list[str], site_start: int, site_end: i
         depth += line_brace_delta(lines[index])
         index += 1
     return None
+
+
+@dataclass(frozen=True)
+class _CaddyLine:
+    tokens: list[str]
+    start: int
+    end: int
+
+    def start_of_line(self, text: str) -> int:
+        return text.rfind("\n", 0, self.start) + 1
+
+    def after_line(self, text: str) -> int:
+        newline = text.find("\n", self.end)
+        return len(text) if newline == -1 else newline + 1
+
+
+def _caddy_token_lines(text: str):
+    tokens = []
+    start = end = 0
+    for match in _CADDY_TOKENS_RE.finditer(text):
+        token = match[0]
+        if token == "\n":
+            if tokens:
+                yield _CaddyLine(tokens, start, end)
+                tokens = []
+        elif not token.startswith("#"):
+            if not tokens:
+                start = match.start()
+            tokens.append(token)
+            end = match.end()
+    if tokens:
+        yield _CaddyLine(tokens, start, end)
+
+
+def _site_header_matches(addresses: list[str], host: str | None, public_port: int) -> bool:
+    if host is None:
+        return True
+    for address in addresses:
+        name, _, port = address.removeprefix("https://").partition(":")
+        port = port or "443"
+        if name == host.lower() and port.isascii() and port.isdigit() and int(port) == public_port:
+            return True
+    return False
+
+
+@dataclass
+class _SiteTls:
+    header: _CaddyLine
+    addresses: list[str]
+    tls: _CaddyLine | None = None
+    tls_end: _CaddyLine | None = None
+    protocols: _CaddyLine | None = None
+    other_tls_directives: bool = False
+    imports: list[str] = field(default_factory=list)
+    tls_import: bool = False
+
+    def imports_are_known(self, snippets: dict[str, bool]) -> bool:
+        return not self.tls_import and all(snippets.get(name, False) for name in self.imports)
+
+
+def _find_site_tls(text: str, host: str | None, public_port: int) -> tuple[_SiteTls, bool] | None:
+    """Найти строки выбранного блока и проверить, можно ли исключить TLS в его импортах."""
+    depth = 0
+    current = selected = None
+    snippet = None
+    snippet_is_safe = False
+    snippets: dict[str, bool] = {}
+    address_prefix: list[str] = []
+    for line in _caddy_token_lines(text):
+        tokens = line.tokens
+        directive = tokens[0].strip('"`')
+        if any(token.startswith("<<") and "\n" not in token for token in tokens):
+            return None
+        if depth == 0:
+            if tokens[-1].endswith(","):
+                address_prefix.extend(tokens)
+                continue
+            if tokens[-1] == "{" and len(tokens) > 1:
+                if len(tokens) == 2 and directive.startswith("(") and directive.endswith(")"):
+                    snippet = directive[1:-1]
+                    snippet_is_safe = True
+                elif host is not None or selected is None:
+                    addresses = [address for token in (*address_prefix, *tokens[:-1])
+                                 for address in token.strip('"`').lower().split(",") if address]
+                    if _site_header_matches(addresses, host, public_port):
+                        if selected is not None:
+                            return None
+                        current = _SiteTls(line, addresses)
+            address_prefix.clear()
+        if snippet is not None and depth > 0:
+            if directive in ("tls", "protocols", "import") or directive.startswith("{"):
+                snippet_is_safe = False
+        if current is not None and depth == 1:
+            if directive == "import":
+                current.imports.append(tokens[1].strip('"`') if len(tokens) > 1 else "")
+            elif directive == "tls":
+                if current.tls is not None:
+                    return None
+                current.tls = line
+        if (current is not None and depth == 2 and current.tls is not None
+                and current.tls.tokens[-1] == "{" and current.tls_end is None):
+            if tokens == ["}"]:
+                current.tls_end = line
+            elif directive == "protocols":
+                if current.protocols is not None:
+                    return None
+                current.protocols = line
+            else:
+                current.other_tls_directives = True
+                if directive == "import":
+                    current.tls_import = True
+        depth += tokens.count("{") - tokens.count("}")
+        if depth == 0:
+            if current is not None:
+                selected, current = current, None
+            if snippet is not None:
+                snippets[snippet] = snippets.get(snippet, True) and snippet_is_safe
+                snippet = None
+        elif depth < 0:
+            return None
+    if depth != 0 or selected is None:
+        return None
+    return selected, selected.imports_are_known(snippets)
+
+
+def site_tls_versions(text: str, *, host: str | None = None, public_port: int = 443) -> tuple[str, str] | None:
+    """Прочитать protocols выбранного сайта. None означает, что диапазон определить не удалось."""
+    found = _find_site_tls(text, host, public_port)
+    if found is None:
+        return None
+    site, imports_are_known = found
+    if site.tls_import:
+        return None
+    if site.protocols is None:
+        return ("default", "default") if imports_are_known else None
+    match = PROTOCOLS_RE.fullmatch(" ".join(site.protocols.tokens))
+    return (match["min"], match["max"] or "tls1.3") if match else None
+
+
+def _remove_caddy_directive(text: str, line: _CaddyLine) -> str:
+    after = line.after_line(text)
+    if text[line.end:after].strip():
+        # Комментарий после директивы остаётся на месте.
+        return text[:line.start] + text[line.end:]
+    return text[:line.start_of_line(text)] + text[after:]
+
+
+def set_address_tls_versions_in_text(
+    text: str, host: str, public_port: int, tls_min: str, tls_max: str,
+) -> str:
+    """Изменить только protocols или обрамляющий их TLS-блок выбранного сайта."""
+    tls_min, tls_max = normalize_tls_version_pair(tls_min, tls_max)
+    site, imports_are_known = _find_site_tls(text, host, public_port) or (None, False)
+    if site is None or len(site.addresses) != 1 or not imports_are_known:
+        raise ValueError(f"Не удалось однозначно изменить TLS сайта {host}:{public_port}.")
+    protocols = f"protocols {tls_min} {tls_max}"
+    if site.protocols is not None:
+        if tls_min != "default":
+            return text[:site.protocols.start] + protocols + text[site.protocols.end:]
+        remove = [site.protocols]
+        if site.tls_end is not None and len(site.tls.tokens) == 2 and not site.other_tls_directives:
+            remove = [site.tls_end, site.protocols, site.tls]
+        for line in remove:
+            text = _remove_caddy_directive(text, line)
+        return text
+    if tls_min == "default":
+        return text
+
+    header = site.tls or site.header
+    after = header.after_line(text)
+    newline = "\r\n" if text[after - 2:after] == "\r\n" else "\n"
+    indent = text[header.start_of_line(text):header.start]
+    if site.tls is None:
+        block = f"{indent}    tls {{{newline}{indent}        {protocols}{newline}{indent}    }}{newline}"
+        return text[:after] + block + text[after:]
+    if site.tls_end is None:
+        block = f"{indent}    {protocols}{newline}{indent}}}{newline}"
+        return text[:header.end] + " {" + text[header.end:after] + block + text[after:]
+    return text[:after] + f"{indent}    {protocols}{newline}" + text[after:]
 
 
 def set_site_tls_versions_in_text(text: str, tls_min_version: str | None, tls_max_version: str | None) -> str:

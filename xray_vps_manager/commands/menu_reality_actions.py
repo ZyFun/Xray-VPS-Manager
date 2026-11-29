@@ -6,13 +6,14 @@ import json
 import re
 from contextlib import contextmanager
 from collections.abc import Callable
+from copy import deepcopy
 
 from xray_vps_manager.clients import connections as connection_store
 from xray_vps_manager.clients import connections_service
 from xray_vps_manager.commands import client_connections as connection_output
 from xray_vps_manager.commands.client_arguments import validate_connection_name
 from xray_vps_manager.commands.client_output import client_change_errors
-from xray_vps_manager.clients.repository import db_managed_connections, load_db_sql
+from xray_vps_manager.clients.repository import db_managed_connections, load_connection_snapshot, load_db_sql
 from xray_vps_manager.clients.settings import fingerprint_or_default
 from xray_vps_manager.core.errors import ApplyConfigError, LockTimeout, ManagerError
 from xray_vps_manager.commands.presenters import apply_error_text, backup_text, print_initial_link_error
@@ -147,9 +148,10 @@ def validate_xhttp_mode(value: str) -> str:
 def connection_rows(
     security_filter: str | None = None,
     protocol_filter: str | None = None,
+    *,
+    state: tuple[dict, dict] | None = None,
 ) -> list[dict[str, str | int]]:
-    config = load_config()
-    db = load_db_sql()
+    config, db = state if state is not None else (load_config(), load_db_sql())
     connection_store.ensure_connections(config, db)
     rows = []
     for inbound in managed_connection_inbounds(config):
@@ -209,8 +211,11 @@ def choose_connection(
     auto_single: bool = True,
     security_filter: str | None = None,
     protocol_filter: str | None = None,
+    *,
+    rows: list[dict[str, str | int]] | None = None,
 ) -> str:
-    rows = connection_rows(security_filter=security_filter, protocol_filter=protocol_filter)
+    if rows is None:
+        rows = connection_rows(security_filter=security_filter, protocol_filter=protocol_filter)
     if not rows:
         die("No matching connections found.")
     if len(rows) == 1 and auto_single:
@@ -609,6 +614,37 @@ def create_trojan_connection() -> None:
             install_caddy=install_caddy,
         )
     connection_output.print_added_trojan_connection(change)
+
+
+def update_trojan_connection() -> None:
+    config = load_config()
+    with client_change_errors():
+        db = load_connection_snapshot()
+    # Для сравнения сохраняем конфиг и метаданные до нормализации строк меню.
+    rows = [row for row in connection_rows(protocol_filter="trojan", state=deepcopy((config, db)))
+            if row["transport"] == "ws"]
+    tag = choose_connection("обновления Trojan-подключения", auto_single=False, rows=rows)
+    if not tag:
+        return
+    expected_connection = connection_store.connection_snapshot(config, db, tag)
+
+    print("Нажми Enter, чтобы сохранить текущее значение.")
+    domain = input("TLS_DOMAIN: ").strip() or None
+    local_port = input("LOCAL_PORT: ").strip()
+    public_port = input("PUBLIC_PORT: ").strip()
+    ws_path = input("WS_PATH: ").strip() or None
+    fingerprint = input("FINGERPRINT: ").strip() or None
+    tls_min = input("TLS_MIN_VERSION (tls1.2, tls1.3, default): ").strip() or None
+    tls_max = input("TLS_MAX_VERSION (tls1.2, tls1.3, default): ").strip() or None
+
+    with client_change_errors():
+        change = connections_service.update_trojan_connection(
+            tag, expected_connection=expected_connection,
+            domain=domain, local_port=validate_port(local_port) if local_port else None,
+            public_port=validate_port(public_port) if public_port else None, ws_path=ws_path,
+            fingerprint_value=fingerprint, tls_min_version=tls_min, tls_max_version=tls_max,
+        )
+    connection_output.print_trojan_connection_change(change)
 
 
 def create_tls_xhttp_connection(name: str) -> None:

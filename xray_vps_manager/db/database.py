@@ -118,6 +118,10 @@ def enable_wal(connection: sqlite3.Connection) -> str:
     return str(row[0] if row else mode).lower()
 
 
+def is_readonly_rollback(error: BaseException | None) -> bool:
+    return getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK
+
+
 @contextmanager
 def report_errors(*, detail: str = "", message: str = "SQLite manager database") -> Iterator[None]:
     """Перевести ошибки SQLite и файлов в ошибку сценария на границе администрирования."""
@@ -128,14 +132,15 @@ def report_errors(*, detail: str = "", message: str = "SQLite manager database")
 
 
 def _open(
-    db_path: Path, *, create: bool, timeout: float, autocommit: bool | int
+    db_path: Path, *, create: bool, timeout: float, autocommit: bool | int, read_only: bool = False,
 ) -> sqlite3.Connection:
     if create:
         ensure_database_parent(db_path)
         target = str(db_path)
     else:
-        # mode=rw исключает создание файла даже при его удалении прямо перед открытием.
-        target = db_path.absolute().as_uri() + "?mode=rw"
+        # Оба режима исключают создание файла даже при его удалении перед открытием.
+        mode = "ro" if read_only else "rw"
+        target = db_path.absolute().as_uri() + f"?mode={mode}"
     connection = sqlite3.connect(target, uri=not create, timeout=timeout, autocommit=autocommit)
     try:
         busy_ms = None if timeout == 30.0 else int(timeout * 1000)
@@ -153,9 +158,11 @@ def unavailable_database(db_path: Path, reason: str = "missing") -> StateError:
     )
 
 
-def _open_existing(db_path: Path, *, timeout: float, autocommit: bool | int) -> sqlite3.Connection:
+def _open_existing(
+    db_path: Path, *, timeout: float, autocommit: bool | int, read_only: bool = False,
+) -> sqlite3.Connection:
     try:
-        return _wait_if_busy(_open, db_path, create=False, timeout=timeout, autocommit=autocommit)
+        return _wait_if_busy(_open, db_path, create=False, timeout=timeout, autocommit=autocommit, read_only=read_only)
     except sqlite3.Error as exc:
         try:
             db_path.stat()
@@ -166,9 +173,11 @@ def _open_existing(db_path: Path, *, timeout: float, autocommit: bool | int) -> 
         raise StateError(f"Cannot open SQLite manager database: {exc}") from exc
 
 
-def connect(path: str | Path | None = None, *, timeout: float = 30.0) -> sqlite3.Connection:
+def connect(
+    path: str | Path | None = None, *, timeout: float = 30.0, read_only: bool = False,
+) -> sqlite3.Connection:
     db_path = Path(path) if path is not None else paths().manager_db
-    return _open_existing(db_path, timeout=timeout, autocommit=True)
+    return _open_existing(db_path, timeout=timeout, autocommit=True, read_only=read_only)
 
 
 def _migrate(
