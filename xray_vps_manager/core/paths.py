@@ -39,6 +39,7 @@ class Paths:
     initial_link: Path
     caddyfile: Path
     caddy_conf_dir: Path
+    caddy_apt_pending: Path
     caddy_backup_dir: Path
     caddy_site_backup_dir: Path
     caddy_default_root: Path
@@ -79,6 +80,7 @@ class Paths:
             initial_link=Path('/root/xray-reality-client.txt'),
             caddyfile=Path('/etc/caddy/Caddyfile'),
             caddy_conf_dir=Path('/etc/caddy/conf.d'),
+            caddy_apt_pending=Path('/var/lib/xray-caddy/pending'),
             caddy_backup_dir=Path('/root/xray_caddy_backups'),
             caddy_site_backup_dir=Path('/root/xray_caddy_site_backups'),
             caddy_default_root=Path('/usr/share/caddy'),

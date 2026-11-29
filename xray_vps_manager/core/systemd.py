@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Callable
 
-from xray_vps_manager.core.errors import ExternalCommandError
+from xray_vps_manager.core.errors import ExternalCommandError, StateError
 from xray_vps_manager.core import clock, process
 
 DEFAULT_VERIFY_TIMEOUT = 3.0
@@ -212,18 +212,36 @@ def systemd_unit_activation_state(unit: str, timeout: float = 10, *, include_loa
     return _systemd_unit_properties(unit, properties, timeout)
 
 
-def _systemd_unit_properties(unit: str, properties: str, timeout: float, *, show_empty: bool = False) -> dict[str, str]:
+def _systemd_unit_output(unit: str, properties: str, timeout: float, *, show_empty: bool = False) -> str:
     args = ["show", f"--property={properties}", *(["--all"] if show_empty else []), unit]
     result = _run_systemctl(unit, args, timeout=timeout)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or f"exit code {result.returncode}").strip()
         raise SystemdUnitStartError(unit, f"systemctl show failed: {detail}", result.stdout or "")
+    return result.stdout or ""
+
+
+def _systemd_unit_properties(unit: str, properties: str, timeout: float, *, show_empty: bool = False) -> dict[str, str]:
     state: dict[str, str] = {}
-    for line in (result.stdout or "").splitlines():
+    for line in _systemd_unit_output(unit, properties, timeout, show_empty=show_empty).splitlines():
         key, sep, value = line.partition("=")
         if sep:
             state[key.strip()] = value.strip()
     return state
+
+
+def systemd_unit_exec_start(unit: str, timeout: float = 10) -> tuple[str, str] | None:
+    """Путь единственного эффективного ExecStart и пользователь службы."""
+    lines = _systemd_unit_output(unit, "LoadState,ExecStart,User", timeout).splitlines()
+    if "LoadState=not-found" in lines:
+        return None
+    entries = [line for line in lines if line.startswith("ExecStart=")]
+    if "LoadState=loaded" in lines and len(entries) == 1:
+        path, separator, _ = entries[0].removeprefix("ExecStart={ path=").partition(" ; argv[]=")
+        if separator and os.path.isabs(path):
+            user = next((line.removeprefix("User=") for line in lines if line.startswith("User=")), "")
+            return path, user
+    raise StateError(f"Не удалось определить исполняемый файл ExecStart для {unit}.")
 
 
 def systemd_exec_commands(unit: str, directive: str = "ExecStart", timeout: float = 10) -> list[tuple[str, bool]]:

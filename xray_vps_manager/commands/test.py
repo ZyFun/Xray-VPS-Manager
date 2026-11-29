@@ -32,6 +32,7 @@ from xray_vps_manager.traffic import consistency as traffic_consistency
 from xray_vps_manager.xray import blocklist as xray_blocklist
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.caddy import service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
 
 from xray_vps_manager.runner import command_entry, require_root as _require_root
@@ -1596,6 +1597,7 @@ def run_diagnostics(full_integrity=False):
     diag.check("GeoIP warning routing", lambda: check_geoip_warning_routing(diag), fatal=False)
     diag.check("GeoIP bypass config", lambda: check_bypass_config(diag), fatal=False)
     diag.check("Activity blocklist routing", lambda: check_activity_blocklist_routing(diag), fatal=False)
+    diag.check("Caddy version", caddy_service.check_installed_version, fatal=False)
     diag.check("TLS certificate diagnostics", lambda: check_tls_diagnostics(diag, deep=full_integrity), fatal=False)
     if full_integrity:
         diag.check("Deprecated Trojan/WebSocket warnings", lambda: check_deprecated_trojan_websocket_usage(diag), fatal=False)

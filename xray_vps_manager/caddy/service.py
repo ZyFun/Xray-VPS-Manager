@@ -17,6 +17,10 @@ from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 
 
+PACKAGE_INSTALLER = str(Path(__file__).with_name("install-caddy-download-proxy.sh"))
+CADDY_INSTALL_CONFLICT = 75
+
+
 class CaddyCommandRunner(Protocol):
     def __call__(self, command: list[str], *, check: bool = True) -> int: ...
 
@@ -136,13 +140,48 @@ def binary_available() -> bool:
     return shutil.which("caddy") is not None
 
 
+def check_installed_version() -> str:
+    exec_start = systemd.systemd_unit_exec_start("caddy.service")
+    user = ""
+    if exec_start is None:
+        executable = shutil.which("caddy")
+    else:
+        executable, user = exec_start
+        if Path(executable).name != "caddy":
+            raise StateError(f"Не удалось проверить версию Caddy. ExecStart запускает {executable}.")
+    if executable is None:
+        return "Caddy не установлен"
+    expected = process.run(["bash", PACKAGE_INSTALLER, "package-version"], check=True).stdout.strip()
+    command = [executable, "version"]
+    if user and user != "root":
+        command = ["runuser", "-u", user, "--", *command]
+    version = process.run(command, check=True).stdout.split()
+    installed_version = version[0].removeprefix("v") if version else "не определена"
+    if installed_version != expected:
+        raise StateError(
+            f"Версия Caddy: {installed_version}, ожидается {expected}. "
+            "Согласуйте переход на закреплённый пакет Caddy Stable после проверки на стенде."
+        )
+    return f"Caddy {expected}"
+
+
+def recover_pending_package_install(runner: CaddyCommandRunner | None = None) -> None:
+    if not paths().caddy_apt_pending.is_file():
+        return
+    try:
+        _run(["bash", PACKAGE_INSTALLER, "package-recover"], runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError("Не удалось завершить закрепление установленного пакета Caddy.", detail=str(exc)) from exc
+
+
 def install_caddy_if_needed(runner: CaddyCommandRunner | None = None) -> bool:
     if binary_available():
+        recover_pending_package_install(runner)
         return False
     if not shutil.which("apt-get"):
         raise RuntimeError("Caddy is not installed and apt-get is unavailable.")
-    _run(["apt-get", "update"], runner=runner)
-    _run(["apt-get", "install", "-y", "caddy"], runner=runner)
+    _run(["env", "SYSTEMD_OFFLINE=1", "bash", PACKAGE_INSTALLER, "package-install"], runner=runner)
+    _run(["systemctl", "daemon-reload"], runner=runner)
     return True
 
 
@@ -194,11 +233,14 @@ class StagedCaddyPackage:
             self.initial_activation = _CaddyActivation.read(before_install=True)
             # Пакетные скрипты не должны запускать службу с конфигом по умолчанию.
             process.run_stream(
-                ["apt-get", "install", "-y", str(self.archive)],
+                ["bash", PACKAGE_INSTALLER, "package-install-staged", str(self.archive)],
                 env={**os.environ, "SYSTEMD_OFFLINE": "1"}, check=True,
             )
             process.run_stream(["systemctl", "daemon-reload"], check=True)
         except (OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == CADDY_INSTALL_CONFLICT:
+                self.initial_activation = None
+                raise ConflictError("Caddy was installed by another operation. Reload the connection settings and retry.") from exc
             raise StateError("Caddy installation failed while applying the connection.", detail=str(exc)) from exc
 
     def rollback_actions(self):
@@ -212,8 +254,7 @@ def stage_caddy_package(directory: Path) -> StagedCaddyPackage:
     if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
         raise StateError("Caddy is not installed and apt-get or dpkg-deb is unavailable.")
     try:
-        process.run_stream(["apt-get", "update"], check=True)
-        process.run_stream(["apt-get", "download", "caddy"], cwd=directory, check=True)
+        process.run_stream(["bash", PACKAGE_INSTALLER, "package-download", str(directory)], check=True)
         archives = list(directory.glob("caddy_*.deb"))
         if len(archives) != 1:
             raise StateError("Could not identify the downloaded Caddy package.")

@@ -13,7 +13,7 @@ from unittest import mock
 from xray_vps_manager.commands import test as test_command
 from xray_vps_manager.db import schema
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.caddy import sites
+from xray_vps_manager.caddy import service as caddy_service, sites
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import outbound_links
 
@@ -22,6 +22,45 @@ VLESS_LINK = "vless://11111111-1111-1111-1111-111111111111@example.com:443?encry
 
 
 class XrayTestCommandTests(unittest.TestCase):
+    def test_caddy_version_mismatch_is_a_warning(self) -> None:
+        with Sandbox() as box:
+            unit = "systemctl show --property=LoadState,ExecStart,User caddy.service"
+            service_version = "runuser -u caddy -- /usr/bin/caddy version"
+            box.processes.executables["caddy"] = "/usr/local/bin/caddy"
+            box.processes.script({
+                ("bash", caddy_service.PACKAGE_INSTALLER, "package-version"): box.processes.ok("2.11.9\n"),
+                unit: box.processes.ok(
+                    "LoadState=loaded\n"
+                    "ExecStart={ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy run ; ignore_errors=no }\n"
+                    "User=caddy\n"
+                ),
+                service_version: box.processes.ok("v2.11.9 h1:fixture\n"),
+                "/usr/local/bin/caddy version": box.processes.ok("2.11.9\n"),
+            })
+            self.assertEqual(caddy_service.check_installed_version(), "Caddy 2.11.9")
+
+            box.processes.script({service_version: box.processes.ok("2.6.2\n")})
+            output = io.StringIO()
+            with redirect_stdout(output):
+                diag = test_command.Diagnostics()
+                diag.check("Caddy version", caddy_service.check_installed_version, fatal=False)
+                self.assertEqual(diag.summary(), 0)
+            self.assertIn("WARN: Caddy version", output.getvalue())
+            self.assertIn("2.6.2, ожидается 2.11.9", output.getvalue())
+            self.assertIn("после проверки на стенде", output.getvalue())
+            self.assertNotIn(("/usr/local/bin/caddy", "version"), box.processes.calls)
+
+            box.processes.script({unit: box.processes.ok(
+                "LoadState=loaded\nExecStart={ path=/bin/sh ; argv[]=/bin/sh /opt/caddy.sh ; ignore_errors=no }\n"
+            )})
+            with self.assertRaisesRegex(caddy_service.StateError, "ExecStart запускает /bin/sh"):
+                caddy_service.check_installed_version()
+
+            box.processes.script({unit: box.processes.ok("LoadState=not-found\n")})
+            self.assertEqual(caddy_service.check_installed_version(), "Caddy 2.11.9")
+            del box.processes.executables["caddy"]
+            self.assertEqual(caddy_service.check_installed_version(), "Caddy не установлен")
+
     def bypass_config(self) -> dict:
         outbound, _label = outbound_links.parse_vless_outbound(VLESS_LINK, "bypass-ru")
         config = {

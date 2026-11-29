@@ -44,8 +44,10 @@ class InstallSQLiteFirstTests(unittest.TestCase):
         self.assertIn("Could not get lock|Unable to lock|Could not open lock", content)
         self.assertIn("apt_get_with_lock_retry update", content)
         self.assertIn("install_packages=(ca-certificates curl unzip openssl python3 tzdata)", content)
-        self.assertIn("install_packages+=(caddy)", content)
         self.assertIn('apt_get_with_lock_retry install -y "${install_packages[@]}"', content)
+        self.assertIn('if initial_has_trojan; then\n  if command -v caddy >/dev/null 2>&1; then', content)
+        self.assertIn('bash "$SCRIPT_DIR/xray_vps_manager/caddy/install-caddy-download-proxy.sh" package-recover', content)
+        self.assertIn('SYSTEMD_OFFLINE=1 bash "$SCRIPT_DIR/xray_vps_manager/caddy/install-caddy-download-proxy.sh" package-install', content)
 
     def test_install_script_supports_initial_protocol_choice(self) -> None:
         content = INSTALL_SH.read_text()

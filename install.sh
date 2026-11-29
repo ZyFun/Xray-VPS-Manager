@@ -881,12 +881,17 @@ prepare_xray_archive() {
 export DEBIAN_FRONTEND=noninteractive
 apt_get_with_lock_retry update
 install_packages=(ca-certificates curl unzip openssl python3 tzdata)
-if initial_has_trojan; then
-  install_packages+=(caddy)
-fi
 apt_get_with_lock_retry install -y "${install_packages[@]}"
 require_manager_python
 echo "Manager Python: ${XRAY_PYTHON}"
+if initial_has_trojan; then
+  if command -v caddy >/dev/null 2>&1; then
+    bash "$SCRIPT_DIR/xray_vps_manager/caddy/install-caddy-download-proxy.sh" package-recover
+  else
+    SYSTEMD_OFFLINE=1 bash "$SCRIPT_DIR/xray_vps_manager/caddy/install-caddy-download-proxy.sh" package-install
+    systemctl daemon-reload
+  fi
+fi
 
 echo "Xray source: ${XRAY_SOURCE}"
 if [[ "$XRAY_SOURCE" == "local" ]]; then

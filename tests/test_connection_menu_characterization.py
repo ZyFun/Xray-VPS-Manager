@@ -21,7 +21,7 @@ from tests.test_client_characterization import (
     free_https_port, is_caddy_candidate_validation, normalize_caddy_candidate_call, script_connection_caddy_checks,
     script_processes, snapshot as client_snapshot, write_config,
 )
-from xray_vps_manager.caddy import model as caddy_model
+from xray_vps_manager.caddy import model as caddy_model, service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
 from xray_vps_manager.commands import test as test_command
 from xray_vps_manager.clients import repository
@@ -200,7 +200,8 @@ class MenuTranscript:
         calls = "".join(
             json.dumps(
                 (*call[:3], "<CADDY_CANDIDATE>/Caddyfile", call[4]) if is_caddy_candidate_adapt(call)
-                else normalize_caddy_candidate_call(call),
+                else tuple("<CADDY_INSTALLER>" if arg == caddy_service.PACKAGE_INSTALLER else arg
+                           for arg in normalize_caddy_candidate_call(call)),
                 ensure_ascii=False,
             ) + "\n"
             for call in box.processes.calls[offset:]
@@ -1548,8 +1549,9 @@ old.example {
         with self.scenario("caddy_status_and_service") as (box, action):
             processes = box.processes
             processes.script({
-                "apt-get update": processes.ok(),
-                "apt-get install -y caddy": processes.ok(),
+                ("env", "SYSTEMD_OFFLINE=1", "bash", caddy_service.PACKAGE_INSTALLER,
+                 "package-install"): processes.ok(),
+                "systemctl daemon-reload": processes.ok(),
                 "systemctl --no-pager --full status caddy.service": processes.ok("Active: active (running)\n"),
                 "journalctl -u caddy -n 120 --no-pager": processes.ok("caddy: fixture log\n"),
             })

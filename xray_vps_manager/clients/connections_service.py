@@ -149,6 +149,8 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                 validated_site.validate(binary=caddy_package.binary if caddy_package else "caddy")
                 if validated_site.source is not None:
                     validated_site.source.require_current()
+                if preview.install_caddy and caddy_package is None:
+                    caddy_service.recover_pending_package_install(runner=process.run_stream)
 
         undo = None
         applied = None

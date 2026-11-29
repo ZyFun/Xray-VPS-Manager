@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
+# Исходник в корне репозитория. Копия в xray_vps_manager/caddy нужна для сборки и обновления менеджера.
 set -Eeuo pipefail
 
 SELF_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
 SELF_NAME="$(basename -- "$0")"
+
+readonly CADDY_VERSION=2.11.9
+readonly CADDY_APT_REPO=https://dl.cloudsmith.io/public/caddy/stable
+readonly CADDY_APT_KEYRING=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
+readonly CADDY_APT_SOURCE_NAME=caddy-stable.list
+readonly CADDY_APT_PIN=/etc/apt/preferences.d/xray-caddy.pref
+readonly CADDY_APT_STATE_DIR=/var/lib/xray-caddy
+readonly CADDY_APT_PENDING="$CADDY_APT_STATE_DIR/pending"
+readonly CADDY_PACKAGE_BINARY=/usr/bin/caddy
+readonly CADDY_INSTALL_CONFLICT=75
 
 CADDYFILE_PATH="${CADDYFILE_PATH:-/etc/caddy/Caddyfile}"
 CADDY_CONF_DIR="${CADDY_CONF_DIR:-/etc/caddy/conf.d}"
@@ -194,17 +205,363 @@ apt_get_with_lock_retry() {
   done
 }
 
-install_caddy_if_needed() {
+write_caddy_apt_file() (
+  local target="$1" temporary
+  temporary="$(mktemp "$(dirname -- "$target")/.caddy-apt.XXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
+  cat > "$temporary"
+  chmod 0644 "$temporary"
+  if cmp -s "$temporary" "$target"; then
+    chmod 0644 "$target"
+  else
+    mv -f -- "$temporary" "$target"
+  fi
+)
+
+prepare_caddy_apt() {
+  local directory="$1" ca_bundle=/etc/ssl/certs/ca-certificates.crt ca_status
+  ca_status="$(dpkg-query --show --showformat='${db:Status-Status}' ca-certificates 2>/dev/null || true)"
+  if [[ "$ca_status" != installed || ! -s "$ca_bundle" ]] ||
+     ! command -v curl >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+    apt_get_with_lock_retry update
+    apt_get_with_lock_retry install -y ca-certificates curl gpg
+  fi
+  if [[ ! -s "$ca_bundle" ]]; then
+    update-ca-certificates
+  fi
+  [[ -s "$ca_bundle" ]] || die "System CA bundle is unavailable: $ca_bundle"
+  curl -1fsSL --connect-timeout 20 --max-time 90 "$CADDY_APT_REPO/gpg.key" -o "$directory/key.asc"
+  gpg --batch --dearmor < "$directory/key.asc" > "$directory/key.gpg"
+  [[ -s "$directory/key.gpg" ]] || die "Caddy Stable repository key is empty."
+  chmod 0644 "$directory/key.gpg"
+}
+
+write_caddy_apt_source() {
+  local keyring="${2:-$CADDY_APT_KEYRING}"
+  # Официальный источник Caddy Stable для Debian и Ubuntu, только бинарные пакеты.
+  printf 'deb [signed-by=%s] %s/deb/debian any-version main\n' \
+    "$keyring" "$CADDY_APT_REPO" | write_caddy_apt_file "$1"
+}
+
+caddy_apt_destination() (
+  local config source_file="" source_dir="" directory probe targets diagnostic file
+  config="$(apt-config shell source_file Dir::Etc::sourcelist/f source_dir Dir::Etc::sourceparts/d)" || return
+  # apt-config shell экранирует значения для присваивания в shell.
+  eval "$config" || return
+  [[ -d "$source_dir" ]] || die "APT sources directory is missing: $source_dir"
+  source_dir="${source_dir%/}"
+
+  local -a index_options=(-o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= indextargets --no-release-info)
+  targets="$(apt-get "${index_options[@]}" --format '$(SOURCESENTRY)|$(CREATED_BY)|$(COMPONENT)|$(ARCHITECTURE)' \
+    "Repo-URI: $CADDY_APT_REPO/deb/debian/" 'Release: any-version')" || return
+
+  # APT сам проверяет совместимость новой записи с обоими форматами действующих источников.
+  directory="$(mktemp -d)" || return
+  trap 'rm -rf -- "$directory"' EXIT
+  local -a files=()
+  [[ -f "$source_file" ]] && files+=("$source_file")
+  for file in "$source_dir"/*.list "$source_dir"/*.sources; do
+    [[ -f "$file" ]] || continue
+    ln -s -- "$file" "$directory/" || return
+    files+=("$file")
+  done
+  probe="$(mktemp "$directory/xray-caddy.XXXXXX")" || return
+  mv -- "$probe" "$probe.list" || return
+  write_caddy_apt_source "$probe.list" || return
+  if ! diagnostic="$(apt-get "${index_options[@]}" -o "Dir::Etc::sourceparts=$directory" 2>&1 >/dev/null)"; then
+    printf '%s\n' "$diagnostic" >&2
+    local relevant=""
+    if (( ${#files[@]} )); then
+      relevant="$(grep -lF -- "$CADDY_APT_REPO/deb/debian" "${files[@]}" || true)"
+    fi
+    die "Incompatible Caddy Stable APT source. Check: ${relevant:-$source_dir}"
+  fi
+
+  local native_arch destination
+  native_arch="$(dpkg --print-architecture)" || return
+  if [[ "$targets" == *"|Packages|main|$native_arch"$'\n'* || "$targets" == *"|Packages|main|$native_arch" ]]; then
+    return 0
+  fi
+  destination="$source_dir/$CADDY_APT_SOURCE_NAME"
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    die "Caddy Stable APT source cannot be written over $destination."
+  fi
+  printf '%s\n' "$destination"
+)
+
+download_caddy_package() (
   require_root
+  command -v apt-get >/dev/null 2>&1 || die "Caddy is not installed and apt-get is unavailable."
+  export DEBIAN_FRONTEND=noninteractive
+  caddy_apt_destination >/dev/null
+  local destination key_dir archive_copy=""
+  destination="$(cd -- "$1" && pwd -P)"
+  key_dir="$(mktemp -d /tmp/xray-caddy-key.XXXXXX)"
+  trap 'rm -rf -- "$key_dir"; [[ -z "$archive_copy" ]] || rm -f -- "$archive_copy"' EXIT
+  # APT читает открытый ключ из-под пользователя _apt.
+  chmod 0755 "$key_dir"
+  prepare_caddy_apt "$key_dir"
+  local source="$key_dir/caddy-stable.list"
+  # Скачивание кандидата само по себе не подключает источник для обычного apt upgrade.
+  write_caddy_apt_source "$source" "$key_dir/key.gpg"
+  local source_options=(-o "Dir::Etc::sourcelist=$source" -o Dir::Etc::sourceparts=- -o APT::Default-Release=)
+  # Обновляем только индекс Cloudsmith, сохраняя индексы остальных репозиториев.
+  apt_get_with_lock_retry "${source_options[@]}" --no-list-cleanup -o APT::Update::Error-Mode=any update
+
+  local sandbox_user="_apt" config uid download_dir="$key_dir/download"
+  config="$(apt-config shell sandbox_user APT::Sandbox::User)"
+  eval "$config"
+  if [[ -z "$sandbox_user" || "$sandbox_user" == root ]]; then
+    sandbox_user="_apt"
+  fi
+  uid="$(id -u "$sandbox_user")" || die "APT sandbox user is unavailable: $sandbox_user"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || die "APT downloads require a non-root sandbox user."
+  install -d -m 0700 -o "$sandbox_user" "$download_dir"
+
+  cd -- "$download_dir"
+  local metadata pattern filename size expected_hash
+  metadata="$(apt-get "${source_options[@]}" -o Acquire::ForceHash=SHA256 --print-uris download "caddy=$CADDY_VERSION")"
+  pattern="^'[^']+' (caddy_[-A-Za-z0-9.+_%~:]+[.]deb) ([1-9][0-9]*) SHA256:([[:xdigit:]]{64})$"
+  [[ "$metadata" =~ $pattern ]] || die "Could not read the expected SHA-256 of caddy=$CADDY_VERSION from APT."
+  filename="${BASH_REMATCH[1]}"
+  size="${BASH_REMATCH[2]}"
+  expected_hash="${BASH_REMATCH[3]}"
+  apt_get_with_lock_retry "${source_options[@]}" -o "APT::Sandbox::User=$sandbox_user" download "caddy=$CADDY_VERSION"
+  # Копируем ограниченный объём от имени пользователя APT и проверяем уже закрытую копию.
+  archive_copy="$(mktemp "$destination/.caddy-package.XXXXXX")"
+  runuser -u "$sandbox_user" -- dd "if=$download_dir/$filename" \
+    iflag=nofollow,nonblock,count_bytes "count=$((size + 1))" status=none > "$archive_copy"
+  if ! printf '%s  %s\n' "$expected_hash" "$archive_copy" | sha256sum -c - >/dev/null; then
+    die "Downloaded Caddy package does not match the signed APT index."
+  fi
+  mv -f -- "$archive_copy" "$destination/$filename"
+  write_caddy_apt_file "$CADDY_APT_KEYRING" < "$key_dir/key.gpg"
+)
+
+caddy_present() {
+  command -v caddy >/dev/null 2>&1 && return 0
+  local state
+  state="$(dpkg-query --show --showformat='${db:Status-Status}' caddy 2>/dev/null || true)"
+  case "$state" in
+    ""|not-installed|config-files) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+prepare_caddy_install() {
+  require_root
+  local marker="$1"
+  # APT удерживает frontend-блокировку dpkg во время этого шага.
+  if caddy_present; then
+    printf '%s\n' conflict > "$marker"
+    return 1
+  fi
+  caddy_apt_destination >/dev/null
+  printf 'expected %s\n' "$CADDY_APT_BINARY_HASH" | write_caddy_apt_file "$CADDY_APT_PENDING"
+  printf '%s\n' installing > "$marker"
+}
+
+lock_caddy_package_install() {
+  install -d -m 0700 -- "$CADDY_APT_STATE_DIR"
+  exec 9>"$CADDY_APT_STATE_DIR/install.lock"
+  flock -x 9
+}
+
+caddy_package_state() {
+  dpkg-query --show --showformat='${db:Status-Status} ${Version}' caddy 2>/dev/null
+}
+
+caddy_binary_identity() {
+  LC_ALL=C TZ=UTC0 stat -c '%d:%i:%y:%z' -- "$CADDY_PACKAGE_BINARY"
+}
+
+caddy_binary_matches_digest() {
+  local digest
+  digest="$(sha256sum -- "$CADDY_PACKAGE_BINARY")" || return 1
+  [[ "$1" == "${digest%% *}" ]]
+}
+
+installed_caddy_package_identity() {
+  local state
+  state="$(caddy_package_state)" || return 1
+  [[ "$state" == "installed $CADDY_VERSION" ]] || return 1
+  caddy_binary_identity
+}
+
+record_caddy_install() {
+  require_root
+  local marker="$1" state pending identity
+  [[ "${DPKG_HOOK_ACTION:-}" == configure && "$(<"$marker")" == installing ]] || return 0
+  state="$(caddy_package_state)" || return 0
+  [[ "$state" == "unpacked $CADDY_VERSION" || "$state" == "half-configured $CADDY_VERSION" ]] || return 0
+  pending="$(<"$CADDY_APT_PENDING")"
+  [[ "$pending" == "expected "* ]] && caddy_binary_matches_digest "${pending#expected }" \
+    || die "Unpacked Caddy does not match the staged package."
+  # Фиксируем именно распакованный этой транзакцией бинарник до настройки пакета.
+  identity="$(caddy_binary_identity)"
+  printf '%s\n' recording > "$marker"
+  printf 'unpacked %s\n' "$identity" | write_caddy_apt_file "$CADDY_APT_PENDING"
+  printf '%s\n' recorded > "$marker"
+}
+
+publish_caddy_apt_configuration() {
+  local destination identity
+  destination="$(caddy_apt_destination)" || return
+  identity="$(installed_caddy_package_identity)" || return 1
+  [[ "unpacked $identity" == "$(<"$CADDY_APT_PENDING")" ]] || return 1
+  write_caddy_apt_file "$CADDY_APT_PIN" <<EOF
+Package: caddy
+Pin: version $CADDY_VERSION
+Pin-Priority: 990
+
+Package: caddy
+Pin: version *
+Pin-Priority: -1
+EOF
+  if [[ -n "$destination" ]]; then
+    write_caddy_apt_source "$destination"
+  fi
+  rm -f -- "$CADDY_APT_PENDING"
+}
+
+finalize_caddy_install() {
+  require_root
+  local marker="$1"
+  [[ "$(<"$marker")" == recorded ]] || return 0
+  publish_caddy_apt_configuration
+  printf '%s\n' configured > "$marker"
+}
+
+recover_caddy_install() (
+  require_root
+  [[ -f "$CADDY_APT_PENDING" ]] || return 0
+  lock_caddy_package_install
+  [[ -f "$CADDY_APT_PENDING" ]] || return 0
+  local config status_file=""
+  config="$(apt-config shell status_file Dir::State::status/f)"
+  eval "$config"
+  [[ "$status_file" == /* ]] || die "Could not find the APT package database."
+
+  # APT и dpkg используют POSIX fcntl. Системный perl-base удерживает обе блокировки при exec.
+  exec perl -MFcntl=F_SETLKW,F_WRLCK,F_SETFD,SEEK_SET,O_RDWR,O_CREAT,O_NOFOLLOW -e '
+    use strict;
+    use warnings;
+    my $directory = shift @ARGV;
+    my @locks;
+    local $SIG{ALRM} = sub { die "Timed out waiting for APT/dpkg locks.\n"; };
+    alarm 300;
+    for my $name ("lock-frontend", "lock") {
+        my $file = "$directory/$name";
+        sysopen(my $fd, $file, O_RDWR | O_CREAT | O_NOFOLLOW, 0640) or die "Cannot open $file: $!\n";
+        # struct flock в Linux: l_type, l_whence, затем нули для диапазона всего файла.
+        my $range = pack("s!s!x60", F_WRLCK, SEEK_SET);
+        fcntl($fd, F_SETLKW, $range) or die "Cannot lock $file: $!\n";
+        fcntl($fd, F_SETFD, 0) or die "Cannot keep $file locked: $!\n";
+        push @locks, $fd;
+    }
+    alarm 0;
+    exec { $ARGV[0] } @ARGV or die "Cannot run Caddy package recovery: $!\n";
+  ' "$(dirname -- "$status_file")" bash "$SELF_PATH" package-recover-locked
+)
+
+recover_caddy_install_locked() {
+  require_root
+  local state pending identity
+  state="$(caddy_package_state)" || return 0
+  [[ "${state#* }" == "$CADDY_VERSION" ]] || return 0
+  case "${state%% *}" in
+    not-installed|config-files) return 0 ;;
+  esac
+  pending="$(<"$CADDY_APT_PENDING")"
+  case "$pending" in
+    "expected "*)
+      if ! caddy_binary_matches_digest "${pending#expected }"; then
+        die "Caddy package state: $state. The binary does not match the recorded SHA-256. Check the package with dpkg --audit before retrying."
+      fi
+      case "${state%% *}" in
+        unpacked|half-configured)
+          identity="$(caddy_binary_identity)"
+          printf 'unpacked %s\n' "$identity" | write_caddy_apt_file "$CADDY_APT_PENDING"
+          ;;
+        *) die "Caddy package state: $state. The installation identity could not be recorded before configuration. Verify the package origin and complete the Caddy Stable APT setup explicitly." ;;
+      esac
+      ;;
+    "unpacked "*)
+      identity="$(caddy_binary_identity)" || return 1
+      [[ "$pending" == "unpacked $identity" ]] || return 0
+      ;;
+    *) die "Invalid pending Caddy package installation record." ;;
+  esac
+  case "${state%% *}" in
+    installed) ;;
+    unpacked|half-configured)
+      die "Caddy package state: $state. Complete configuration with SYSTEMD_OFFLINE=1 dpkg --configure caddy, then retry."
+      ;;
+    *) die "Caddy package state: $state. Check the package with dpkg --audit and finish pending dpkg actions before retrying." ;;
+  esac
+  publish_caddy_apt_configuration
+}
+
+report_caddy_install_conflict() {
+  echo "Caddy appeared during installation. Retry with the existing version." >&2
+  exit "$CADDY_INSTALL_CONFLICT"
+}
+
+install_caddy_package() (
+  require_root
+  local archive="$1" directory marker digest state status=0
+  [[ "$(dpkg-deb --field "$archive" Package)" == caddy &&
+     "$(dpkg-deb --field "$archive" Version)" == "$CADDY_VERSION" ]] \
+    || die "Expected the caddy=$CADDY_VERSION package."
+  lock_caddy_package_install
+  if caddy_present; then
+    report_caddy_install_conflict
+  fi
+  directory="$(mktemp -d)"
+  trap 'rm -rf -- "$directory"' EXIT
+  dpkg-deb --extract "$archive" "$directory/package"
+  digest="$(sha256sum -- "$directory/package/usr/bin/caddy")"
+  marker="$directory/transaction"
+  : > "$marker"
+  DEBIAN_FRONTEND=noninteractive CADDY_APT_INSTALLER="$SELF_PATH" CADDY_APT_MARKER="$marker" \
+    CADDY_APT_BINARY_HASH="${digest%% *}" \
+    apt_get_with_lock_retry install -y --no-upgrade \
+      -o 'DPkg::Pre-Invoke::=bash "$CADDY_APT_INSTALLER" package-prepare-install "$CADDY_APT_MARKER"' \
+      -o 'DPkg::Options::=--pre-invoke=bash "$CADDY_APT_INSTALLER" package-record-install "$CADDY_APT_MARKER"' \
+      -o 'DPkg::Post-Invoke::=bash "$CADDY_APT_INSTALLER" package-finalize-install "$CADDY_APT_MARKER"' \
+      "$archive" || status=$?
+  # APT может вернуть успех без вызова dpkg, если --no-upgrade пропустил установленный пакет.
+  if [[ "$(<"$marker")" == conflict ]] || { [[ ! -s "$marker" ]] && caddy_present; }; then
+    report_caddy_install_conflict
+  fi
+  if (( status != 0 )); then
+    # При отказе второй записи маркер recording сохраняет уже подтверждённый SHA-256.
+    if [[ "$(<"$marker")" == installing ]]; then
+      state="$(caddy_package_state || true)"
+      if [[ "${state#* }" != "$CADDY_VERSION" || "${state%% *}" == not-installed || "${state%% *}" == config-files ]]; then
+        rm -f -- "$CADDY_APT_PENDING"
+      fi
+    fi
+    return "$status"
+  fi
+  [[ "$(<"$marker")" == configured ]] || die "Could not confirm installation and pinning of caddy=$CADDY_VERSION."
+)
+
+install_caddy_if_needed() (
+  require_root
+  recover_caddy_install
   if command -v caddy >/dev/null 2>&1; then
     echo "Caddy already installed: $(caddy version 2>/dev/null | head -n 1 || true)"
     return
   fi
-  command -v apt-get >/dev/null 2>&1 || die "Caddy is not installed and apt-get is unavailable."
-  export DEBIAN_FRONTEND=noninteractive
-  apt_get_with_lock_retry update
-  apt_get_with_lock_retry install -y ca-certificates curl caddy
-}
+  local directory
+  directory="$(mktemp -d)"
+  trap 'rm -rf -- "$directory"' EXIT
+  download_caddy_package "$directory"
+  local archives=("$directory"/caddy_*.deb)
+  [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]] || die "Could not identify the downloaded Caddy package."
+  install_caddy_package "${archives[0]}"
+)
 
 ensure_caddyfile_import() {
   require_root
@@ -1083,10 +1440,23 @@ run_menu_command() {
 }
 
 main() {
+  case "${1:-}" in
+    package-prepare-install) prepare_caddy_install "${2:?Missing APT transaction marker}"; return ;;
+    package-record-install) record_caddy_install "${2:?Missing APT transaction marker}"; return ;;
+    package-finalize-install) finalize_caddy_install "${2:?Missing APT transaction marker}"; return ;;
+    package-recover) recover_caddy_install; return ;;
+    package-recover-locked) recover_caddy_install_locked; return ;;
+  esac
   if [[ "$SELF_NAME" == "caddy-menu" ]]; then
     run_menu_command "$@"
     return
   fi
+  case "${1:-}" in
+    package-version) printf '%s\n' "$CADDY_VERSION"; return ;;
+    package-install) install_caddy_if_needed; return ;;
+    package-download) download_caddy_package "${2:?Missing download directory}"; return ;;
+    package-install-staged) install_caddy_package "${2:?Missing Caddy archive}"; return ;;
+  esac
   if [[ "${1:-}" == "menu" ]]; then
     shift
     run_menu_command "${1:-menu}" "${@:2}"
