@@ -144,6 +144,7 @@ def trojan_menu_actions():
         ("2", "Создать Trojan TLS подключение"),
         ("3", "Удалить Trojan-подключение"),
         ("4", "Переименовать Trojan-подключение"),
+        ("5", "Обновить параметры Trojan-подключения"),
         ("0", "Назад"),
     ]
 
@@ -653,6 +654,7 @@ def trojan_menu_handlers():
         "2": ("Создать Trojan TLS подключение", menu_reality_actions.create_trojan_connection),
         "3": ("Удалить Trojan-подключение", lambda: menu_reality_actions.delete_trojan_connection(confirm)),
         "4": ("Переименовать Trojan-подключение", menu_reality_actions.rename_trojan_connection),
+        "5": ("Обновить параметры Trojan-подключения", menu_reality_actions.update_trojan_connection),
     }
 
 

@@ -244,10 +244,11 @@ class SiteCandidate:
     domain: str
     content: str
     previous_domain: str | None = None
+    source: sites.SiteRenameSource | None = None
 
     def validate(self, *, binary: str | Path = "caddy") -> None:
         """Проверить будущий site-файл без изменения рабочих файлов Caddy."""
-        self._inspect("validate", binary=binary)
+        self._inspect("validate", binary=binary, rename_source=self.source)
 
     def validated_rename_routes(
         self, source: sites.SiteRenameSource, previous_domain: str, *, public_port: int | None = None,
@@ -282,6 +283,7 @@ class SiteCandidate:
     def prepare_update(
         self, *, runner: CaddyCommandRunner | None = None, rename_source: sites.SiteRenameSource | None = None,
     ) -> "SiteUpdate":
+        rename_source = rename_source or self.source
         target = sites.site_config_path(self.domain)
         previous = None
         if rename_source is not None:
@@ -303,6 +305,14 @@ class SiteCandidate:
         return SiteUpdate(
             self, target, previous or target, backups, caddyfile, runner, creates_site, rename_source=rename_source,
         )
+
+
+def site_tls_candidate(domain: str, public_port: int, tls_min: str, tls_max: str) -> SiteCandidate:
+    path = sites.site_config_path(domain)
+    original = path.read_bytes()
+    content = model.set_address_tls_versions_in_text(original.decode("utf-8"), domain, public_port, tls_min, tls_max)
+    source = sites.SiteRenameSource(path, original, sites.backup_path(path))
+    return SiteCandidate(domain, content, source=source)
 
 
 @dataclass

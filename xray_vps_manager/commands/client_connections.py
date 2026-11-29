@@ -264,6 +264,9 @@ def cmd_trojan_connection_update(
 
 
 def print_trojan_connection_change(change):
+    if not change.changed:
+        print("Параметры подключения не изменились")
+        return
     result, backup, caddy_site = change.result, change.backup, change.site
 
     print(f"Trojan connection updated: {result.display_name}")

@@ -275,6 +275,148 @@ state:
 +    }
 +}
 
+["2", "2", "5", "1", "", "18101", "", "", "", "", ""]
+exit: 0
+stdout:
+========== Обновить параметры Trojan-подключения ===========
+
+Выбери подключение для действия: обновления Trojan-подключения.
++-+-+-+-+-+-+-+-+-+
+|№|NAME|TAG|PROTOCOL|SECURITY|PORT|SNI|TRANSPORT|FINGERPRINT|
++-+-+-+-+-+-+-+-+-+
+|1|Trojan|trojan-tls|trojan|tls|443|trojan.example|ws|safari|
+|0|Назад||||||||
++-+-+-+-+-+-+-+-+-+
+Подключение: Нажми Enter, чтобы сохранить текущее значение.
+TLS_DOMAIN: LOCAL_PORT: PUBLIC_PORT: WS_PATH: FINGERPRINT: TLS_MIN_VERSION (tls1.2, tls1.3, default): TLS_MAX_VERSION (tls1.2, tls1.3, default): Параметры подключения не изменились
+
+============================================================
+stderr:
+processes:
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+state:
+
+["2", "2", "5", "1", "", "", "", "/updated", "", "", ""]
+exit: 0
+stdout:
+========== Обновить параметры Trojan-подключения ===========
+
+Выбери подключение для действия: обновления Trojan-подключения.
++-+-+-+-+-+-+-+-+-+
+|№|NAME|TAG|PROTOCOL|SECURITY|PORT|SNI|TRANSPORT|FINGERPRINT|
++-+-+-+-+-+-+-+-+-+
+|1|Trojan|trojan-tls|trojan|tls|443|trojan.example|ws|safari|
+|0|Назад||||||||
++-+-+-+-+-+-+-+-+-+
+Подключение: Нажми Enter, чтобы сохранить текущее значение.
+TLS_DOMAIN: LOCAL_PORT: PUBLIC_PORT: WS_PATH: FINGERPRINT: TLS_MIN_VERSION (tls1.2, tls1.3, default): TLS_MAX_VERSION (tls1.2, tls1.3, default): Valid configuration
+Trojan connection updated: Trojan
+Tag: trojan-tls
+TLS_DOMAIN: trojan.example
+PUBLIC_PORT: 443
+LOCAL_PORT: 18101
+WS_PATH: /updated
+FINGERPRINT: safari
+TLS_MIN_VERSION: tls1.2
+TLS_MAX_VERSION: tls1.2
+CADDY_SITE: <ROOT>/etc/caddy/conf.d/trojan.example.caddy
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+Выведи клиентам новые Trojan-ссылки через xray-client link NAME: параметры подключения изменились.
+
+============================================================
+stderr:
+processes:
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["caddy", "validate", "--config", "<CADDY_CANDIDATE>/Caddyfile"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["systemctl", "stop", "xray"]
+["systemctl", "reset-failed", "xray"]
+["systemctl", "restart", "xray"]
+["systemctl", "show", "--property=ActiveState,SubState,NRestarts", "xray"]
+["caddy", "validate", "--config", "<ROOT>/etc/caddy/Caddyfile"]
+["systemctl", "show", "--property=ActiveState,UnitFileState", "caddy"]
+["systemctl", "enable", "--now", "caddy"]
+["systemctl", "reload", "caddy"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+state:
+--- before/SQLite
++++ after/SQLite
+@@ -7 +7 @@
+-["trojan-tls", "Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/tunnel\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
++["trojan-tls", "Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/updated\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
+--- before/config backups
++++ after/config backups
+@@ -3,0 +4 @@
++config.json.bak.20261006120000000003
+--- before/config.json
++++ after/config.json
+@@ -75 +75 @@
+-          "path": "/tunnel"
++          "path": "/updated"
+--- before/etc/caddy/conf.d/trojan.example.caddy
++++ after/etc/caddy/conf.d/trojan.example.caddy
+@@ -7 +7 @@
+-        path /tunnel
++        path /updated
+--- before/etc/caddy/conf.d/trojan.example.caddy.bak.20261006120000000000
++++ after/etc/caddy/conf.d/trojan.example.caddy.bak.20261006120000000000
+@@ -0,0 +1,20 @@
++trojan.example {
++    tls {
++        protocols tls1.2 tls1.2
++    }
++
++    @xray_path {
++        path /tunnel
++        header Connection *Upgrade*
++        header Upgrade websocket
++    }
++    handle @xray_path {
++        reverse_proxy 127.0.0.1:18101
++    }
++
++    handle {
++        root * /usr/share/caddy
++        try_files {path} /index.html
++        file_server
++    }
++}
+
+["2", "2", "5", "1", "", "", "", "/updated", "", "", ""]
+exit: 0
+stdout:
+========== Обновить параметры Trojan-подключения ===========
+
+Выбери подключение для действия: обновления Trojan-подключения.
++-+-+-+-+-+-+-+-+-+
+|№|NAME|TAG|PROTOCOL|SECURITY|PORT|SNI|TRANSPORT|FINGERPRINT|
++-+-+-+-+-+-+-+-+-+
+|1|Trojan|trojan-tls|trojan|tls|443|trojan.example|ws|safari|
+|0|Назад||||||||
++-+-+-+-+-+-+-+-+-+
+Подключение: Нажми Enter, чтобы сохранить текущее значение.
+TLS_DOMAIN: LOCAL_PORT: PUBLIC_PORT: WS_PATH: FINGERPRINT: TLS_MIN_VERSION (tls1.2, tls1.3, default): TLS_MAX_VERSION (tls1.2, tls1.3, default): Параметры подключения не изменились
+
+============================================================
+stderr:
+processes:
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+["/usr/local/bin/xray", "version"]
+state:
+
 ["2", "2", "1"]
 exit: 0
 stdout:
@@ -327,8 +469,8 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -7 +7 @@
--["trojan-tls", "Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/tunnel\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
-+["trojan-tls", "Renamed Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/tunnel\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
+-["trojan-tls", "Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/updated\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
++["trojan-tls", "Renamed Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/updated\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
 
 ["2", "2", "3", "1", "n"]
 exit: 0
@@ -379,7 +521,7 @@ stdout:
 Tag: trojan-tls
 Removed clients: none
 Kept clients with other connections: alice
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000004
 
 ============================================================
 stderr:
@@ -401,11 +543,11 @@ state:
 @@ -4 +3,0 @@
 -["alice", "trojan-tls", "00000000-0000-4000-8000-000000000002", "trojan", "none", "ws", 1, "2026-10-06T12:00:00Z", "{\"password\":\"X1fH-ZM9TBrKrmGsNmjQ8mT3OA94HhblZa_QFPiyCEs\",\"level\":0,\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=trojan-tls\",\"id\":\"00000000-0000-4000-8000-000000000002\",\"protocol\":\"trojan\"}", "{}", "{}"]
 @@ -7 +5,0 @@
--["trojan-tls", "Renamed Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/tunnel\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
+-["trojan-tls", "Renamed Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/updated\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
 --- before/config backups
 +++ after/config backups
-@@ -3,0 +4 @@
-+config.json.bak.20261006120000000003
+@@ -4,0 +5 @@
++config.json.bak.20261006120000000004
 --- before/config.json
 +++ after/config.json
 @@ -49,30 +48,0 @@
@@ -435,7 +577,7 @@ state:
 -        "network": "ws",
 -        "security": "none",
 -        "wsSettings": {
--          "path": "/tunnel"
+-          "path": "/updated"
 -        }
 -      },
 -      "tag": "trojan-tls"

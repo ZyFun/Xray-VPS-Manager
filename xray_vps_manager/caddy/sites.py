@@ -509,7 +509,7 @@ def parse_site_config(path: Path) -> model.SiteConfig:
     port_match = model.REVERSE_PROXY_RE.search(text)
     upstream_transport = "xhttp" if port_match and port_match.group("scheme") else "http"
     route_path = model.normalized_site_match_path(model.first_path_matcher_path(text), upstream_transport)
-    protocols_match = model.PROTOCOLS_RE.search(text)
+    tls_min, tls_max = model.site_tls_versions(text) or ("default", "default")
     modified_at = ""
     if path.exists():
         modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -517,8 +517,8 @@ def parse_site_config(path: Path) -> model.SiteConfig:
         path=path,
         domain=domain,
         local_port=int(port_match.group("port")) if port_match else None,
-        tls_min_version=protocols_match.group("min") if protocols_match else "default",
-        tls_max_version=protocols_match.group("max") if protocols_match else "default",
+        tls_min_version=tls_min,
+        tls_max_version=tls_max,
         modified_at=modified_at,
         upstream_transport=upstream_transport,
         match_path=route_path,
@@ -558,7 +558,7 @@ _CADDY_IMPORT_TOKENS = re.compile(
     r'|(?<!\S)#[^\r\n]*'
     r'|(?<!\S)"(?:\\[\s\S]|[^"\\])*"'
     r'|(?<!\S)`[^`]*`'
-    r'|(?<!\S)<<(?P<marker>[A-Za-z0-9_-]+)\r?\n(?s:.*?)^[ \t]*(?P=marker)',
+    rf'|(?<!\S){model.CADDY_HEREDOC_PATTERN}',
     re.MULTILINE,
 )
 _CADDY_ENV = re.compile(r"\{\$([^}]+)\}")
@@ -676,6 +676,14 @@ def site_config_for_domain(domain: str, conf_dir: Path | None = None) -> model.S
     if not site_path.exists():
         raise FileNotFoundError(f"Caddy site config not found: {site_path}")
     return parse_site_config(site_path)
+
+
+def read_site_tls_versions(domain: str, public_port: int) -> tuple[str, str]:
+    path = site_config_path(domain)
+    versions = model.site_tls_versions(path.read_text(), host=domain, public_port=public_port)
+    if versions is None:
+        raise ValueError(f"Не удалось определить действующие границы TLS сайта {domain}.")
+    return versions
 
 
 def site_config_conflicts_for_domain(domain: str, conf_dir: Path | None = None) -> list[model.SiteConfig]:

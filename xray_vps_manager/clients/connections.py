@@ -296,6 +296,13 @@ def connection_entry(
     return entry
 
 
+def connection_snapshot(config: dict[str, Any], db: dict[str, Any], tag: str) -> dict[str, Any] | None:
+    inbound = next((item for item in managed_connection_inbounds(config) if inbound_tag(item) == tag), None)
+    if inbound is None:
+        return None
+    return {"record": db_managed_connections(db).get(tag), "inbound": inbound}
+
+
 def connection_display_name(config: dict[str, Any], db: dict[str, Any], tag: str) -> str:
     return connection_entry(config, db, tag).get("name") or connection_name_from_tag(tag)
 
@@ -1043,6 +1050,7 @@ def update_trojan_connection(
     fingerprint_value: str | None = None,
     tls_min_version: str | None = None,
     tls_max_version: str | None = None,
+    allow_existing_public_port: bool = False,
 ) -> UpdateTrojanConnectionResult:
     ensure_connections(config, db)
     tag = resolve_connection_identifier(config, db, identifier)
@@ -1068,7 +1076,14 @@ def update_trojan_connection(
     next_public_host = caddy_model.validate_domain(domain or previous_public_host)
     next_public_port = public_port if public_port is not None else previous_public_port
     caddy_enabled = bool(entry.get("caddy", True))
-    if caddy_enabled:
+    # Сценарий может сначала сравнить параметры старого сайта, затем проверить порт перед применением.
+    use_legacy_port = (
+        allow_existing_public_port
+        and next_public_port == previous_public_port
+        and next_public_port != DEFAULT_TROJAN_TLS_PUBLIC_PORT
+    )
+    check_caddy_port = caddy_enabled and not use_legacy_port
+    if check_caddy_port:
         validate_managed_caddy_public_port(next_public_port)
     next_local_port = local_port if local_port is not None else previous_local_port
     next_ws_path = normalize_trojan_ws_path(ws_path) if ws_path is not None else previous_ws_path
@@ -1083,7 +1098,7 @@ def update_trojan_connection(
 
     if port_used_by_other_inbound(config, tag, next_local_port):
         raise ValueError(f"LOCAL_PORT is already used by another inbound: {next_local_port}")
-    if caddy_enabled and (conflicts := public_port_conflicts(config, next_public_port)):
+    if check_caddy_port and (conflicts := public_port_conflicts(config, next_public_port)):
         tags = ", ".join(inbound.get("tag") or "(no-tag)" for inbound in conflicts)
         raise ValueError(
             f"Caddy cannot listen on public port {next_public_port}: "

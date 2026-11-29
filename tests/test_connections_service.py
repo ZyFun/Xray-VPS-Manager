@@ -20,7 +20,7 @@ from xray_vps_manager.caddy import model as caddy_model, sites as caddy_sites
 from xray_vps_manager.clients import connections, connections_service, links, repository
 from xray_vps_manager.core import fs, locks
 from xray_vps_manager.core.errors import ValidationError
-from xray_vps_manager.db import database
+from xray_vps_manager.db import database, schema
 from xray_vps_manager.db.repositories import client_traffic_handoff, client_undo
 from xray_vps_manager.xray.client_routes import client_balancer_tag
 from xray_vps_manager.xray.config import INBOUND_TAG, TROJAN_INBOUND_TAG, find_inbound_by_tag
@@ -48,12 +48,12 @@ def state(box):
     )
 
 
-def seed_starter_file(box, tag=INBOUND_TAG):
+def seed_starter_file(box, tag=INBOUND_TAG, *, protocol="vless"):
     result = box.run_cli("client", "link", "alice", "--connection", tag)
     assert (result.exit_code, result.stderr) == (0, "")
     uri = result.stdout.strip()
     box.paths.initial_link.parent.mkdir(parents=True, exist_ok=True)
-    box.paths.initial_link.write_text(f"INITIAL_PROTOCOL=vless\nCLIENT_URI={uri}\n")
+    box.paths.initial_link.write_text(f"INITIAL_PROTOCOL={protocol}\nCLIENT_URI={uri}\n")
     return uri
 
 
@@ -731,6 +731,351 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
         script_caddy(box)
         seed_starter_file(box)
 
+    def prepare_schema_7(self):
+        with database.write_session() as conn:
+            conn.execute("DROP INDEX idx_activity_alert_events_raw_ref_event")
+            conn.execute("DROP INDEX idx_activity_blocklist_source_event")
+            conn.execute("DELETE FROM schema_migrations WHERE version = 8")
+            conn.execute("PRAGMA user_version = 7")
+
+    def test_trojan_menu_rejects_update_after_selected_tag_is_reused(self):
+        """236-R03: открытая форма не изменяет подключение, получившее тот же тег."""
+        with Sandbox() as box, running_xray(box):
+            script_menu_processes(box)
+            tag = TROJAN_INBOUND_TAG
+            original = box.run_cli("client", *TROJAN, "--no-caddy")
+            self.assertEqual((original.exit_code, original.stderr), (0, ""))
+            original_input = input
+            replacement_state = None
+            calls_after_replacement = None
+
+            def answer(prompt):
+                nonlocal replacement_state, calls_after_replacement
+                if prompt == "TLS_DOMAIN: ":
+                    for args in (
+                        ("remove-connection", tag),
+                        ("add-trojan-connection", "Replacement", "18102", "replacement.example",
+                         "--no-caddy", "--ws-path", "/replacement"),
+                        ("add", "alice", "--connection", tag),
+                    ):
+                        result = box.run_cli("client", *args)
+                        self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                    replacement_state = state(box)
+                    calls_after_replacement = len(box.processes.calls)
+                return original_input(prompt)
+
+            with mock.patch("builtins.input", side_effect=answer):
+                menu = box.run_menu(["2", "2", "5", "1", "", "", "", "/from-first-form", "", "", "", "0", "0", "0"])
+
+            self.assertEqual(menu.exit_code, 0)
+            self.assertIn("Подключение изменилось. Выбери его заново.", menu.stderr)
+            self.assertNotIn("Выведи клиентам новые Trojan-ссылки", menu.stdout)
+            self.assertEqual(state(box), replacement_state)
+            self.assertEqual([call for call in box.processes.calls[calls_after_replacement:]
+                              if call != ("/usr/local/bin/xray", "version")], [])
+            link = box.run_cli("client", "link", "alice", "--connection", tag)
+            self.assertEqual((link.exit_code, link.stderr), (0, ""))
+            self.assertEqual(parse_qs(urlsplit(link.stdout.strip()).query)["path"], ["/replacement"])
+
+    def test_trojan_menu_compares_original_config_with_legacy_users(self):
+        """236-R05: построение строк меню не меняет снимок старого inbound."""
+        with Sandbox() as box, running_xray(box):
+            script_menu_processes(box)
+            tag = TROJAN_INBOUND_TAG
+            for args in ((*TROJAN, "--no-caddy"), ("add", "alice", "--connection", tag)):
+                result = box.run_cli("client", *args)
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            config = box.config()
+            settings = find_inbound_by_tag(config, tag)["settings"]
+            settings["users"] = settings.pop("clients")
+            write_config(box, config)
+
+            def update(ws_path):
+                return box.run_menu(["2", "2", "5", "1", "", "18101", "", ws_path, "", "", "", "0", "0", "0"])
+
+            before = state(box)
+            db_before = box.paths.manager_db.read_bytes()
+            box.processes.calls.clear()
+            unchanged = update("")
+            self.assertEqual((unchanged.exit_code, unchanged.stderr), (0, ""))
+            self.assertIn("Параметры подключения не изменились", unchanged.stdout)
+            self.assertEqual(state(box), before)
+            self.assertEqual(box.paths.manager_db.read_bytes(), db_before)
+            self.assertEqual([call for call in box.processes.calls
+                              if call != ("/usr/local/bin/xray", "version")], [])
+
+            changed = update("/updated")
+            self.assertEqual((changed.exit_code, changed.stderr), (0, ""))
+            self.assertIn("Выведи клиентам новые Trojan-ссылки", changed.stdout)
+            box.assert_restarted(times=1)
+            inbound = find_inbound_by_tag(box.config(), tag)
+            self.assertEqual(inbound["streamSettings"]["wsSettings"]["path"], "/updated")
+            self.assertEqual(inbound["settings"]["clients"], settings["users"])
+
+    def test_repeat_trojan_update_does_not_migrate_an_older_database(self):
+        """236-SR-001: сравнение и выбор в меню не запускают миграцию SQLite."""
+        for entry_point in ("cli", "menu"):
+            with self.subTest(entry_point=entry_point), Sandbox() as box, running_xray(box):
+                free_https_port(box)
+                script_menu_processes(box)
+                created = box.run_cli("client", *TROJAN)
+                self.assertEqual((created.exit_code, created.stderr), (0, ""))
+                self.prepare_schema_7()
+                before = box.paths.manager_db.read_bytes()
+
+                if entry_point == "cli":
+                    unchanged = box.run_cli("client", "update-trojan-connection", "Trojan", "--local-port", "18101")
+                else:
+                    unchanged = box.run_menu(["2", "2", "5", "1", "", "18101", "", "", "", "", "", "0", "0", "0"])
+
+                self.assertEqual((unchanged.exit_code, unchanged.stderr), (0, ""))
+                self.assertIn("Параметры подключения не изменились", unchanged.stdout)
+                self.assertEqual(box.paths.manager_db.read_bytes(), before)
+                with closing(database.connect()) as conn:
+                    self.assertEqual(schema.schema_version(conn), 7)
+
+                changed = box.run_cli("client", "update-trojan-connection", "Trojan", "--ws-path", "/new")
+                self.assertEqual((changed.exit_code, changed.stderr), (0, ""))
+                with closing(database.connect()) as conn:
+                    self.assertEqual(schema.schema_version(conn), schema.CURRENT_SCHEMA_VERSION)
+
+    def test_trojan_update_reports_hot_journal_until_explicit_recovery(self):
+        """236-SR-002: CLI и меню подсказывают явное восстановление без записи."""
+        with Sandbox() as box, running_xray(box):
+            free_https_port(box)
+            script_menu_processes(box)
+            created = box.run_cli("client", *TROJAN)
+            self.assertEqual((created.exit_code, created.stderr), (0, ""))
+            seed_starter_file(box)
+            journal = box.leave_hot_rollback_journal()
+            paths = box.paths
+
+            def files():
+                tracked = (paths.manager_db, journal, paths.config, paths.server_env,
+                           paths.initial_link, paths.caddyfile, *paths.caddy_conf_dir.glob("*"),
+                           *paths.config_dir.glob("*.bak.*"))
+                return {path: path.read_bytes() for path in tracked if path.is_file()}
+
+            before = files()
+            update = ("client", "update-trojan-connection", "Trojan")
+            unchanged = ("--local-port", "18101")
+            options = (unchanged, ("--ws-path", "/updated"))
+            message = "SQLite не может прочитать manager.db до отката незавершённой транзакции."
+            hint = "Выполни xray-vps-manager sqlite migrate, затем повтори обновление Trojan-подключения."
+            for args in options:
+                with self.subTest(args=args):
+                    box.processes.calls.clear()
+                    rejected = box.run_cli(*update, *args)
+                    self.assertEqual(rejected.exit_code, 1)
+                    self.assertIn(message, rejected.stderr)
+                    self.assertIn(hint, rejected.stderr)
+                    self.assertEqual(box.processes.calls, [])
+                    self.assertEqual(files(), before)
+
+            box.processes.calls.clear()
+            menu = box.run_menu(["2", "2", "5", "0", "0", "0"])
+            self.assertEqual(menu.exit_code, 0)
+            self.assertIn(message, menu.stderr)
+            self.assertIn(hint, menu.stderr)
+            self.assertNotIn("TLS_DOMAIN: ", menu.stdout)
+            self.assertEqual([call for call in box.processes.calls
+                              if call != ("/usr/local/bin/xray", "version")], [])
+            self.assertEqual(files(), before)
+
+            recovered = box.run_cli("sqlite", "migrate")
+            self.assertEqual((recovered.exit_code, recovered.stderr), (0, ""))
+            self.assertFalse(journal.exists())
+            box.assert_restarted(times=0)
+            before_retry = files()
+            box.processes.calls.clear()
+            repeated = box.run_cli(*update, *unchanged)
+            self.assertEqual((repeated.exit_code, repeated.stdout, repeated.stderr),
+                             (0, "Параметры подключения не изменились\n", ""))
+            self.assertEqual(files(), before_retry)
+            self.assertEqual(box.processes.calls, [])
+
+    def test_explicit_trojan_tls_update_restores_profile_changed_from_caddy_menu(self):
+        """236-R01: явные границы TLS сверяются с профилем сайта Caddy."""
+        with Sandbox() as box, running_xray(box):
+            free_https_port(box)
+            script_menu_processes(box)
+            created = box.run_cli("client", *TROJAN)
+            self.assertEqual((created.exit_code, created.stderr), (0, ""))
+            site = box.paths.caddy_conf_dir / "trojan.example.caddy"
+            previous_range_comment = "        # protocols tls1.2 tls1.3\n"
+            site.write_text(site.read_text().replace("    tls {\n", "    tls {\n" + previous_range_comment, 1))
+            updated = box.run_menu(["2", "4", "2", "5", "4", "0", "0", "0", "0"])
+            self.assertEqual((updated.exit_code, updated.stderr), (0, ""))
+            self.assertIn(previous_range_comment + "        protocols tls1.3 tls1.3\n", site.read_text())
+            record = repository.load_db_sql()["connections"][TROJAN_INBOUND_TAG]
+            self.assertEqual((record["tlsMinVersion"], record["tlsMaxVersion"]), ("tls1.2", "tls1.3"))
+
+            update = ("client", "update-trojan-connection", "Trojan")
+            before = state(box)
+            box.processes.calls.clear()
+            unchanged = box.run_cli(*update, "--local-port", "18101")
+            self.assertEqual((unchanged.exit_code, unchanged.stdout, unchanged.stderr),
+                             (0, "Параметры подключения не изменились\n", ""))
+            self.assertEqual(state(box), before)
+            self.assertEqual(box.processes.calls, [])
+
+            options = ("--tls-min-version", "tls1.2", "--tls-max-version", "tls1.3")
+            restored = box.run_cli(*update, *options)
+            self.assertEqual((restored.exit_code, restored.stderr), (0, ""))
+            self.assertIn("Выведи клиентам новые Trojan-ссылки", restored.stdout)
+            self.assertIn("protocols tls1.2 tls1.3", site.read_text())
+            self.assertIn(RELOAD, box.processes.calls)
+
+            before = state(box)
+            box.processes.calls.clear()
+            repeated = box.run_cli(*update, *options)
+            self.assertEqual((repeated.exit_code, repeated.stdout, repeated.stderr),
+                             (0, "Параметры подключения не изменились\n", ""))
+            self.assertEqual(state(box), before)
+            self.assertEqual(box.processes.calls, [])
+
+    def test_explicit_default_trojan_tls_restores_profile_after_site_snippet(self):
+        """236-R06: смена TLS выбранного сайта сохраняет соседние блоки и импорт."""
+        with Sandbox() as box, running_xray(box):
+            free_https_port(box)
+            script_menu_processes(box)
+            tls = ("--tls-min-version", "default", "--tls-max-version", "default")
+            created = box.run_cli("client", *TROJAN, *tls)
+            self.assertEqual((created.exit_code, created.stderr), (0, ""))
+            updated = box.run_menu(["2", "4", "2", "5", "4", "0", "0", "0", "0"])
+            self.assertEqual((updated.exit_code, updated.stderr), (0, ""))
+            site = box.paths.caddy_conf_dir / "trojan.example.caddy"
+            content = site.read_text()
+            self.assertIn("protocols tls1.3 tls1.3", content)
+            before = (
+                "(common_headers) {\n    header X-Demo demo\n}\n"
+                "trojan.example:8443 {\n    respond \"other site\" 200\n}\n"
+                + content.replace("trojan.example {\n", "trojan.example {\n    import common_headers\n", 1)
+            )
+            site.write_text(before)
+
+            before_failed_reload = state(box)
+            box.processes.script({RELOAD: [box.processes.result(1, stderr="reload rejected\n"), box.processes.ok()]})
+            failed = box.run_cli("client", "update-trojan-connection", "Trojan", *tls)
+            self.assertEqual(failed.exit_code, 1)
+            self.assertIn("reload rejected", failed.stderr)
+            self.assertEqual(state(box), before_failed_reload)
+            box.processes.script({RELOAD: box.processes.ok()})
+
+            box.processes.calls.clear()
+            result = box.run_cli("client", "update-trojan-connection", "Trojan", *tls)
+
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            self.assertIn("Выведи клиентам новые Trojan-ссылки", result.stdout)
+            expected = before.replace("    tls {\n        protocols tls1.3 tls1.3\n    }\n", "", 1)
+            self.assertEqual(site.read_text(), expected)
+            self.assertIn(RELOAD, box.processes.calls)
+
+            box.processes.calls.clear()
+            repeated = box.run_cli("client", "update-trojan-connection", "Trojan", *tls)
+            self.assertEqual((repeated.exit_code, repeated.stdout, repeated.stderr),
+                             (0, "Параметры подключения не изменились\n", ""))
+            self.assertEqual(site.read_text(), expected)
+            self.assertEqual(box.processes.calls, [])
+
+            site.write_text(expected + "trojan.example {\n    respond \"duplicate\" 200\n}\n")
+            before_duplicate = state(box)
+            rejected = box.run_cli("client", "update-trojan-connection", "Trojan", *tls)
+            self.assertEqual(rejected.exit_code, 1)
+            self.assertIn("Не удалось определить действующие границы TLS сайта trojan.example", rejected.stderr)
+            self.assertEqual(state(box), before_duplicate)
+            self.assertEqual(box.processes.calls, [])
+
+    def test_trojan_tls_update_preserves_neighboring_heredoc(self):
+        """236-R07: многострочный литерал не влияет на выбор и изменение TLS."""
+        with Sandbox() as box, running_xray(box):
+            free_https_port(box)
+            script_menu_processes(box)
+            created = box.run_cli("client", *TROJAN)
+            self.assertEqual((created.exit_code, created.stderr), (0, ""))
+            site = box.paths.caddy_conf_dir / "trojan.example.caddy"
+            before = site.read_bytes() + (
+                b"\ntrojan.example:8443 {\n"
+                b"    respond <<MESSAGE_1\n"
+                b"        trojan.example {\n"
+                b"            import ./literal-only.caddy\n"
+                b"        }\n"
+                b"        MESSAGE_1 200\n"
+                b"}\n"
+            )
+            site.write_bytes(before)
+            update = ("client", "update-trojan-connection", "Trojan")
+            box.processes.calls.clear()
+
+            unchanged = box.run_cli(*update, "--tls-min-version", "tls1.2", "--tls-max-version", "tls1.3")
+
+            self.assertEqual((unchanged.exit_code, unchanged.stdout, unchanged.stderr),
+                             (0, "Параметры подключения не изменились\n", ""))
+            self.assertEqual(site.read_bytes(), before)
+            self.assertEqual(box.processes.calls, [])
+
+            changed = box.run_cli(*update, "--tls-min-version", "tls1.3", "--tls-max-version", "tls1.3")
+            self.assertEqual((changed.exit_code, changed.stderr), (0, ""))
+            self.assertEqual(site.read_bytes(), before.replace(b"protocols tls1.2 tls1.3", b"protocols tls1.3 tls1.3", 1))
+            self.assertIn(RELOAD, box.processes.calls)
+
+    def test_repeat_managed_trojan_update_skips_writes_and_apply(self):
+        with Sandbox() as box, running_xray(box):
+            self.start(box)
+            created = box.run_cli("client", *TROJAN, "--ws-path", "/tunnel", "--fingerprint", "chrome")
+            self.assertEqual((created.exit_code, created.stderr), (0, ""))
+            added = box.run_cli("client", "add", "alice", "--connection", TROJAN_INBOUND_TAG)
+            self.assertEqual((added.exit_code, added.stderr), (0, ""))
+            seed_starter_file(box, TROJAN_INBOUND_TAG, protocol="trojan")
+            paths = box.paths
+            site = paths.caddy_conf_dir / "trojan.example.caddy"
+            update = ("client", "update-trojan-connection", "Trojan")
+
+            def files():
+                return {
+                    path: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+                    for path in (paths.config, paths.manager_db, paths.server_env, paths.initial_link,
+                                 paths.caddyfile, site, *paths.config_dir.glob("*.bak.*"),
+                                 *paths.caddy_conf_dir.glob("*.bak.*"))
+                }
+
+            def check_unchanged(*options):
+                before = files()
+                db_before = box.db_rows("reality_connections", "clients", "client_credentials")
+                box.processes.calls.clear()
+                with mock.patch.object(database, "write_session", wraps=database.write_session) as write, \
+                        mock.patch("socket.socket") as bind_probe:
+                    result = box.run_cli(*update, *options)
+                self.assertEqual((result.exit_code, result.stdout, result.stderr),
+                                 (0, "Параметры подключения не изменились\n", ""))
+                write.assert_not_called()
+                bind_probe.assert_not_called()
+                self.assertEqual(box.processes.calls, [])
+                self.assertEqual(files(), before)
+                self.assertEqual(box.db_rows("reality_connections", "clients", "client_credentials"), db_before)
+
+            check_unchanged("--local-port", "18101")
+            check_unchanged("--domain", " TROJAN.EXAMPLE ", "--local-port", "018101", "--public-port", "443",
+                            "--ws-path", " /tunnel ", "--fingerprint", "CHROME", "--tls-min-version", "TLS1.2",
+                            "--tls-max-version", "TLS1.3")
+
+            options = ("--ws-path", "/updated")
+            box.processes.calls.clear()
+            previous_config = paths.config.read_bytes()
+            changed = box.run_cli(*update, *options)
+            self.assertEqual((changed.exit_code, changed.stderr), (0, ""))
+            self.assertIn("Выведи клиентам новые Trojan-ссылки", changed.stdout)
+            box.assert_restarted(times=1)
+            self.assertIn(RELOAD, box.processes.calls)
+            self.assertIn(previous_config, [path.read_bytes() for path in paths.config_dir.glob("config.json.bak.*")])
+            inbound = find_inbound_by_tag(box.config(), TROJAN_INBOUND_TAG)
+            self.assertEqual(inbound["streamSettings"]["wsSettings"]["path"], "/updated")
+            self.assertEqual(repository.load_db_sql()["connections"][TROJAN_INBOUND_TAG]["wsPath"], "/updated")
+            self.assertIn("/updated", site.read_text())
+            self.assertIn("TROJAN_WS_PATH=/updated", paths.initial_link.read_text())
+
+            check_unchanged(*options)
+
     def test_managed_caddy_add_rejects_custom_public_port_before_writes(self):
         for args in (TLS, (*TROJAN, "--install-caddy")):
             with self.subTest(protocol=args[0]), Sandbox() as box, running_xray(box):
@@ -750,8 +1095,10 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                 self.assertEqual(box.processes.calls, [])
 
     def test_trojan_update_requires_443_when_it_rebuilds_the_managed_site(self):
+        """236-R02: старый публичный порт допустим при повторе без применения."""
         with Sandbox() as box, running_xray(box):
-            self.start(box)
+            free_https_port(box)
+            script_menu_processes(box)
             created = box.run_cli("client", *TROJAN)
             self.assertEqual((created.exit_code, created.stderr), (0, ""))
             occupied = box.run_cli("client", "add-connection", "Reality 8443", "8443", "cdn.example")
@@ -769,6 +1116,21 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                     backups = sorted(box.paths.config_dir.glob("config.json.bak.*"))
                     db_before = box.paths.manager_db.read_bytes()
                     box.processes.calls.clear()
+
+                    if legacy:
+                        unchanged = box.run_cli("client", "update-trojan-connection", "Trojan", "--local-port", "18101")
+                        self.assertEqual((unchanged.exit_code, unchanged.stdout, unchanged.stderr),
+                                         (0, "Параметры подключения не изменились\n", ""))
+                        self.assertEqual(box.processes.calls, [])
+                        menu = box.run_menu(["2", "2", "5", "1", "", "18101", "", "", "", "", "", "0", "0", "0"])
+                        self.assertEqual((menu.exit_code, menu.stderr), (0, ""))
+                        self.assertIn("Параметры подключения не изменились", menu.stdout)
+                        self.assertEqual([call for call in box.processes.calls
+                                          if call != ("/usr/local/bin/xray", "version")], [])
+                        self.assertEqual(state(box), before)
+                        self.assertEqual(box.paths.manager_db.read_bytes(), db_before)
+                        self.assertEqual(sorted(box.paths.config_dir.glob("config.json.bak.*")), backups)
+                        box.processes.calls.clear()
 
                     options = () if legacy else ("--public-port", "8443")
                     result = box.run_cli("client", "update-trojan-connection", "Trojan", "--ws-path", "/new", *options)
@@ -1125,6 +1487,52 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
             self.assertEqual(state(box), (before_files, updated_rows[0]))
             self.assertEqual(len(box.processes.calls), 1)
             box.assert_restarted(times=0)
+
+    def test_trojan_tls_update_rejects_concurrent_site_edit_before_sqlite_migration(self):
+        """236-SR-003: изменение исходного site во время проверки не мигрирует SQLite."""
+        for stored_min in ("tls1.2", "tls1.3"):
+            with self.subTest(stored_min=stored_min), Sandbox() as box, running_xray(box):
+                self.start(box)
+                result = box.run_cli("client", *TROJAN, "--tls-min-version", stored_min)
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                paths = box.paths
+                site = paths.caddy_conf_dir / "trojan.example.caddy"
+                desired = b"protocols tls1.3 tls1.3"
+                original = site.read_bytes().replace(desired, b"protocols tls1.2 tls1.3", 1)
+                site.write_bytes(original)
+                concurrent = original.replace(b"protocols tls1.2 tls1.3", desired, 1)
+                self.assertNotEqual(concurrent, original)
+                self.prepare_schema_7()
+                files, rows = state(box)
+                before_db = paths.manager_db.read_bytes()
+                files[site] = concurrent
+
+                def backups():
+                    return set(box.root.rglob("*.bak.*")) | set(paths.db_backup_dir.glob("*"))
+
+                before_backups = backups()
+
+                def validate(call, **kwargs):
+                    self.assertTrue(is_caddy_candidate_validation(call), call)
+                    staged = Path(call[3]).parent / paths.caddy_conf_dir.name / site.name
+                    self.assertEqual(staged.read_bytes(), concurrent)
+                    self.assertEqual(site.read_bytes(), original)
+                    site.write_bytes(concurrent)
+                    return box.processes.ok()
+
+                box.processes.calls.clear()
+                box.processes.script_program("caddy", validate)
+                result = box.run_cli("client", "update-trojan-connection", "Trojan", "--tls-min-version", "tls1.3")
+
+                self.assertEqual((result.exit_code, result.stdout, result.stderr),
+                                 (1, "", "ERROR: Caddy site изменился. Выберите его заново.\n"))
+                with closing(database.connect(read_only=True)) as conn:
+                    self.assertEqual(schema.schema_version(conn), 7)
+                self.assertEqual(paths.manager_db.read_bytes(), before_db)
+                self.assertEqual(state(box), (files, rows))
+                self.assertEqual(backups(), before_backups)
+                self.assertEqual(len(box.processes.calls), 1)
+                self.assertTrue(is_caddy_candidate_validation(box.processes.calls[0]))
 
     def test_tls_add_reload_failure_restores_xray_sqlite_and_original_caddyfile(self):
         with Sandbox() as box, running_xray(box):
