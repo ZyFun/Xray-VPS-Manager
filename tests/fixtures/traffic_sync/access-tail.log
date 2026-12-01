@@ -1,0 +1,2 @@
+2026/10/20 22:36:24.505678 from tcp:[2001:db8::10]:51003 accepted udp:three.example:443 [trojan-tls >> direct] email: alice|created=2026-03-01T10:00:00Z|connection=trojan-tls
+2026/10/20 22:34:00.404567 from 203.0.113.10:51002 accepted tcp:one.example:443 [trojan-tls -> direct] email: alice|created=2026-03-01T10:00:00Z|connection=trojan-tls
