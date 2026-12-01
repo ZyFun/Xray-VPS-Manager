@@ -39,13 +39,15 @@ def _select(conn, table, predicate, parameters):
     return tuple(map(dict, conn.execute(f"SELECT * FROM {table} WHERE {predicate}", parameters)))
 
 
-def _changed_rows(conn, table, names):
-    key = _CHANGED_TABLES[table][0]
-    return {
-        tuple(row[column] for column in _CHANGED_TABLES[table]): row
-        for name in names
-        for row in _select(conn, table, f"{key} = ?", (name,))
-    }
+def _changed_rows(conn, table, keys):
+    columns = _CHANGED_TABLES[table]
+    rows = {}
+    for key in keys:
+        values = key if isinstance(key, tuple) else (key,)
+        predicate = " AND ".join(f"{column} = ?" for column in columns[:len(values)])
+        for row in _select(conn, table, predicate, values):
+            rows[tuple(row[column] for column in columns)] = row
+    return rows
 
 
 def _restore_rows(conn, table, rows, *, key):
@@ -140,6 +142,15 @@ class ClientUndo:
     cascaded: _CascadeBackup | None = None
 
     @classmethod
+    def capture_transport(cls, conn, tag, *, connection_changed, clients, credentials):
+        scopes = {
+            "reality_connections": (tag,) if connection_changed else (),
+            "clients": tuple(clients),
+            "client_credentials": tuple((name, tag) for name in credentials),
+        }
+        return cls(scopes, {table: _changed_rows(conn, table, keys) for table, keys in scopes.items()})
+
+    @classmethod
     def capture(
         cls, conn, *, resources: ExitStack, clients, connections, routes,
         removed_clients=(), removed_credentials=(), removed_connections=(),
@@ -175,12 +186,12 @@ class ClientUndo:
             raise ConflictError("Клиентские данные изменились после записи. Компенсация прервана.")
         # Сначала убираем созданные credentials и клиентов, затем возвращаем
         # исходные ссылки на подключения. Новые подключения удаляем последними.
-        for table, key in reversed(tuple(_CHANGED_TABLES.items())):
+        for table in reversed(self.scopes):
             if table != "reality_connections":
-                self._delete_created(conn, table, key)
-        for table, key in _CHANGED_TABLES.items():
+                self._delete_created(conn, table, _CHANGED_TABLES[table])
+        for table in self.scopes:
             changed = [row for pk, row in self.before[table].items() if row != self.after[table].get(pk)]
-            _restore_rows(conn, table, changed, key=key)
+            _restore_rows(conn, table, changed, key=_CHANGED_TABLES[table])
         self._delete_created(conn, "reality_connections", _CHANGED_TABLES["reality_connections"])
         if self.cascaded is not None:
             self.cascaded.restore(conn)

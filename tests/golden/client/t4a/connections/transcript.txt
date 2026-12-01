@@ -112,7 +112,7 @@ state:
 +++ after/SQLite
 @@ -7 +7 @@
 -["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"transport\":\"tcp\"}"]
-+["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"xhttp\",\"xhttpPath\":\"/alternate\",\"xhttpMode\":\"packet-up\"}"]
++["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"transport\":\"xhttp\",\"xhttpPath\":\"/alternate\",\"xhttpMode\":\"packet-up\"}"]
 --- before/config backups
 +++ after/config backups
 @@ -1,0 +2 @@
@@ -150,7 +150,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -7 +7 @@
--["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"xhttp\",\"xhttpPath\":\"/alternate\",\"xhttpMode\":\"packet-up\"}"]
+-["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"transport\":\"xhttp\",\"xhttpPath\":\"/alternate\",\"xhttpMode\":\"packet-up\"}"]
 +["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"xhttpExtra\":{\"xPaddingBytes\":\"100-200\"},\"transport\":\"xhttp\",\"xhttpPath\":\"/alternate\",\"xhttpMode\":\"packet-up\"}"]
 --- before/config backups
 +++ after/config backups

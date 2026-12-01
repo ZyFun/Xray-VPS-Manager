@@ -302,6 +302,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("expire-due", "--quiet")
 
     def test_connections(self):
+        """VIREI-256: при смене транспорта в существующей записи меняются транспортные поля."""
         self.check(self.connections)
 
     def connections(self, box, run):

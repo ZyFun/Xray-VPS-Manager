@@ -20,7 +20,9 @@ from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.db.repositories.client_undo import ClientUndo
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
-from xray_vps_manager.xray.config import client_name, clients, inbound_tag, managed_connection_inbounds
+from xray_vps_manager.xray.config import (
+    TRANSPORT_SETTING_KEYS, apply_client_transport, client_name, clients, inbound_tag, managed_connection_inbounds,
+)
 
 
 def db_clients(db: dict[str, Any]) -> dict[str, Any]:
@@ -122,6 +124,50 @@ save_route = sqlite_cascades.upsert_route
 list_routes = sqlite_cascades.list_routes
 delete_route = sqlite_cascades.delete_route
 get_traffic_entry = sqlite_traffic.get_traffic_entry
+list_client_route_entries = sqlite_clients.list_client_route_entries
+
+
+def write_connection_transport(conn, tag, record, previous):
+    """Сохранить подключение, transport его credentials и flow в связанных записях."""
+    if get_connection(conn, tag) != previous:
+        raise ConflictError("Connection settings changed. Reload them and retry.")
+    transport = record["transport"]
+    previous_settings = previous or {}
+    transport_changes = {
+        key: record.get(key)
+        for key in TRANSPORT_SETTING_KEYS
+        if record.get(key) != previous_settings.get(key)
+    }
+    stored_credentials = sqlite_clients.credential_configs_for_connection(conn, tag)
+    client_updates = {}
+    for name, (uuid, client) in sqlite_clients.client_configs_for_connection(conn, tag).items():
+        if isinstance(client, dict) and client:
+            updated = apply_client_transport(dict(client), transport)
+            if updated != client:
+                if not updated and name not in stored_credentials and uuid:
+                    # Пустой JSON не распознаётся как старый credential при enable.
+                    updated["id"] = uuid
+                client_updates[name] = updated
+    credential_updates = {}
+    for name, (old_transport, client) in stored_credentials.items():
+        if isinstance(client, dict):
+            updated = apply_client_transport(dict(client), transport)
+            if (transport, updated) != (old_transport, client):
+                credential_updates[name] = updated
+    undo = ClientUndo.capture_transport(
+        conn, tag, connection_changed=previous is None or bool(transport_changes),
+        clients=client_updates, credentials=credential_updates,
+    )
+    if previous is None:
+        save_connection(conn, tag, record)
+    elif transport_changes:
+        sqlite_connections.update_connection_extra(conn, tag, transport_changes)
+    for name, client in client_updates.items():
+        sqlite_clients.update_client_config(conn, name, client)
+    for name, client in credential_updates.items():
+        sqlite_clients.update_credential_transport(conn, name, tag, transport, client)
+    undo.record_written(conn)
+    return undo
 
 
 def get_credential(conn, name, tag):

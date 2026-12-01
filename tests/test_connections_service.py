@@ -1,6 +1,7 @@
 """Порядок и компенсация изменения подключений через публичный xray-client."""
 
 from contextlib import closing, contextmanager
+from copy import deepcopy
 import os
 from pathlib import Path
 import sqlite3
@@ -17,12 +18,12 @@ from tests.test_client_command_read import script_caddy
 from tests.test_client_manager_lock import lock_is_free
 from tests.test_connection_menu_characterization import script_menu_processes
 from xray_vps_manager.caddy import model as caddy_model, service as caddy_service, sites as caddy_sites
-from xray_vps_manager.clients import connections, connections_service, links, repository
+from xray_vps_manager.clients import connections, connections_service, links, repository, routes
 from xray_vps_manager.core import fs, locks
 from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.db import database, schema
 from xray_vps_manager.db.repositories import client_traffic_handoff, client_undo
-from xray_vps_manager.xray.client_routes import client_balancer_tag
+from xray_vps_manager.xray.client_routes import client_balancer_tag, is_client_balancer_tag
 from xray_vps_manager.xray.config import INBOUND_TAG, TROJAN_INBOUND_TAG, find_inbound_by_tag
 
 
@@ -58,6 +59,36 @@ def seed_starter_file(box, tag=INBOUND_TAG, *, protocol="vless"):
 
 
 class RealityMenuConnectionTests(unittest.TestCase):
+    def test_cli_and_menu_transport_do_not_restore_a_different_connection(self):
+        for entrypoint in ("cli", "menu"):
+            with self.subTest(entrypoint=entrypoint), Sandbox() as box, running_xray(box):
+                script_menu_processes(box)
+                config = box.config()
+                secondary = deepcopy(find_inbound_by_tag(config, INBOUND_TAG))
+                secondary.update(tag="vless-secondary", port=5443)
+                secondary["settings"]["clients"] = [{
+                    "id": "00000000-0000-4000-8000-000000000002", "email": "bob", "flow": "xtls-rprx-vision",
+                }]
+                config["inbounds"].append(secondary)
+                write_config(box, config)
+
+                if entrypoint == "cli":
+                    result = box.run_cli("client", "connection-transport", "Reality", "grpc",
+                                         "--grpc-service-name", "fixture")
+                else:
+                    result = box.run_menu(["2", "1", "7", "1", "2", "fixture", "0", "0", "0"])
+
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                after = box.config()
+                self.assertEqual(find_inbound_by_tag(after, INBOUND_TAG)["streamSettings"]["network"], "grpc")
+                self.assertEqual(find_inbound_by_tag(after, "vless-secondary"), secondary)
+                with database.session() as conn:
+                    self.assertIsNone(repository.get_connection(conn, "vless-secondary"))
+                box.assert_restarted(times=1)
+                repair = box.run_cli("client", "repair", stdin="yes\n")
+                self.assertEqual(repair.exit_code, 1)
+                self.assertIn("Connection vless-secondary is missing from SQLite", repair.stderr)
+
     def test_link_helpers_use_same_default_fingerprint_for_config_only_connection(self):
         with Sandbox() as box:
             script_processes(box)
@@ -722,6 +753,286 @@ class RealityMenuConnectionTests(unittest.TestCase):
                 self.assertEqual(result.stdout.count("Отменено"), 1)
                 self.assertEqual(state(box), before)
                 box.assert_restarted(times=0)
+
+
+class ConnectionTransportScopeTests(unittest.TestCase):
+    OTHER = "vless-other"
+
+    def seed_routed_clients(self, box, unrelated_count):
+        config = box.config()
+        other = deepcopy(find_inbound_by_tag(config, INBOUND_TAG))
+        other.update(tag=self.OTHER, port=5443)
+        other["settings"]["clients"] = []
+        config["inbounds"].append(other)
+        config["outbounds"].extend(
+            {"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": "192.0.2.1", "port": 1080}]}}
+            for tag in ("cascade-active", "cascade-other")
+        )
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "cascade-active"})
+        with database.write_session() as conn:
+            record = repository.get_connection(conn, INBOUND_TAG)
+            repository.save_connection(conn, self.OTHER, dict(record, name="Other", port=5443))
+            for index in range(unrelated_count + 1):
+                name = f"outside-{index}" if index else "alice"
+                item = {"id": f"{index + 10:08x}-0000-4000-8000-000000000000", "email": f"{name}|connection={self.OTHER}"}
+                credential = {"id": item["id"], "client": item, "protocol": "vless", "transport": "tcp"}
+                other["settings"]["clients"].append(item)
+                if index:
+                    repository.save_client(conn, name, {
+                        "id": item["id"], "connection": self.OTHER,
+                        "selectedCascadeTag": "cascade-other", "credentials": {self.OTHER: credential},
+                    })
+                else:
+                    repository.save_credential(conn, name, self.OTHER, credential)
+            conn.execute("UPDATE clients SET selected_cascade_tag = 'cascade-stale' WHERE name = 'alice'")
+            conn.execute("UPDATE clients SET extra_json = '{}' WHERE name = 'alice'")
+        write_config(box, config)
+        return config
+
+    def test_writer_reads_are_bounded_by_selected_connection(self):
+        traced_reads = []
+        for unrelated_count in (0, 25):
+            with self.subTest(unrelated_count=unrelated_count), Sandbox() as box, running_xray(box):
+                script_processes(box)
+                config = self.seed_routed_clients(box, unrelated_count)
+                starter = seed_starter_file(box)
+                expected = deepcopy(config)
+                routes.ensure_all_client_route_config(expected, repository.load_db_sql())
+                statements = []
+                original = database.write_transaction
+
+                @contextmanager
+                def trace_writer(conn):
+                    conn.set_trace_callback(lambda sql: statements.append(" ".join(sql.split())))
+                    try:
+                        with original(conn):
+                            yield conn
+                    finally:
+                        conn.set_trace_callback(None)
+
+                with database.session() as conn:
+                    other_before = dict(conn.execute(
+                        "SELECT * FROM client_credentials WHERE client_name = 'alice' AND connection_tag = ?", (self.OTHER,),
+                    ).fetchone())
+                with mock.patch.object(database, "write_transaction", trace_writer):
+                    result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc",
+                                         "--grpc-service-name", "fixture")
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                routing = box.config()["routing"]
+                self.assertEqual(routing, expected["routing"])
+                balancers = {item["tag"]: item["selector"] for item in routing["balancers"]}
+                client_rules = [rule for rule in routing["rules"] if is_client_balancer_tag(rule.get("balancerTag"))]
+                alice_email = find_inbound_by_tag(config, INBOUND_TAG)["settings"]["clients"][0]["email"]
+                expected_routes = {frozenset((alice_email, f"alice|connection={self.OTHER}")): ["cascade-active"]}
+                expected_routes.update({
+                    frozenset((f"outside-{index}|connection={self.OTHER}",)): ["cascade-other"]
+                    for index in range(1, unrelated_count + 1)
+                })
+                self.assertEqual(len(client_rules), unrelated_count + 1)
+                self.assertEqual(
+                    {frozenset(rule["user"]): balancers[rule["balancerTag"]] for rule in client_rules},
+                    expected_routes,
+                )
+                self.assertEqual(find_inbound_by_tag(box.config(), self.OTHER), find_inbound_by_tag(config, self.OTHER))
+                with database.session() as conn:
+                    alice = conn.execute("SELECT * FROM clients WHERE name = 'alice'").fetchone()
+                    self.assertEqual((alice["selected_cascade_tag"], alice["extra_json"]), ("cascade-stale", "{}"))
+                    self.assertEqual(repository.get_credential(conn, "alice", INBOUND_TAG)["transport"], "grpc")
+                    self.assertEqual(dict(conn.execute(
+                        "SELECT * FROM client_credentials WHERE client_name = 'alice' AND connection_tag = ?", (self.OTHER,),
+                    ).fetchone()), other_before)
+                    self.assertEqual(repository.list_routes(conn), {})
+                start, end = statements.index("BEGIN IMMEDIATE"), statements.index("COMMIT")
+                transaction = statements[start:end]
+                reads = [sql for sql in transaction if sql.startswith("SELECT")]
+                self.assertEqual(len(reads), 10, reads)
+                self.assertTrue(all(" WHERE " in sql for sql in reads), reads)
+                self.assertTrue(all(INBOUND_TAG in sql or "name = 'alice'" in sql for sql in reads), reads)
+                self.assertFalse(any("cascade_routes" in sql or "client_traffic_limit" in sql for sql in reads), reads)
+                writes = [sql for sql in transaction if sql.startswith(("INSERT", "UPDATE", "DELETE"))]
+                self.assertEqual(len(writes), 3, writes)
+                self.assertTrue(writes[0].startswith("UPDATE reality_connections SET extra_json"), writes)
+                self.assertTrue(writes[1].startswith("UPDATE clients SET xray_client_json"), writes)
+                self.assertTrue(writes[2].startswith("UPDATE client_credentials SET transport"), writes)
+                traced_reads.append(reads)
+                uri = box.run_cli("client", "link", "alice", "--connection", INBOUND_TAG).stdout.strip()
+                self.assertEqual(urlsplit(uri).username, urlsplit(starter).username)
+                self.assertEqual(parse_qs(urlsplit(uri).query)["serviceName"], ["fixture"])
+                self.assertIn(f"CLIENT_URI={uri}\n", box.paths.initial_link.read_text())
+                box.assert_restarted(times=1)
+        if len(traced_reads) == 2:
+            self.assertEqual(*traced_reads)
+
+    def test_apply_failure_restores_selected_rows_and_keeps_unrelated_changes(self):
+        with Sandbox() as box:
+            script_processes(box)
+            self.seed_routed_clients(box, 1)
+            seed_starter_file(box)
+            before_files, before_rows = state(box)
+            candidate = box.paths.config.with_suffix(".json.tmp")
+            check = (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate))
+
+            def reject(*args, **kwargs):
+                self.assertEqual(box.paths.config.read_bytes(), before_files[box.paths.config])
+                with database.write_session() as conn:
+                    self.assertEqual(repository.get_connection(conn, INBOUND_TAG)["transport"], "grpc")
+                    self.assertEqual(repository.get_credential(conn, "alice", INBOUND_TAG)["transport"], "grpc")
+                    conn.execute(
+                        "UPDATE client_credentials SET link_metadata_json = ? WHERE client_name = 'alice' AND connection_tag = ?",
+                        ('{"concurrent":true}', self.OTHER),
+                    )
+                return box.processes.result(returncode=1, stderr="transport refused")
+
+            box.processes.script({check: reject})
+            result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc",
+                                 "--grpc-service-name", "fixture")
+
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn("transport refused", result.stderr)
+            self.assertEqual(state(box)[0], before_files)
+            with database.write_session() as conn:
+                retained = repository.get_credential(conn, "alice", self.OTHER)
+                self.assertEqual(retained["linkMetadata"], {"concurrent": True})
+                conn.execute(
+                    "UPDATE client_credentials SET link_metadata_json = '{}' WHERE client_name = 'alice' AND connection_tag = ?",
+                    (self.OTHER,),
+                )
+            self.assertEqual(state(box)[1], before_rows)
+            box.assert_restarted(times=0)
+
+    def test_legacy_primary_flow_changes_then_repair_restores_its_credential(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            starter = seed_starter_file(box)
+            with database.write_session() as conn:
+                conn.execute("DELETE FROM client_credentials WHERE client_name = 'alice' AND connection_tag = ?", (INBOUND_TAG,))
+
+            result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc", "--grpc-service-name", "fixture")
+
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            with database.session() as conn:
+                alice = conn.execute("SELECT xray_client_json FROM clients WHERE name = 'alice'").fetchone()
+                self.assertNotIn("flow", alice["xray_client_json"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM client_credentials").fetchone()[0], 0)
+            result = box.run_cli("client", "repair", stdin="yes\n")
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            with database.session() as conn:
+                credential = repository.get_credential(conn, "alice", INBOUND_TAG)
+                self.assertEqual((credential["id"], credential["transport"]), (urlsplit(starter).username, "grpc"))
+                self.assertNotIn("flow", credential["client"])
+
+    def test_legacy_primary_flow_preserves_uuid_for_enable_after_transport_change(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            disabled = box.run_cli("client", "disable", "alice", "--connection", INBOUND_TAG)
+            self.assertEqual((disabled.exit_code, disabled.stderr), (0, ""))
+            with database.write_session() as conn:
+                uuid = conn.execute("SELECT uuid FROM clients WHERE name = 'alice'").fetchone()[0]
+                conn.execute(
+                    "DELETE FROM client_credentials WHERE client_name = 'alice' AND connection_tag = ?", (INBOUND_TAG,),
+                )
+                conn.execute(
+                    "UPDATE clients SET xray_client_json = '{\"flow\":\"xtls-rprx-vision\"}' WHERE name = 'alice'",
+                )
+
+            changed = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc", "--grpc-service-name", "fixture")
+
+            self.assertEqual((changed.exit_code, changed.stderr), (0, ""))
+            inbound = find_inbound_by_tag(box.config(), INBOUND_TAG)
+            self.assertEqual(inbound["streamSettings"]["network"], "grpc")
+            self.assertEqual(inbound["settings"]["clients"], [])
+            with database.session() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM client_credentials").fetchone()[0], 0)
+                client = conn.execute(
+                    "SELECT uuid, json_extract(xray_client_json, '$.id'), json_extract(xray_client_json, '$.flow') "
+                    "FROM clients WHERE name = 'alice'",
+                ).fetchone()
+                self.assertEqual(tuple(client), (uuid, uuid, None))
+            enabled = box.run_cli("client", "enable", "alice", "--connection", INBOUND_TAG)
+            self.assertEqual((enabled.exit_code, enabled.stderr), (0, ""))
+            clients = find_inbound_by_tag(box.config(), INBOUND_TAG)["settings"]["clients"]
+            self.assertEqual([client["id"] for client in clients], [uuid])
+            self.assertNotIn("flow", clients[0])
+
+    def test_transport_keeps_unrelated_fields_of_the_selected_connection(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            with database.write_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE reality_connections
+                    SET port = 5443, sni = 'stale.example', dest = 'stale.example:443', public_key = NULL,
+                        extra_json = '{"transport":"tcp","fixture":{"flag":null}}'
+                    WHERE tag = ?
+                    """,
+                    (INBOUND_TAG,),
+                )
+
+            result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc", "--grpc-service-name", "fixture")
+
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            self.assertEqual(find_inbound_by_tag(box.config(), INBOUND_TAG)["port"], 443)
+            with database.session() as conn:
+                row = conn.execute("SELECT * FROM reality_connections WHERE tag = ?", (INBOUND_TAG,)).fetchone()
+                self.assertEqual((row["port"], row["sni"], row["dest"], row["public_key"]),
+                                 (5443, "stale.example", "stale.example:443", None))
+                record = repository.get_connection(conn, INBOUND_TAG)
+                self.assertEqual(record["fixture"], {"flag": None})
+                self.assertEqual((record["transport"], record["grpcServiceName"]), ("grpc", "fixture"))
+                self.assertNotIn("security", record)
+
+    def test_transport_cycle_updates_credential_with_empty_xray_json(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            with database.write_session() as conn:
+                conn.execute(
+                    "UPDATE client_credentials SET xray_client_json = '{\"flow\":\"xtls-rprx-vision\"}' "
+                    "WHERE client_name = 'alice' AND connection_tag = ?", (INBOUND_TAG,),
+                )
+                uuid = repository.get_credential(conn, "alice", INBOUND_TAG)["id"]
+            self.assertTrue(uuid)
+
+            for args, expected_json in (
+                (("grpc", "--grpc-service-name", "fixture"), "{}"),
+                (("tcp",), '{"flow":"xtls-rprx-vision"}'),
+            ):
+                with self.subTest(transport=args[0]):
+                    change = box.run_cli("client", "connection-transport", INBOUND_TAG, *args)
+                    self.assertEqual((change.exit_code, change.stderr), (0, ""))
+                    inbound = find_inbound_by_tag(box.config(), INBOUND_TAG)
+                    self.assertEqual(inbound["streamSettings"]["network"], args[0])
+                    with database.session() as conn:
+                        row = conn.execute(
+                            "SELECT credential_uuid, transport, xray_client_json FROM client_credentials "
+                            "WHERE client_name = 'alice' AND connection_tag = ?", (INBOUND_TAG,),
+                        ).fetchone()
+                    self.assertEqual(tuple(row), (uuid, args[0], expected_json))
+                    listed = box.run_cli("client", "list")
+                    self.assertEqual((listed.exit_code, listed.stderr), (0, ""))
+                    self.assertRegex(listed.stdout, rf"(?m)^\|[^\n]*\balice\b[^\n]*\|\s+{args[0]}\s+\|")
+
+    def test_starter_file_uses_the_uuid_fallback_for_a_disabled_credential(self):
+        for keep_json_id in (True, False):
+            with self.subTest(keep_json_id=keep_json_id), Sandbox() as box, running_xray(box):
+                script_processes(box)
+                original = seed_starter_file(box)
+                disabled = box.run_cli("client", "disable", "alice", "--connection", INBOUND_TAG)
+                self.assertEqual((disabled.exit_code, disabled.stderr), (0, ""))
+                with database.write_session() as conn:
+                    conn.execute("UPDATE client_credentials SET credential_uuid = NULL WHERE client_name = 'alice'")
+                    if not keep_json_id:
+                        conn.execute(
+                            "UPDATE client_credentials SET xray_client_json = json_remove(xray_client_json, '$.id') "
+                            "WHERE client_name = 'alice'",
+                        )
+
+                result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc", "--grpc-service-name", "fixture")
+
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                self.assertFalse(find_inbound_by_tag(box.config(), INBOUND_TAG)["settings"]["clients"])
+                fields = dict(line.split("=", 1) for line in box.paths.initial_link.read_text().splitlines())
+                self.assertEqual(urlsplit(fields["CLIENT_URI"]).username, urlsplit(original).username)
+                self.assertEqual((fields["TRANSPORT"], fields["GRPC_SERVICE_NAME"]), ("grpc", "fixture"))
 
 
 class ConnectionCaddyCompensationTests(unittest.TestCase):
