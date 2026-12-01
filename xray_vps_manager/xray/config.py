@@ -41,6 +41,7 @@ TLS_INBOUND_TAG = "vless-tls"
 TROJAN_INBOUND_TAG = "trojan-tls"
 DEFAULT_CONNECTION_NAME = "default"
 REALITY_TRANSPORTS = ("tcp", "grpc", "xhttp")
+TRANSPORT_SETTING_KEYS = ("transport", "grpcServiceName", "xhttpPath", "xhttpMode", "xhttpExtra")
 DEFAULT_REALITY_TRANSPORT = "tcp"
 DEFAULT_GRPC_SERVICE_NAME = "vless-grpc"
 DEFAULT_XHTTP_PATH = "/vless-xhttp"

@@ -19,6 +19,7 @@ from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_traffic_handoff
 from xray_vps_manager.xray import apply as xray_apply
+from xray_vps_manager.xray import client_routes
 from xray_vps_manager.xray import config as xray
 
 
@@ -364,11 +365,57 @@ def add_trojan_caddy_connection(name, domain, *, local_port, public_port, instal
 
 
 def update_transport(identifier, transport, **options):
-    def edit(config, db):
-        result = connections.update_connection_transport(config, db, identifier, transport, **options)
-        return _Edit(result, env_tag=result.tag if result.tag == xray.INBOUND_TAG else "")
+    with manager_lock(purpose="connection-transport"):
+        config = service.load_working_config()
+        # Изменения подключений, credentials и выбора каскадов проходят под
+        # manager_lock. Трафик и парсер пишут в другие таблицы.
+        with database.report_errors(), database.session(read_snapshot=True) as conn, database.transaction(conn):
+            previous = repository.list_connections(conn)
+            route_db = {}
+            if client_routes.client_routes_allowed(config):
+                route_db["clients"] = repository.list_client_route_entries(conn)
+        db = {"connections": deepcopy(previous)}
+        try:
+            result = connections.update_connection_transport(config, db, identifier, transport, **options)
+            tag = result.tag
+            env = _values_for_connection(config, db, tag) if tag == xray.INBOUND_TAG else None
+            # Маршруты используют действующий выбор или каскад по умолчанию.
+            # Дополненные при пересборке метаданные остаются в рабочем снимке.
+            routes.ensure_all_client_route_config(config, route_db)
+            xray.ensure_api_rule_first(config)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValidationError(str(exc)) from exc
 
-    return _change("connection-transport", edit, refresh_link=True)
+        undo = None
+        applied = None
+
+        def remember_apply(result):
+            nonlocal applied
+            applied = result
+
+        def restore_transport():
+            with database.report_errors(), database.write_session() as conn:
+                undo.restore(conn)
+
+        try:
+            with database.report_errors(), database.write_session() as conn:
+                undo = repository.write_connection_transport(conn, tag, db["connections"][tag], previous.get(tag))
+            applied = xray_apply.apply_config(config, on_applied=remember_apply)
+        except BaseException as error:
+            if undo is None:
+                raise
+            actions = []
+            if not isinstance(error, ApplyConfigError) and applied is not None and applied.backup is not None:
+                actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied.backup)))
+            actions.append(("Данные подключений SQLite", restore_transport))
+            compensate(error, actions)
+
+        try:
+            link_error = _refresh_initial_link(config, pending_env=env)
+        finally:
+            if env is not None:
+                _update_connection_env(env)
+        return ConnectionChange(result, applied.backup, link_error=link_error)
 
 
 def update_xhttp_extra(identifier, extra):

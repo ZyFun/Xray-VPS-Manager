@@ -332,13 +332,13 @@ state:
 +++ after/SQLite
 @@ -2 +2 @@
 -["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", null]
-+["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", null]
++["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", null]
 @@ -4 +4 @@
 -["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", "{}"]
 +["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "grpc", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", "{}"]
 @@ -6 +6 @@
 -["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{}"]
-+["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"grpc\",\"grpcServiceName\":\"fixture-grpc\"}"]
++["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"transport\":\"grpc\",\"grpcServiceName\":\"fixture-grpc\"}"]
 --- before/config backups
 +++ after/config backups
 @@ -3,0 +4 @@
@@ -427,8 +427,8 @@ state:
 -["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "grpc", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", "{}"]
 +["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "xhttp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", "{}"]
 @@ -6 +6 @@
--["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"grpc\",\"grpcServiceName\":\"fixture-grpc\"}"]
-+["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"xhttp\",\"xhttpPath\":\"/upload\",\"xhttpMode\":\"packet-up\"}"]
+-["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"transport\":\"grpc\",\"grpcServiceName\":\"fixture-grpc\"}"]
++["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"transport\":\"xhttp\",\"xhttpPath\":\"/upload\",\"xhttpMode\":\"packet-up\"}"]
 --- before/config backups
 +++ after/config backups
 @@ -4,0 +5 @@
@@ -540,7 +540,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -6 +6 @@
--["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"xhttp\",\"xhttpPath\":\"/upload\",\"xhttpMode\":\"packet-up\"}"]
+-["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"transport\":\"xhttp\",\"xhttpPath\":\"/upload\",\"xhttpMode\":\"packet-up\"}"]
 +["vless-reality", "Reality", 6443, "other-sni.example", "other-sni.example:443", "firefox", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"xhttpExtra\":{\"xPaddingBytes\":\"150-300\",\"noGRPCHeader\":true,\"noSSEHeader\":false,\"scMaxEachPostBytes\":512000,\"scMinPostsIntervalMs\":50,\"scMaxBufferedPosts\":12,\"scStreamUpServerSecs\":\"20-80\",\"xmux\":{\"maxConcurrency\":\"8-12\",\"maxConnections\":0,\"cMaxReuseTimes\":0,\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":15},\"downloadSettings\":{\"address\":\"download.example\",\"port\":443,\"network\":\"xhttp\",\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"download.example\",\"fingerprint\":\"chrome\",\"alpn\":[\"h2\"]},\"xhttpSettings\":{\"path\":\"/download\",\"mode\":\"packet-up\"}}},\"transport\":\"xhttp\",\"xhttpPath\":\"/upload\",\"xhttpMode\":\"packet-up\"}"]
 --- before/config backups
 +++ after/config backups
@@ -665,8 +665,8 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -2 +2 @@
--["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", null]
-+["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
+-["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", null]
++["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", null]
 @@ -4 +4 @@
 -["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "xhttp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", "{}"]
 +["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]

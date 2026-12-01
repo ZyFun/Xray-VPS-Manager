@@ -24,6 +24,7 @@ from xray_vps_manager.xray.config import (
     DEFAULT_TROJAN_WS_PATH,
     INBOUND_TAG,
     TLS_INBOUND_TAG,
+    TRANSPORT_SETTING_KEYS,
     TROJAN_INBOUND_TAG,
     apply_client_transport,
     apply_reality_transport,
@@ -937,7 +938,7 @@ def update_connection_transport(
     xhttp_mode: str = "",
     xhttp_extra: dict[str, Any] | None = None,
 ) -> UpdateConnectionTransportResult:
-    ensure_connections(config, db)
+    """Подготовить новый inbound и метаданные выбранного подключения."""
     tag = resolve_connection_identifier(config, db, identifier)
     inbound = find_inbound_by_tag(config, tag)
     security = db_managed_connections(db).get(tag, {}).get("security") or inbound.get("streamSettings", {}).get("security") or "reality"
@@ -967,19 +968,9 @@ def update_connection_transport(
 
     connections = db_managed_connections(db)
     entry = connections.setdefault(tag, {"tag": tag, "name": connection_name_from_tag(tag)})
-    for key in ("transport", "grpcServiceName", "xhttpPath", "xhttpMode", "xhttpExtra"):
+    for key in TRANSPORT_SETTING_KEYS:
         entry.pop(key, None)
     entry.update(settings)
-    for name, client_entry in db_clients(db).items():
-        credentials = client_credentials.normalize_entry_credentials(client_entry)
-        credential = credentials.get(tag)
-        if credential:
-            client = dict(credential.get("client") or {})
-            if client:
-                apply_client_transport(client, settings["transport"])
-                credential["client"] = client
-                credential["transport"] = settings["transport"]
-                client_credentials.sync_legacy_fields(client_entry)
 
     return UpdateConnectionTransportResult(
         tag=tag,

@@ -149,7 +149,7 @@ class RealityTransportTests(unittest.TestCase):
             },
         )
 
-    def test_update_existing_connection_to_grpc_removes_client_flow(self) -> None:
+    def test_update_existing_connection_to_grpc_removes_inbound_client_flow(self) -> None:
         item = {
             "id": CLIENT_ID,
             "flow": "xtls-rprx-vision",
@@ -169,13 +169,6 @@ class RealityTransportTests(unittest.TestCase):
                     "fingerprint": "chrome",
                 }
             },
-            "clients": {
-                "alice": {
-                    "id": CLIENT_ID,
-                    "connection": "vless-reality",
-                    "client": dict(item),
-                }
-            },
         }
 
         result = client_connections.update_connection_transport(
@@ -191,7 +184,6 @@ class RealityTransportTests(unittest.TestCase):
         self.assertEqual(stream["network"], "grpc")
         self.assertEqual(stream["grpcSettings"], {"serviceName": "svc"})
         self.assertNotIn("flow", config["inbounds"][0]["settings"]["clients"][0])
-        self.assertNotIn("flow", db["clients"]["alice"]["client"])
         self.assertEqual(db["connections"]["vless-reality"]["grpcServiceName"], "svc")
 
     def test_add_client_to_xhttp_connection_has_no_vision_flow(self) -> None:
