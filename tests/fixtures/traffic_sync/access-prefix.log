@@ -1,0 +1,2 @@
+2026/10/20 22:21:20.101234 from 203.0.113.10:51000 accepted tcp:one.example:443 [vless-reality -> direct] email: alice|created=2025-12-01T10:00:00Z
+2026/10/20 22:24:00.202345 from 198.51.100.10:51001 accepted tcp:two.example:443 [vless-reality -> direct] email: alice|created=2025-11-01T10:00:00Z

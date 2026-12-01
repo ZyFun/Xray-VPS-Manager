@@ -1,15 +1,13 @@
-"""xray-traffic-sync на реальной SQLite: golden-прогоны и запись истории дельтами (VIREI-247)."""
+"""Характеризация трафика T5 и регрессии записи истории дельтами (VIREI-247)."""
 
-from contextlib import redirect_stdout
+from contextlib import closing
 from datetime import datetime, timezone
-from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
 import unittest
 from unittest import mock
 
-from xray_vps_manager.commands import traffic_sync
 from xray_vps_manager.core import clock
 from tests.support.sandbox import Sandbox
 from xray_vps_manager.db import database
@@ -31,6 +29,7 @@ TROJAN_PASSWORD = "alice-trojan-password-0123456789abcdef"
 RUN1 = datetime(2026, 10, 20, 22, 30, tzinfo=timezone.utc)
 RUN2 = datetime(2026, 10, 20, 22, 45, tzinfo=timezone.utc)
 RUN3 = datetime(2026, 10, 20, 23, 5, tzinfo=timezone.utc)
+REPORT_TIME = datetime(2026, 10, 21, 21, 5, tzinfo=timezone.utc)
 STAMP1 = "2026-10-20T22:30:00Z"
 STAMP2 = "2026-10-20T22:45:00Z"
 STAMP3 = "2026-10-20T23:05:00Z"
@@ -121,13 +120,11 @@ def client_record(uuid: str, created: str, credentials: dict) -> dict:
 
 
 class TrafficSyncSandbox:
-    """Временные manager.db, config.json и server.env для прогонов `traffic_sync.sync()`."""
+    """Временные manager.db, config.json и server.env для прогонов xray-traffic-sync."""
 
-    def __init__(self, test: unittest.TestCase) -> None:
+    def __init__(self, test: unittest.TestCase, *, now: datetime = RUN1) -> None:
         self.test = test
-        self.box = Sandbox(now=RUN1.isoformat(), tz=MANAGER_TIMEZONE, db=None)
-        self.box.__enter__()
-        test.addCleanup(self.box.__exit__, None, None, None)
+        self.box = test.enterContext(Sandbox(now=now.isoformat(), tz="UTC", db=None))
         self.root = self.box.root
         self.db_path = self.box.paths.manager_db
         self.box.paths.server_env.write_text(f'MANAGER_TIMEZONE="{MANAGER_TIMEZONE}"\n')
@@ -163,19 +160,20 @@ class TrafficSyncSandbox:
             connection.close()
 
     def run(self, instant: datetime, stats) -> str:
-        """Прогон `traffic_sync.sync()`; `stats` — имя фикстуры `statsquery` или {email: (uplink, downlink)}."""
+        """Запускает CLI с файлом statsquery или счётчиками {email: (uplink, downlink)}."""
         if isinstance(stats, str):
             stdout = (FIXTURES / stats).read_text()
         else:
             stdout = statsquery_output(stats)
         command = ("/usr/local/bin/xray", "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
         self.box.processes.script({command: self.box.processes.ok(stdout)})
-        output = StringIO()
-        with clock.frozen(instant), redirect_stdout(output):
-            result = traffic_sync.sync()
-        self.test.assertEqual(result, 0, output.getvalue())
-        self.test.assertIn("statsquery", self.box.processes.calls[-1])
-        return output.getvalue()
+        calls_before = len(self.box.processes.calls)
+        with clock.frozen(instant):
+            result = self.box.run_cli("traffic-sync")
+        self.test.assertEqual(result.exit_code, 0, (result.stdout, result.stderr))
+        self.test.assertEqual(result.stderr, "")
+        self.test.assertEqual(self.box.processes.calls[calls_before:], [command])
+        return result.stdout
 
     def rows(self, table: str, *, with_rowid: bool = False) -> list:
         columns, order = TABLES[table]
@@ -426,6 +424,140 @@ class TrafficSyncGoldenTests(unittest.TestCase):
         output = self.sandbox.run(RUN3, "statsquery-run3.json")
         self.assertNotIn("Repaired", output)
         self.assertEqual(self.sandbox.state(), EXPECTED_AFTER_RUN3)
+
+
+class TrafficT5Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sandbox = TrafficSyncSandbox(self, now=REPORT_TIME)
+        self.box = self.sandbox.box
+        seed_golden(self.sandbox)
+
+    def test_last_online_tracks_access_log_per_credential(self) -> None:
+        access_log = self.box.paths.access_log
+        access_log.write_bytes((FIXTURES / "access-prefix.log").read_bytes())
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+
+        first_seen = ("2026-10-20T22:21:20Z", "access-log", "2026-10-20T22:21:20Z")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], first_seen)
+        self.assertEqual(self.sandbox.rows("credential_traffic_totals")[1][7:10], first_seen)
+
+        with access_log.open("ab") as log:
+            log.write((FIXTURES / "access-tail.log").read_bytes())
+        # Повторяем счётчики: новое время берётся из журнала даже без дельты трафика.
+        self.sandbox.run(RUN2, "statsquery-run1.json")
+
+        latest_seen = ("2026-10-20T22:36:24Z", "access-log", "2026-10-20T22:36:24Z")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], latest_seen)
+        credentials = {row[:2]: row[7:10] for row in self.sandbox.rows("credential_traffic_totals")}
+        self.assertEqual(credentials[("alice", "trojan-tls")], latest_seen)
+        self.assertEqual(credentials[("alice", "vless-reality")], first_seen)
+
+    def test_reads_unprocessed_access_log_tail_in_one_call(self) -> None:
+        """Текущее поведение, баг XR-REV-039"""
+        access_log = self.box.paths.access_log
+        prefix = (FIXTURES / "access-prefix.log").read_bytes()
+        tail = (FIXTURES / "access-tail.log").read_bytes()
+        access_log.write_bytes(prefix)
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        with access_log.open("ab") as log:
+            log.write(tail)
+
+        reads = []
+        original_open = Path.open
+
+        def watch_access_log(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            if path != access_log:
+                return handle
+            watched = mock.MagicMock(wraps=handle)
+            watched.__enter__.return_value = watched
+            watched.__exit__.side_effect = handle.__exit__
+            watched.__iter__.side_effect = lambda: iter(handle)
+
+            def record_read(size=-1, /):
+                offset = handle.tell()
+                data = handle.read(size)
+                reads.append((offset, size, data))
+                return data
+
+            watched.read.side_effect = record_read
+            return watched
+
+        with mock.patch.object(Path, "open", watch_access_log):
+            self.sandbox.run(RUN2, "statsquery-run1.json")
+
+        self.assertEqual(reads, [(len(prefix), -1, tail)])
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(
+                connection.execute("SELECT offset FROM file_offsets WHERE name = 'traffic-access-log'").fetchone()[0],
+                len(prefix) + len(tail),
+            )
+
+    def test_reports_and_limits_keep_raw_traffic_with_total_multiplier(self) -> None:
+        env = self.box.paths.server_env
+        multiplier_env = env.read_text() + "TRAFFIC_TOTAL_MULTIPLIER=1.5\n"
+        env.write_text(multiplier_env + "TRAFFIC_TOTAL_MULTIPLIER_ENABLED=true\n")
+        for instant, fixture in (
+            (RUN1, "statsquery-run1.json"),
+            (RUN2, "statsquery-run2.json"),
+            (RUN3, "statsquery-run3.json"),
+        ):
+            self.sandbox.run(instant, fixture)
+        self.assertEqual(self.sandbox.state(), EXPECTED_AFTER_RUN3)
+
+        # Уже 22 октября по Москве. Обе credentials дают видимую в отчётах дельту.
+        self.sandbox.run(REPORT_TIME, {
+            ALICE_VLESS: (70 + 5 * 1024, 90 + 7 * 1024),
+            ALICE_TROJAN: (6 + 2 * 1024, 7 + 3 * 1024),
+            BOB: (5, 30),
+        })
+        raw_traffic = self.sandbox.state()
+        self.assertIn(("alice", "2026-10-22", 0, 7 * 1024, 10 * 1024), raw_traffic["traffic_history"])
+        with closing(self.sandbox.open()) as connection:
+            sqlite_clients.set_traffic_limit(connection, "alice", "daily", 20 * 1024, STAMP1)
+            sqlite_clients.set_traffic_limit(connection, "bob", "monthly", 4096, STAMP1)
+
+        sync = self.box.paths.sbin_dir / "xray-traffic-sync"
+        sync.parent.mkdir(parents=True)
+        sync.touch()
+        self.box.processes.script({
+            (sync, "--quiet"): self.box.processes.ok(),
+            ("/usr/local/bin/xray", "version"): self.box.processes.ok("Xray 26.1.0\n"),
+        })
+        reports = {}
+        for setting in ("true", "false"):
+            env.write_text(multiplier_env + f"TRAFFIC_TOTAL_MULTIPLIER_ENABLED={setting}\n")
+            reports[setting] = self.client_reports(sync)
+            menu = self.box.run_menu(["4", "1", "0", "0", "0"])
+            self.assertEqual(menu.exit_code, 0, (menu.stdout, menu.stderr))
+            self.assertEqual(menu.stderr, "")
+            self.assertRegex(menu.stdout, r"\| TOTAL +\| 21\.31KB +\|")
+            if setting == "true":
+                self.assertRegex(menu.stdout, r"\| TOTAL x1\.5 +\| 31\.97KB +\|")
+            else:
+                self.assertNotRegex(menu.stdout, r"\| TOTAL x")
+            self.assertEqual(self.sandbox.state(), raw_traffic)
+
+        self.assertEqual(reports["true"], reports["false"])
+        self.box.assert_golden("traffic/t5/reports", {"stdout.txt": reports["false"]})
+
+    def client_reports(self, sync: Path) -> str:
+        transcript = []
+        for argv in (
+            ("traffic-summary",),
+            ("traffic-day", "alice"),
+            ("traffic-week", "alice"),
+            ("traffic-month", "alice"),
+            ("traffic-period", "alice", "2026-10-21", "2026-10-21"),
+            ("limit-list",),
+        ):
+            calls_before = len(self.box.processes.calls)
+            result = self.box.run_cli("client", *argv)
+            self.assertEqual(result.exit_code, 0, (argv, result.stdout, result.stderr))
+            self.assertEqual(result.stderr, "", argv)
+            self.assertEqual(self.box.processes.calls[calls_before:], [(str(sync), "--quiet")], argv)
+            transcript.append(f"$ xray-client {' '.join(argv)}\n{result.stdout}")
+        return "\n".join(transcript)
 
 
 RUN1_COUNTERS = {
