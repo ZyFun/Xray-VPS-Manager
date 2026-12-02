@@ -562,6 +562,18 @@ def validate_config(*, runner: CaddyCommandRunner | None = None) -> None:
     _run(["caddy", "validate", "--config", str(paths().caddyfile)], runner=runner)
 
 
+def adapt_config() -> dict:
+    """Прочитать маршруты основного Caddyfile с учётом импортов."""
+    try:
+        result = process.run(["caddy", "adapt", "--config", str(paths().caddyfile)], timeout=20, check=True)
+        adapted = json.loads(result.stdout)
+        if not isinstance(adapted, dict):
+            raise ValueError("Caddy adapter did not return a JSON object")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise StateError("Could not adapt the main Caddyfile.", detail=str(exc)) from exc
+    return adapted
+
+
 @manager_lock(purpose="set up Caddy config")
 def install_and_reload(*, runner: CaddyCommandRunner | None = None) -> bool:
     installed_now = install_caddy_if_needed(runner)

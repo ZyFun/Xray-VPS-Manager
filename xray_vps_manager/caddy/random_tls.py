@@ -155,15 +155,11 @@ def apply_random_tls_switch(
     config = config or read_random_tls_config(domain=domain)
     with manager_lock(purpose="randomize Caddy site TLS"), random_tls_lock():
         site = sites.site_config_for_domain(config.domain)
-        local_port = site.local_port or config.local_port
         tls_min, tls_max = choose_random_tls_pair(site.tls_min_version, site.tls_max_version, chooser=chooser)
-        result = service.update_site_config(
-            config.domain,
-            local_port,
+        result = service.update_site_tls_config(
+            site.path,
             tls_min_version=tls_min,
             tls_max_version=tls_max,
-            upstream_transport=site.upstream_transport,
-            route_path=site.match_path,
             runner=runner,
         )
     return RandomTlsApplyResult(

@@ -1,5 +1,6 @@
 import inspect
 import io
+import json
 import os
 import tempfile
 import sqlite3
@@ -13,7 +14,9 @@ from unittest import mock
 from xray_vps_manager.commands import test as test_command
 from xray_vps_manager.db import schema
 from tests.support.sandbox import Sandbox
+from tests.test_connection_menu_characterization import script_menu_processes
 from xray_vps_manager.caddy import service as caddy_service, sites
+from xray_vps_manager.clients.connections import make_tls_xhttp_inbound
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import outbound_links
 
@@ -357,6 +360,25 @@ class XrayTestCommandTests(unittest.TestCase):
 
         self.assertIn("route reached Xray", result)
 
+    def test_xhttp_endpoint_probe_encodes_path_and_query_separately(self) -> None:
+        cases = (
+            ("/путь", b"GET /%D0%BF%D1%83%D1%82%D1%8C/ HTTP/1.1"),
+            ("/путь/%2F?next=%2f&tag=имя+foo",
+             b"GET /%D0%BF%D1%83%D1%82%D1%8C/%252F/?next=%2f&tag=%D0%B8%D0%BC%D1%8F+foo HTTP/1.1"),
+            ("/percent%?q=%25", b"GET /percent%25/?q=%25 HTTP/1.1"),
+            ("/a[b]!@,;=?q=a[b]!", b"GET /a%5Bb%5D%21@,;=/?q=a[b]! HTTP/1.1"),
+        )
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            for path, request_line in cases:
+                with self.subTest(path=path):
+                    test_command.probe_caddy_endpoint({
+                        "protocol": "vless", "transport": "xhttp", "domain": "api.example.com", "path": path,
+                    })
+                    request, = tls.sendall.call_args.args
+                    self.assertEqual(request.splitlines()[0], request_line)
+
     def test_caddy_endpoint_probe_rejects_json_or_html_fallback(self) -> None:
         item = {
             "protocol": "vless",
@@ -415,6 +437,707 @@ class XrayTestCommandTests(unittest.TestCase):
                     diag,
                     now=datetime(2026, 6, 23, tzinfo=timezone.utc),
                 )
+
+    def test_tls_diagnostics_checks_xhttp_proxy_route_and_session_paths(self) -> None:
+        domain = "api.example.com"
+        local_port = 10100
+        inbound = make_tls_xhttp_inbound("vless-tls", local_port, xhttp_path="/secure")
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": local_port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [inbound]},
+        })
+        box = self.enterContext(Sandbox())
+        script_menu_processes(box)
+        site = sites.write_site_config(domain, local_port, route_path="/secure")
+        legacy = site.read_text()
+        flat = f"{domain} {{\n    reverse_proxy h2c://127.0.0.1:{local_port}\n}}\n"
+        with_trojan = legacy.replace(
+            "    handle {",
+            '    @ws {\n        path /ws\n        header Connection *Upgrade*\n        header Upgrade websocket\n    }\n'
+            "    handle @ws {\n        reverse_proxy 127.0.0.1:10101\n    }\n"
+            "    handle {",
+        )
+
+        cases = (
+            ("legacy prefix with fallback", legacy, ()),
+            ("session prefix", legacy.replace("/secure*", "/secure/*"), ()),
+            ("inline prefix", flat.replace("reverse_proxy ", "reverse_proxy /secure/* "), ()),
+            ("separate named reverse proxy", flat.replace(
+                "    reverse_proxy ", "    @xhttp path /secure*\n    reverse_proxy @xhttp ",
+            ), ()),
+            ("disjoint Trojan WebSocket", with_trojan, ()),
+            ("Trojan WebSocket under xHTTP prefix", with_trojan.replace("path /ws", "path /secure/ws"), ()),
+            ("competing path-only handle", legacy.replace(
+                "    @xray_path path", '    handle /secure/* {\n        respond "other" 200\n    }\n    @xray_path path',
+            ), ("route path mismatch",)),
+            ("streaming proxy option", legacy.replace(
+                "h2c://127.0.0.1:10100\n",
+                "h2c://127.0.0.1:10100 {\n            flush_interval -1\n        }\n",
+            ), ()),
+            ("exact path", legacy.replace("/secure*", "/secure"), ("route path mismatch",)),
+            ("different prefix", legacy.replace("/secure*", "/other*"), ("route path mismatch",)),
+            ("single session", legacy.replace("/secure*", "/secure/session/*"), ("route path mismatch",)),
+            ("different upstream", legacy.replace(":10100", ":10101"), ("upstream mismatch",)),
+            ("different transport", legacy.replace("h2c://", ""), ("upstream transport mismatch",)),
+            ("different matcher", legacy.replace(
+                "    handle @xray_path", "    @other path /other*\n    handle @other",
+            ), ("route path mismatch",)),
+            ("named method restriction", legacy.replace(
+                "@xray_path path /secure*", "@xray_path {\n        path /secure*\n        method GET\n    }",
+            ), ("route path mismatch",)),
+            ("fallback shadows proxy", legacy.replace(
+                "    @xray_path path /secure*\n    handle @xray_path {\n"
+                "        reverse_proxy h2c://127.0.0.1:10100\n    }",
+                "    reverse_proxy h2c://127.0.0.1:10100",
+            ), ("route path mismatch",)),
+        )
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            for name, content, warnings in cases:
+                with self.subTest(name=name):
+                    site.write_text(content)
+                    if warnings:
+                        with self.assertRaises(RuntimeError) as raised:
+                            test_command.check_tls_diagnostics(diag, now=now)
+                        for warning in warnings:
+                            self.assertIn(warning, str(raised.exception))
+                    else:
+                        result = test_command.check_tls_diagnostics(diag, now=now)
+                        self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1")
+
+            site.write_text(flat)
+            inbound["streamSettings"]["xhttpSettings"]["path"] = "/different"
+            with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound path mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+            inbound["streamSettings"]["xhttpSettings"]["path"] = "/secure"
+            for listen in ("127.0.0.2", "::1"):
+                with self.subTest(listen=listen):
+                    inbound["listen"] = listen
+                    with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound listen mismatch"):
+                        test_command.check_tls_diagnostics(diag, now=now)
+            inbound["listen"] = "0.0.0.0"
+            self.assertEqual(test_command.check_tls_diagnostics(diag, now=now),
+                             "TLS certificate diagnostics OK: direct=0, caddy=1")
+            del diag.context["client_db"]["connections"]["vless-tls"]["localPort"]
+            inbound["port"] = local_port + 1
+            with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound port mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+    def test_deep_tls_diagnostics_probes_normalized_xhttp_path_with_query(self) -> None:
+        domain = "api.example.com"
+        local_port = 10100
+        box = self.enterContext(Sandbox())
+        script_menu_processes(box)
+        site = sites.write_site_config(domain, local_port, route_path="/secure/")
+        self.assertIn("/secure/*", site.read_text())
+        inbound = make_tls_xhttp_inbound("vless-tls", local_port, xhttp_path="/secure/")
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": local_port, "xhttpPath": "/secure?probe=1",
+            }}},
+            "config": {"inbounds": [inbound]},
+        })
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+            result = test_command.check_tls_diagnostics(
+                diag, now=datetime(2026, 6, 23, tzinfo=timezone.utc), deep=True,
+            )
+
+        self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1, endpoint=1")
+        request, = tls.sendall.call_args.args
+        self.assertEqual(request.splitlines()[0], b"GET /secure/?probe=1 HTTP/1.1")
+
+    def test_tls_diagnostics_rejects_unimported_xhttp_site(self) -> None:
+        domain = "api.example.com"
+        local_port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, local_port)
+        box.paths.caddyfile.write_text(f"{domain} {{\n    respond 204\n}}\n")
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        adapted = {"apps": {"http": {"servers": {"srv0": {
+            "listen": [":443"],
+            "routes": [{
+                "match": [{"host": [domain]}],
+                "handle": [{"handler": "subroute", "routes": [
+                    {"handle": [{"handler": "static_response", "status_code": 204}]},
+                ]}],
+                "terminal": True,
+            }],
+        }}}}}
+        box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": local_port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", local_port, xhttp_path="/secure")]},
+        })
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 204 No Content\r\n\r\n"
+            for deep in (False, True):
+                with self.subTest(deep=deep), self.assertRaisesRegex(RuntimeError, "upstream.*main Caddyfile"):
+                    test_command.check_tls_diagnostics(
+                        diag, now=datetime(2026, 6, 23, tzinfo=timezone.utc), deep=deep,
+                    )
+        self.assertEqual(box.processes.calls, [adapt, adapt])
+
+    def test_xhttp_diagnostics_confirms_path_and_upstream_in_the_effective_route(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, port)
+        box.paths.caddyfile.write_text(f"{domain} {{\n    reverse_proxy /wrong/* h2c://127.0.0.1:{port}\n}}\n")
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        proxy = {
+            "handler": "reverse_proxy",
+            "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+            "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+        }
+        respond = {"handler": "static_response", "status_code": 204}
+        host_match = {"host": [domain]}
+
+        def site(*branches):
+            return {
+                "match": [host_match], "terminal": True,
+                "handle": [{"handler": "subroute", "routes": list(branches)}],
+            }
+
+        catch_all = site({"handle": [proxy]})
+        cases = (
+            ("upstream for a different path", [
+                site({"match": [{"path": ["/wrong/*"]}], "handle": [proxy]}),
+            ]),
+            ("earlier terminal host and path", [
+                {"match": [dict(host_match, path=["/secure/*"])], "terminal": True, "handle": [respond]},
+                catch_all,
+            ]),
+            ("earlier response inside a subroute", [
+                site({"handle": [{"handler": "subroute", "routes": [
+                    {"handle": [respond]}, {"handle": [proxy]},
+                ]}]}),
+            ]),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 204 No Content\r\n\r\n"
+            for name, routes in cases:
+                adapted = {"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": routes}}}}}
+                box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+                for deep in (False, True):
+                    with self.subTest(case=name, deep=deep), self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                        test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+
+    def test_xhttp_diagnostics_accepts_earlier_handle_to_same_upstream(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, port)
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        proxy = {
+            "handler": "reverse_proxy",
+            "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+            "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+        }
+
+        def handle(handler, pattern):
+            route = {"group": "group0", "handle": [{"handler": "subroute", "routes": [{"handle": [handler]}]}]}
+            if pattern:
+                route["match"] = [{"path": [pattern]}]
+            return route
+
+        cases = (
+            ("same upstream and prefix", proxy, "/secure/*", False),
+            ("same upstream and catch-all", proxy, None, False),
+            ("only exact path", proxy, "/elsewhere/*", True),
+            ("static response", {"handler": "static_response", "status_code": 404}, "/secure/*", True),
+            ("another upstream", {**proxy, "upstreams": [{"dial": "127.0.0.1:10101"}]}, "/secure/*", True),
+            ("rewritten path", {**proxy, "rewrite": {"uri": "/wrong/"}}, "/secure/*", True),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            for name, first, second_path, warning in cases:
+                site = {
+                    "match": [{"host": [domain]}], "terminal": True,
+                    "handle": [{"handler": "subroute", "routes": [handle(first, "/secure/"), handle(proxy, second_path)]}],
+                }
+                adapted = {"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": [site]}}}}}
+                box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+                for deep in (False, True):
+                    with self.subTest(case=name, deep=deep):
+                        if warning:
+                            with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                                test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                        else:
+                            result = test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                            self.assertIn("TLS certificate diagnostics OK: direct=0, caddy=1", result)
+
+    def test_xhttp_diagnostics_uses_internal_https_listener_with_public_443(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, port)
+        box.paths.caddyfile.write_text("{\n    https_port 1443\n}\nimport conf.d/*.caddy\n")
+        connections = {"vless-tls": {
+            "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+            "publicHost": domain, "publicPort": 443, "localPort": port, "xhttpPath": "/secure",
+        }}
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": connections},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        server = {"listen": [":1443"], "routes": [{
+            "match": [{"host": [domain]}],
+            "handle": [{
+                "handler": "reverse_proxy",
+                "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+                "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+            }],
+        }]}
+        http = {"https_port": 1443, "servers": {"srv0": server}}
+        adapted = {"apps": {"http": http}}
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection") as connect, mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            normal = test_command.check_tls_diagnostics(diag, now=now)
+            deep = test_command.check_tls_diagnostics(diag, now=now, deep=True)
+            self.assertEqual(connect.call_args_list, [mock.call((domain, 443), timeout=6)] * 3)
+
+            connections["vless-tls"]["publicPort"] = 8443
+            with self.assertRaisesRegex(RuntimeError, "h2c upstream.*8443"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+            connections["vless-tls"]["publicPort"] = 443
+            route = server["routes"][0]
+            http["servers"]["srv1"] = {"listen": [":443"], "routes": [
+                {**route, "match": [{"host": [domain], "path": ["/wrong/*"]}]},
+            ]}
+            box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+            with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+            http["servers"]["srv1"]["listen"] = ["127.0.0.1:443"]
+            box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+            self.assertEqual(test_command.check_tls_diagnostics(diag, now=now, deep=True), deep)
+
+            server["listen"] = ["127.0.0.1:1443"]
+            box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+            self.assertEqual(test_command.check_tls_diagnostics(diag, now=now, deep=True), deep)
+
+            server["protocols"] = ["h3"]
+            box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+            with self.assertRaisesRegex(RuntimeError, "h2c upstream.*1443"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+        self.assertEqual(normal, "TLS certificate diagnostics OK: direct=0, caddy=1")
+        self.assertEqual(deep, "TLS certificate diagnostics OK: direct=0, caddy=1, endpoint=1")
+
+    def test_xhttp_diagnostics_checks_public_bind_when_loopback_shares_port(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, port)
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        proxy = {
+            "handler": "reverse_proxy",
+            "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+            "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+        }
+        respond = {"handler": "static_response", "status_code": 204}
+
+        def server(address, handler):
+            return {"listen": [address], "routes": [{"match": [{"host": [domain]}], "handle": [handler]}]}
+
+        cases = (
+            ("IPv4 loopback route only", {
+                "srv0": server("127.0.0.1:443", proxy), "srv1": server("192.0.2.10:443", respond),
+            }, True),
+            ("IPv6 loopback route only", {
+                "srv0": server("[::1]:443", proxy), "srv1": server("192.0.2.10:443", respond),
+            }, True),
+            ("public route", {
+                "srv0": server("127.0.0.1:443", respond), "srv1": server("192.0.2.10:443", proxy),
+            }, False),
+            ("different routes on two possible public binds", {
+                "srv0": server("192.0.2.10:443", proxy), "srv1": server("192.0.2.20:443", respond),
+            }, True),
+            ("same route on two possible public binds", {
+                "srv0": server("192.0.2.10:443", proxy), "srv1": server("192.0.2.20:443", proxy),
+            }, False),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 204 No Content\r\n\r\n"
+            for name, servers, warning in cases:
+                box.processes.script({adapt: box.processes.ok(json.dumps({"apps": {"http": {"servers": servers}}}))})
+                for deep in (False, True):
+                    with self.subTest(case=name, deep=deep):
+                        if warning:
+                            with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                                test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                        else:
+                            result = test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                            self.assertIn("TLS certificate diagnostics OK: direct=0, caddy=1", result)
+
+    def test_xhttp_diagnostics_requires_local_tls_over_tcp_on_the_selected_port(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        sites.write_site_config(domain, port)
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "publicPort": 443, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        proxy = {
+            "handler": "reverse_proxy",
+            "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+            "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+        }
+        respond = {"handler": "static_response", "status_code": 204}
+
+        def server(listener_port, handler, **settings):
+            return {
+                "listen": [f":{listener_port}"],
+                "routes": [{"match": [{"host": [domain]}], "handle": [handler]}],
+                **settings,
+            }
+
+        cases = (
+            ("configured HTTP port", {"http_port": 443}, {}, False),
+            ("explicit HTTP site", {}, {"automatic_https": {"skip": [domain]}}, False),
+            ("automatic HTTPS disabled", {}, {"automatic_https": {"disable": True}}, False),
+            ("automatic HTTPS enabled", {}, {}, True),
+            ("manual TLS policy", {}, {"automatic_https": {"disable": True}, "tls_connection_policies": [{}]}, True),
+            ("HTTP/3 only", {}, {"protocols": ["h3"]}, False),
+            ("HTTP/1 and HTTP/3", {}, {"protocols": ["h1", "h3"]}, True),
+            ("HTTP/3 only on one address", {}, {
+                "listen": [":443", ":5443"], "protocols": ["h1", "h3"], "listen_protocols": [["h3"], None],
+            }, False),
+            ("HTTP/2 enabled by address override", {}, {"protocols": ["h3"], "listen_protocols": [["h2"]]}, True),
+            ("HTTP/1 inherited by address override", {}, {"protocols": ["h1"], "listen_protocols": [["", "h3"]]}, True),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection") as connect, mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            for name, http_settings, public_settings, warning in cases:
+                http = {"https_port": 1443, **http_settings, "servers": {
+                    "plain_or_tls": server(443, respond, **public_settings),
+                    "internal_tls": server(1443, proxy),
+                }}
+                raw = json.dumps({"apps": {"http": http}})
+                box.processes.script({adapt: box.processes.ok(raw)})
+                for deep in (False, True):
+                    with self.subTest(case=name, deep=deep):
+                        if warning:
+                            with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                                test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                        else:
+                            result = test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+                            self.assertIn("TLS certificate diagnostics OK: direct=0, caddy=1", result)
+            self.assertEqual(connect.call_args_list, [mock.call((domain, 443), timeout=6)] * (3 * len(cases)))
+
+    def test_tls_diagnostics_uses_effective_competing_xhttp_paths(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        site_template = """api.example.com {{
+    @maintenance path {matcher}
+    handle @maintenance {{
+        respond 204
+    }}
+    @xhttp path /secure*
+    handle @xhttp {{
+        reverse_proxy h2c://127.0.0.1:10100
+    }}
+}}
+"""
+        cases = (
+            ('"/secure/"', ["/secure/"], True),
+            ("{$MAINTENANCE_PATH}", ["/secure/*"], True),
+            ("{$MAINTENANCE_PATH}", [], True),
+            ("{$MAINTENANCE_PATH}", ["/maintenance/*"], False),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            for raw_path, effective_paths, warning in cases:
+                with self.subTest(raw_path=raw_path, effective_paths=effective_paths):
+                    sites.write_site_text(domain, site_template.format(matcher=raw_path))
+                    branches = [
+                        {
+                            "group": "group0",
+                            "match": [{"path": effective_paths}],
+                            "handle": [{"handler": "static_response", "status_code": 204}],
+                        },
+                        {
+                            "group": "group0",
+                            "match": [{"path": ["/secure*"]}],
+                            "handle": [{
+                                "handler": "reverse_proxy",
+                                "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+                                "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+                            }],
+                        },
+                    ]
+                    adapted = {"apps": {"http": {"servers": {"srv0": {
+                        "listen": [":443"],
+                        "routes": [{
+                            "match": [{"host": [domain]}],
+                            "handle": [{"handler": "subroute", "routes": branches}],
+                        }],
+                    }}}}}
+                    box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+                    if warning:
+                        with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                            test_command.check_tls_diagnostics(diag, now=now)
+                    else:
+                        result = test_command.check_tls_diagnostics(diag, now=now)
+                        self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1")
+
+    def test_tls_diagnostics_selects_each_proxy_on_shared_site(self) -> None:
+        domain = "api.example.com"
+        box = self.enterContext(Sandbox())
+        script_menu_processes(box)
+        xhttp = """    handle /secure/* {
+        reverse_proxy h2c://127.0.0.1:10100
+    }
+"""
+        trojan = """    @ws {
+        path /ws
+        header Connection *Upgrade*
+        header Upgrade websocket
+    }
+    handle @ws {
+        reverse_proxy 127.0.0.1:10101
+    }
+"""
+        connections = {
+            "vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": 10100, "xhttpPath": "/secure",
+            },
+            "trojan-tls": {
+                "protocol": "trojan", "security": "tls", "transport": "ws", "caddy": True,
+                "publicHost": domain, "localPort": 10101, "wsPath": "/ws",
+            },
+        }
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": connections},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", 10100, xhttp_path="/secure")]},
+        })
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            for first, second in ((xhttp, trojan), (trojan, xhttp)):
+                with self.subTest(first=first.splitlines()[0]):
+                    sites.write_site_text(domain, f"{domain} {{\n{first}{second}}}\n")
+                    result = test_command.check_tls_diagnostics(diag, now=now)
+                    self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=2")
+
+            connections["trojan-tls"]["wsPath"] = "/other"
+            with self.assertRaisesRegex(RuntimeError, "trojan-tls: Caddy route path mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+    def test_tls_diagnostics_respects_adapted_handle_order(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        box = self.enterContext(Sandbox())
+        diagnose = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain, "localPort": port, "xhttpPath": "/secure",
+            }}},
+            "config": {"inbounds": [make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure")]},
+        })
+        proxy = {
+            "handler": "reverse_proxy",
+            "transport": {"protocol": "http", "versions": ["h2c", "2"]},
+            "upstreams": [{"dial": f"127.0.0.1:{port}"}],
+        }
+        respond = {"handler": "static_response", "status_code": 204}
+        cases = (
+            ("/*", "/secure/*", False, False),
+            ("/ws", "", True, False),
+            ("/secure/", "/secure/*", True, True),
+        )
+        adapt = ("caddy", "adapt", "--config", str(box.paths.caddyfile))
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            for fallback_path, proxy_path, fallback_first, warning in cases:
+                with self.subTest(fallback_path=fallback_path, proxy_path=proxy_path):
+                    matcher = f" {proxy_path}" if proxy_path else ""
+                    sites.write_site_text(domain, (
+                        f"{domain} {{\n"
+                        f"    handle {fallback_path} {{\n        respond 204\n    }}\n"
+                        f"    handle{matcher} {{\n        reverse_proxy h2c://127.0.0.1:{port}\n    }}\n"
+                        "}\n"
+                    ))
+                    fallback = {"group": "group0", "match": [{"path": [fallback_path]}], "handle": [respond]}
+                    upstream = {"group": "group0", "handle": [proxy]}
+                    if proxy_path:
+                        upstream["match"] = [{"path": [proxy_path]}]
+                    branches = [fallback, upstream] if fallback_first else [upstream, fallback]
+                    adapted = {"apps": {"http": {"servers": {"srv0": {
+                        "listen": [":443"],
+                        "routes": [{
+                            "match": [{"host": [domain]}],
+                            "handle": [{"handler": "subroute", "routes": branches}],
+                        }],
+                    }}}}}
+                    box.processes.script({adapt: box.processes.ok(json.dumps(adapted))})
+                    if warning:
+                        with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch"):
+                            test_command.check_tls_diagnostics(diagnose, now=now)
+                    else:
+                        result = test_command.check_tls_diagnostics(diagnose, now=now)
+                        self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1")
+
+    def test_tls_diagnostics_uses_inbound_when_xhttp_path_is_missing_in_sqlite(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        inbound = make_tls_xhttp_inbound("vless-tls", port, xhttp_path="/secure?probe=1")
+        box = self.enterContext(Sandbox())
+        script_menu_processes(box)
+        sites.write_site_config(domain, port)
+        config = {"inbounds": []}
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": {
+                "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+                "publicHost": domain,
+            }}},
+            "config": config,
+        })
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound not found"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+            config["inbounds"] = [dict(inbound, listen="::1")]
+            with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound listen mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+            config["inbounds"] = [dict(inbound, port=port + 1)]
+            with self.assertRaisesRegex(RuntimeError, "Xray xHTTP inbound port mismatch"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+            config["inbounds"] = [inbound]
+            sites.write_site_config(domain, port, route_path="/wrong")
+            with self.assertRaisesRegex(RuntimeError, "Caddy route path mismatch.*secure"):
+                test_command.check_tls_diagnostics(diag, now=now)
+
+            sites.write_site_config(domain, port, route_path="/secure/")
+            result = test_command.check_tls_diagnostics(diag, now=now, deep=True)
+
+        self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1, endpoint=1")
+        request, = tls.sendall.call_args.args
+        self.assertEqual(request.splitlines()[0], b"GET /secure/?probe=1 HTTP/1.1")
+
+    def test_tls_diagnostics_uses_xray_root_when_inbound_xhttp_path_is_unset(self) -> None:
+        domain = "api.example.com"
+        port = 10100
+        inbound = make_tls_xhttp_inbound("vless-tls", port)
+        entry = {
+            "protocol": "vless", "security": "tls", "transport": "xhttp", "caddy": True,
+            "publicHost": domain, "localPort": port,
+        }
+        diag = SimpleNamespace(context={
+            "client_db": {"connections": {"vless-tls": entry}},
+            "config": {"inbounds": [inbound]},
+        })
+        box = self.enterContext(Sandbox())
+        script_menu_processes(box)
+        sites.write_site_config(domain, port)
+        now = datetime(2026, 6, 23, tzinfo=timezone.utc)
+        with mock.patch("socket.create_connection"), mock.patch("ssl.create_default_context") as ssl_context:
+            tls = ssl_context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = self.valid_cert(domain)
+            tls.recv.return_value = b"HTTP/1.1 400 Bad Request\r\n\r\n"
+            for xhttp_settings in ({}, {"path": ""}):
+                inbound["streamSettings"]["xhttpSettings"] = xhttp_settings
+                entry.pop("xhttpPath", None)
+                for stored_path in (None, "/vless-xhttp"):
+                    if stored_path is not None:
+                        entry["xhttpPath"] = stored_path
+                    for deep in (False, True):
+                        with self.subTest(xhttp_settings=xhttp_settings, stored_path=stored_path, deep=deep):
+                            with self.assertRaisesRegex(
+                                RuntimeError, "Xray xHTTP inbound path mismatch: / != /vless-xhttp/",
+                            ):
+                                test_command.check_tls_diagnostics(diag, now=now, deep=deep)
+
+                entry["xhttpPath"] = "/"
+                with self.subTest(xhttp_settings=xhttp_settings, stored_path="/"):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Xray xHTTP inbound path mismatch for generated link: / != /vless-xhttp/",
+                    ):
+                        test_command.check_tls_diagnostics(diag, now=now, deep=True)
+                    request, = tls.sendall.call_args.args
+                    self.assertEqual(request.splitlines()[0], b"GET / HTTP/1.1")
+
+            inbound["streamSettings"]["xhttpSettings"]["path"] = "/"
+            result = test_command.check_tls_diagnostics(diag, now=now, deep=True)
+            self.assertEqual(result, "TLS certificate diagnostics OK: direct=0, caddy=1, endpoint=1")
 
     def test_deprecated_trojan_websocket_warning_is_clear(self) -> None:
         diag = SimpleNamespace(
