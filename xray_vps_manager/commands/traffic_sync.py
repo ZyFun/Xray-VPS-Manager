@@ -20,6 +20,7 @@ from xray_vps_manager.db.repositories.client_traffic_handoff import DB_FIELD, en
 from xray_vps_manager.traffic import consistency as traffic_consistency
 from xray_vps_manager.traffic import history as traffic_history
 from xray_vps_manager.traffic import repository as traffic_repository
+from xray_vps_manager.xray.accesslog import parse_access_line
 
 from xray_vps_manager.runner import command_entry
 
@@ -30,7 +31,6 @@ ACCESS_LOG_PATH = Path("/var/log/xray/access.log")
 INBOUND_TAG = "vless-reality"
 STATS_SERVER = "127.0.0.1:10085"
 HISTORY_RETENTION_MONTHS = 6
-ACCESS_RE = re.compile(r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? .* email: (.+)$')
 
 
 def log(message):
@@ -371,10 +371,10 @@ def sync_access_log(
         return seen
 
     for raw_line in data.decode("utf-8", errors="replace").splitlines():
-        match = ACCESS_RE.match(raw_line)
-        if not match:
+        event = parse_access_line(raw_line)
+        if not event or not event.email:
             continue
-        email = match.group(2).strip()
+        email = event.email
         match_key = email_to_credential.get(email)
         if match_key is None:
             name = split_email(email)
@@ -383,7 +383,7 @@ def sync_access_log(
         if match_key is None:
             continue
         name, connection_tag = match_key
-        event_time = access_time_to_iso(match.group(1))
+        event_time = access_time_to_iso(event.time)
         if claim_legacy_seed is not None:
             claim_legacy_seed(match_key)
         if retired and match_key in retired:
