@@ -70,18 +70,44 @@ def script_menu_processes(box):
         "systemctl restart caddy": processes.ok(),
     })
 
-    def site_route(host, content):
+    def reverse_proxy(match):
+        proxy = {
+            "handler": "reverse_proxy",
+            "upstreams": [{"dial": f"127.0.0.1:{match['port']}"}],
+        }
+        if match["scheme"] == "h2c://":
+            proxy["transport"] = {"protocol": "http", "versions": ["h2c", "2"]}
+        return proxy
+
+    def diagnostic_routes(address, content):
+        routes = []
+        for branch in caddy_model._site_http_branches(content, address):
+            matcher = {"path": list(branch.patterns)} if branch.patterns != ("*",) else {}
+            for kind, *arguments in branch.conditions:
+                if kind == "header":
+                    name, *values = arguments
+                    matcher.setdefault("header", {})[name] = values
+                else:
+                    matcher[kind] = arguments
+            body = "\n".join(" ".join(row) for row in branch.body)
+            handlers = [reverse_proxy(match) for match in caddy_model.REVERSE_PROXY_RE.finditer(body)]
+            route = {"handle": handlers or [{"handler": "static_response", "status_code": 204}]}
+            if matcher:
+                route["match"] = [matcher]
+            routes.append(route)
+        return routes
+
+    def site_route(host, content, *, for_diagnostics=False):
         # Фикстуры меню используют явные loopback upstream. Ответ Caddy
         # оформлен как JSON с вложенным subroute для выбранного домена.
         lines = content.splitlines()
         start, end = caddy_model.first_site_block_line_span(lines)
         body = "\n".join(line for line in lines[start + 1:end] if not line.lstrip().startswith("#"))
-        proxy = {
-            "handler": "reverse_proxy",
-            "upstreams": [{"dial": f"127.0.0.1:{match['port']}"}
-                          for match in caddy_model.REVERSE_PROXY_RE.finditer(body)],
-        }
-        routes = [{"handle": [proxy]}]
+        routes = (
+            diagnostic_routes(caddy_model.first_site_address(content), content)
+            if for_diagnostics
+            else [{"handle": [reverse_proxy(match)]} for match in caddy_model.REVERSE_PROXY_RE.finditer(body)]
+        )
         if dynamic := re.search(r"(?m)^[ \t]*dynamic a (\S+) ([0-9]+)", body):
             routes.append({"handle": [{
                 "handler": "reverse_proxy",
@@ -93,13 +119,17 @@ def script_menu_processes(box):
         }
 
     def caddy(call, **kwargs):
-        if not (is_caddy_candidate_validation(call) or is_caddy_candidate_adapt(call)):
+        main_adapt = call == ["caddy", "adapt", "--config", str(box.paths.caddyfile)]
+        if not (is_caddy_candidate_validation(call) or is_caddy_candidate_adapt(call) or main_adapt):
             raise AssertionError(f"Неизвестная команда Caddy: {call}")
         config = Path(call[3])
         assert config.is_file()
         if is_caddy_candidate_validation(call):
             return processes.ok()
-        https_port = re.search(r"(?m)^\s*https_port[ \t]+([0-9]+)", config.read_text())
+        text = config.read_text()
+        if main_adapt and not re.search(r"(?m)^\s*import[ \t]", text):
+            return processes.ok("{}")
+        https_port = re.search(r"(?m)^\s*https_port[ \t]+([0-9]+)", text)
         default_port = https_port[1] if https_port else "443"
         servers = {}
         for path in sorted((config.parent / "conf.d").glob("*.caddy")):
@@ -109,7 +139,7 @@ def script_menu_processes(box):
             interfaces = bind[1].split() if bind else [""]
             listeners = [f"{interface}:{port or default_port}" for interface in interfaces]
             server = servers.setdefault(" ".join(listeners), {"listen": listeners, "routes": []})
-            server["routes"].append(site_route(host, content))
+            server["routes"].append(site_route(host, content, for_diagnostics=main_adapt))
         return processes.ok(json.dumps({"apps": {"http": {"servers": servers}}}))
 
     processes.script_program("caddy", caddy)
@@ -379,7 +409,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             action(CONNECTIONS, "3")
 
     def test_managed_caddy_uses_443_in_metadata_links_and_tls_diagnostics(self):
-        """XR-REV-064: порт ссылки совпадает с публичным портом управляемого Caddy."""
+        """XR-REV-064: Caddy использует 443. VIREI-257: штатный xHTTP proxy проходит диагностику."""
         with self.scenario("xr_rev_064_public_port") as (box, action):
             free_https_port(box)
             output = action(REALITY, "2", "2", "TLS", "tls.example", "18100", "1", "/secure", "", "n", "2", "")
@@ -393,6 +423,9 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
                     self.assertEqual((link.hostname, link.port), (domain, 443))
                     site = (box.paths.caddy_conf_dir / f"{domain}.caddy").read_text()
                     self.assertEqual(site.splitlines()[0], f"{domain} {{")
+                    if tag == "vless-tls":
+                        self.assertIn("\n    reverse_proxy h2c://127.0.0.1:18100\n", site)
+                        self.assertNotIn("@xray_path", site)
                     with closing(sqlite3.connect(box.paths.manager_db)) as connection:
                         row, = connection.execute(
                             "SELECT extra_json FROM reality_connections WHERE tag = ?", (tag,),
@@ -400,6 +433,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
                     self.assertEqual(json.loads(row)["publicPort"], 443)
             self.assertNotIn("https_port", box.paths.caddyfile.read_text())
             diag = test_command.Diagnostics()
+            test_command.check_config_json(diag)
             test_command.check_client_db(diag)
 
             with (
@@ -415,7 +449,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             self.assertCountEqual(connect.call_args_list, [
                 mock.call(("trojan.example", 443), timeout=6), mock.call(("tls.example", 443), timeout=6),
             ])
-            self.assertNotIn("TLS handshake/certificate check failed", "\n".join(diag.warnings))
+            self.assertEqual(diag.warnings, [])
 
     def assert_site_link(self, box, tag, domain, port):
         link = urlsplit(self.seed_cli(box, "link", "alice", "--connection", tag).strip())
@@ -429,8 +463,9 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual((sni, json.loads(extra)["publicHost"]), (domain, domain))
 
-    def assert_tls_diagnostics(self, domain, port, *, expected_warnings=()):
+    def assert_tls_diagnostics(self, domain, port):
         diag = test_command.Diagnostics()
+        test_command.check_config_json(diag)
         test_command.check_client_db(diag)
         certificate = {"subjectAltName": (("DNS", domain),), "notAfter": "Dec 31 23:59:59 2027 GMT"}
         with (
@@ -442,14 +477,13 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             wrap_socket = tls_context.return_value.wrap_socket
             wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = certificate
             diag.check("TLS certificate diagnostics", lambda: test_command.check_tls_diagnostics(diag), fatal=False)
-        self.assertEqual(tuple(diag.warnings), expected_warnings)
-        if not expected_warnings:
-            self.assertIn("TLS certificate diagnostics OK: direct=0, caddy=1", output.getvalue())
+        self.assertEqual(diag.warnings, [])
+        self.assertIn("TLS certificate diagnostics OK: direct=0, caddy=1", output.getvalue())
         connect.assert_called_once_with((domain, port), timeout=6)
         wrap_socket.assert_called_once_with(socket, server_hostname=domain)
 
     def test_caddy_domain_change_updates_vless_link(self):
-        """XR-REV-053 исправлен: домен и SNI VLESS меняются вместе со штатным site."""
+        """XR-REV-053: домен и SNI меняются вместе с site. VIREI-257: legacy proxy без matcher проходит диагностику."""
         with self.scenario("xr_rev_053_stale_domain") as (box, action):
             configure_caddy_https_port(box, 1443)
             self.seed_legacy_caddy_connection(
@@ -458,10 +492,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             )
             self.seed_cli(box, "add", "alice", "--connection", "vless-tls")
             self.assert_site_link(box, "vless-tls", "old.example", 1443)
-            # Штатный site проксирует все пути. Прежняя диагностика сравнивает
-            # отсутствующий matcher с xhttpPath. Переименование сохраняет этот WARN.
-            path_warning = "TLS certificate diagnostics: vless-tls: Caddy route path mismatch for {}: - != /vless-xhttp"
-            self.assert_tls_diagnostics("old.example", 1443, expected_warnings=(path_warning.format("old.example"),))
+            self.assert_tls_diagnostics("old.example", 1443)
             state = box.db_rows("client_credentials")
             output = action(CADDY_SITES, "7", "new.example")
             site, = box.paths.caddy_conf_dir.glob("*.caddy")
@@ -469,7 +500,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             self.assertEqual(box.db_rows("client_credentials"), state)
             self.assertIn("VLESS/TLS/xHTTP и Trojan-WS", output)
             self.assert_site_link(box, "vless-tls", "new.example", 1443)
-            self.assert_tls_diagnostics("new.example", 1443, expected_warnings=(path_warning.format("new.example"),))
+            self.assert_tls_diagnostics("new.example", 1443)
 
     def test_caddy_domain_change_preserves_both_upstream_routes(self):
         with Sandbox() as box, running_xray(box), mock.patch("socket.socket"):

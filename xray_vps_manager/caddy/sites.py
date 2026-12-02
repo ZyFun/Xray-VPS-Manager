@@ -506,8 +506,10 @@ def delete_site_backup(value: str, backup_dir: Path | None = None) -> Path:
 def parse_site_config(path: Path) -> model.SiteConfig:
     text = path.read_text() if path.exists() else ""
     domain = model.first_site_address(text) or path.stem
-    port_match = model.REVERSE_PROXY_RE.search(text)
-    upstream_transport = "xhttp" if port_match and port_match.group("scheme") else "http"
+    proxies = model.site_diagnostic_proxies(text, domain)
+    first_proxy = proxies[0] if proxies else None
+    local_port = first_proxy.local_port if first_proxy else None
+    upstream_transport = first_proxy.transport if first_proxy else "http"
     route_path = model.normalized_site_match_path(model.first_path_matcher_path(text), upstream_transport)
     tls_min, tls_max = model.site_tls_versions(text) or ("default", "default")
     modified_at = ""
@@ -516,12 +518,13 @@ def parse_site_config(path: Path) -> model.SiteConfig:
     return model.SiteConfig(
         path=path,
         domain=domain,
-        local_port=int(port_match.group("port")) if port_match else None,
+        local_port=local_port,
         tls_min_version=tls_min,
         tls_max_version=tls_max,
         modified_at=modified_at,
         upstream_transport=upstream_transport,
         match_path=route_path,
+        diagnostic_proxies=proxies,
     )
 
 

@@ -1,15 +1,21 @@
 """Модели Caddy и чистые операции над конфигурацией."""
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 
+from xray_vps_manager.xray.config import DEFAULT_XHTTP_TLS_PUBLIC_PORT, XHTTP_PATH_SEPARATOR, xhttp_request_target
+
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+DEFAULT_CADDY_HTTP_PORT = 80
 TLS_VERSIONS = {"default", "tls1.2", "tls1.3"}
 REVERSE_PROXY_RE = re.compile(
-    r"reverse_proxy(?:\s+@[A-Za-z0-9_.-]+)?\s+(?P<scheme>h2c://)?127\.0\.0\.1:(?P<port>[0-9]+)"
+    r"^[ \t]*reverse_proxy(?:[ \t]+(?:@[A-Za-z0-9_.-]+|/\S*|\*))?[ \t]+"
+    r"(?P<scheme>h2c://)?127\.0\.0\.1:(?P<port>[0-9]+)(?=[ \t\r\n]|$)",
+    re.MULTILINE,
 )
 PATH_MATCHER_RE = re.compile(r"^\s*@[A-Za-z0-9_.-]+\s+path\s+(?P<path>/\S+)\s*(?:#.*)?$", re.MULTILINE)
 PROTOCOLS_RE = re.compile(r"protocols[ \t]+(?P<min>tls1\.[23])(?:[ \t]+(?P<max>tls1\.[23]))?")
@@ -22,6 +28,47 @@ ROOT_DIRECTIVE_RE = re.compile(r"(?m)^\s*root\s+(?:\*\s+)?(?P<path>/\S+)")
 
 
 @dataclass(frozen=True)
+class XhttpProxyRoute:
+    patterns: tuple[str, ...]
+    other_paths: tuple[str, ...] = ()
+
+    def covers(self, path: str) -> bool:
+        """Проверить, что xHTTP proxy обслуживает весь префикс запросов сессии."""
+        if self.patterns == ("*",) and not self.other_paths:
+            return True
+        if any(other.startswith(('"', "`")) or "{" in other or "}" in other for other in self.other_paths):
+            return False
+        session_prefix = xhttp_request_target(path).partition("?")[0].lower()
+        if (
+            "%" in session_prefix
+            or XHTTP_PATH_SEPARATOR * 2 in session_prefix
+            or {"..", "."}.intersection(session_prefix.split(XHTTP_PATH_SEPARATOR))
+        ):
+            return False
+        for other in self.other_paths:
+            prefix = other.removesuffix("*").lower()
+            if (
+                "*" in prefix or "%" in prefix or prefix.startswith(session_prefix)
+                or (other.endswith("*") and session_prefix.startswith(prefix))
+            ):
+                return False
+        for pattern in self.patterns:
+            if pattern == "*":
+                return True
+            prefix = pattern.removesuffix("*").lower()
+            if pattern.endswith("*") and "*" not in prefix and "%" not in prefix and session_prefix.startswith(prefix):
+                return True
+        return False
+
+
+@dataclass(frozen=True)
+class SiteDiagnosticProxy:
+    local_port: int
+    transport: str
+    websocket_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SiteConfig:
     path: Path
     domain: str
@@ -31,6 +78,15 @@ class SiteConfig:
     modified_at: str = ""
     upstream_transport: str = "xhttp"
     match_path: str = ""
+    diagnostic_proxies: tuple[SiteDiagnosticProxy, ...] = ()
+
+    def diagnostic_proxy(self, transport: str, local_port: int | None) -> SiteDiagnosticProxy | None:
+        matching_transport = tuple(proxy for proxy in self.diagnostic_proxies if proxy.transport == transport)
+        candidates = matching_transport or self.diagnostic_proxies
+        for proxy in candidates:
+            if proxy.local_port == local_port:
+                return proxy
+        return candidates[0] if len(candidates) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -53,6 +109,51 @@ class PublicListener(Enum):
     CONFIRMED = auto()
 
 
+def _listens_on(listeners, port: int) -> bool:
+    return any(address.rpartition(":")[2] == str(port) for address in listeners)
+
+
+def _public_listener(listeners: Iterable[str], port: int, public_host: str) -> PublicListener:
+    """Оценивает привязку TCP для адреса ссылки без запроса DNS."""
+    try:
+        public_ip = ip_address(public_host)
+    except ValueError:
+        public_ip = None
+    if isinstance(public_ip, IPv6Address) and public_ip.ipv4_mapped is not None:
+        public_ip = public_ip.ipv4_mapped
+
+    result = PublicListener.ABSENT
+    for address in listeners:
+        listener = re.fullmatch(r"(?:tcp(?P<version>[46])?/)?(?P<host>[^/]*):(?P<port>[0-9]+)", address)
+        if listener is None or listener["port"] != str(port):
+            continue
+        version = listener["version"]
+        if version is not None and public_ip is not None and public_ip.version != int(version):
+            continue
+        wildcard_matches = version is None or public_ip is not None
+        host = listener["host"]
+        if not host:
+            if wildcard_matches:
+                return PublicListener.CONFIRMED
+            result = PublicListener.UNVERIFIED
+            continue
+        if host.lower().rstrip(".") == "localhost":
+            continue
+        try:
+            ip = ip_address(host.removeprefix("[").removesuffix("]"))
+        except ValueError:
+            result = PublicListener.UNVERIFIED
+            continue
+        if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback:
+            continue
+        if ip == public_ip or (ip.is_unspecified and wildcard_matches):
+            return PublicListener.CONFIRMED
+        result = PublicListener.UNVERIFIED
+    return result
+
+
 @dataclass(frozen=True)
 class SiteProxyRoute:
     listeners: tuple[str, ...]
@@ -60,47 +161,10 @@ class SiteProxyRoute:
     incomplete: bool
 
     def listens_on(self, port: int) -> bool:
-        return any(address.rpartition(":")[2] == str(port) for address in self.listeners)
+        return _listens_on(self.listeners, port)
 
     def public_listener(self, port: int, public_host: str) -> PublicListener:
-        """Оценивает привязку TCP для адреса ссылки без запроса DNS."""
-        try:
-            public_ip = ip_address(public_host)
-        except ValueError:
-            public_ip = None
-        if isinstance(public_ip, IPv6Address) and public_ip.ipv4_mapped is not None:
-            public_ip = public_ip.ipv4_mapped
-
-        result = PublicListener.ABSENT
-        for address in self.listeners:
-            listener = re.fullmatch(r"(?:tcp(?P<version>[46])?/)?(?P<host>[^/]*):(?P<port>[0-9]+)", address)
-            if listener is None or listener["port"] != str(port):
-                continue
-            version = listener["version"]
-            if version is not None and public_ip is not None and public_ip.version != int(version):
-                continue
-            wildcard_matches = version is None or public_ip is not None
-            host = listener["host"]
-            if not host:
-                if wildcard_matches:
-                    return PublicListener.CONFIRMED
-                result = PublicListener.UNVERIFIED
-                continue
-            if host.lower().rstrip(".") == "localhost":
-                continue
-            try:
-                ip = ip_address(host.removeprefix("[").removesuffix("]"))
-            except ValueError:
-                result = PublicListener.UNVERIFIED
-                continue
-            if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
-                ip = ip.ipv4_mapped
-            if ip.is_loopback:
-                continue
-            if ip == public_ip or (ip.is_unspecified and wildcard_matches):
-                return PublicListener.CONFIRMED
-            result = PublicListener.UNVERIFIED
-        return result
+        return _public_listener(self.listeners, port, public_host)
 
 
 TLS_VERSION_CHOICES: tuple[TlsVersionChoice, ...] = (
@@ -533,7 +597,7 @@ def _route_handlers(routes):
                 yield handler
 
 
-def _site_proxy_route(listeners, route) -> SiteProxyRoute:
+def _site_proxy_route(listeners, route, *, h2c_only: bool = False) -> SiteProxyRoute:
     ports = set()
     incomplete = False
     for handler in _route_handlers((route,)):
@@ -541,6 +605,10 @@ def _site_proxy_route(listeners, route) -> SiteProxyRoute:
             incomplete = True
         if handler.get("handler") != "reverse_proxy":
             continue
+        if h2c_only:
+            transport = handler.get("transport", {})
+            if transport.get("protocol") != "http" or "h2c" not in transport.get("versions", ()) or "tls" in transport:
+                continue
         if handler.get("dynamic_upstreams") or handler.get("handle_response"):
             incomplete = True
         for upstream in handler.get("upstreams", []):
@@ -560,9 +628,10 @@ def _matches_host(pattern: str, domain: str) -> bool:
     )
 
 
-def _site_proxy_routes(adapted: dict, domain: str, *, include_fallbacks: bool = False):
+def _matching_site_routes(adapted: dict, domain: str, *, include_fallbacks: bool = False):
     servers = adapted.get("apps", {}).get("http", {}).get("servers", {})
     for server in servers.values():
+        routes = []
         for route in server.get("routes", []):
             matchers = route.get("match") or ({},)
             if include_fallbacks:
@@ -573,7 +642,121 @@ def _site_proxy_routes(adapted: dict, domain: str, *, include_fallbacks: bool = 
             else:
                 matched = any(domain in matcher.get("host", []) for matcher in matchers)
             if matched:
-                yield _site_proxy_route(server.get("listen", []), route)
+                routes.append(route)
+        if routes:
+            yield server, routes
+
+
+def _site_proxy_routes(adapted: dict, domain: str, *, include_fallbacks: bool = False):
+    for server, routes in _matching_site_routes(adapted, domain, include_fallbacks=include_fallbacks):
+        for route in routes:
+            yield _site_proxy_route(server.get("listen", []), route)
+
+
+def _server_enables_tls(server: dict, https_port: int) -> bool:
+    """Учесть явную TLS-политику и автоматический HTTPS Caddy."""
+    if server.get("tls_connection_policies"):
+        return True
+    automatic_https = server.get("automatic_https", {})
+    if automatic_https.get("disable"):
+        return False
+    listeners = server.get("listen", [])
+    if listeners and all(_listens_on((listener,), https_port) for listener in listeners):
+        return True
+    skipped_hosts = set(automatic_https.get("skip", []))
+    return any(
+        host not in skipped_hosts
+        for route in server.get("routes", [])
+        for matcher in route.get("match") or ()
+        for host in matcher.get("host", [])
+    )
+
+
+def _tcp_listeners(server: dict) -> tuple[str, ...]:
+    """Вернуть привязки Caddy с протоколом поверх TCP."""
+    server_protocols = server.get("protocols") or ("h1", "h2", "h3")
+    listener_protocols = server.get("listen_protocols") or ()
+    listeners = []
+    for index, address in enumerate(server.get("listen", [])):
+        network, separator, _ = address.partition("/")
+        if separator and network not in ("tcp", "tcp4", "tcp6"):
+            continue
+        override = listener_protocols[index] if index < len(listener_protocols) else None
+        protocols = override or server_protocols
+        if "" in protocols:
+            # Пустой маркер в переопределении добавляет протоколы сервера.
+            protocols = (*protocols, *server_protocols)
+        if {"h1", "h2", "h2c"}.intersection(protocols):
+            listeners.append(address)
+    return tuple(listeners)
+
+
+def xhttp_site_routes(adapted: dict, domain: str, public_port: int) -> tuple[int, list[list[dict]]]:
+    """Выбрать порт и маршруты по отдельным слушателям Caddy для домена."""
+    http = adapted.get("apps", {}).get("http", {})
+    http_port = http.get("http_port") or DEFAULT_CADDY_HTTP_PORT
+    https_port = http.get("https_port") or DEFAULT_XHTTP_TLS_PUBLIC_PORT
+    site_routes = [
+        (_tcp_listeners(server), routes)
+        for server, routes in _matching_site_routes(adapted, domain, include_fallbacks=True)
+        if _server_enables_tls(server, https_port)
+    ]
+    direct_routes = [
+        routes for listeners, routes in site_routes
+        if public_port != http_port and _public_listener(listeners, public_port, domain) is not PublicListener.ABSENT
+    ]
+    if (
+        direct_routes or public_port != DEFAULT_XHTTP_TLS_PUBLIC_PORT or type(https_port) is not int
+        or not 1 <= https_port <= 65535 or https_port in (public_port, http_port)
+    ):
+        return public_port, direct_routes
+    return https_port, [routes for listeners, routes in site_routes if _listens_on(listeners, https_port)]
+
+
+def has_site_h2c_upstream(site_routes: list[list[dict]], local_port: int | None) -> bool:
+    """Найти локальный h2c upstream среди выбранных маршрутов домена."""
+    return any(
+        local_port in _site_proxy_route((), route, h2c_only=True).upstream_ports
+        for routes in site_routes for route in routes
+    )
+
+
+def _routes_cover_xhttp_path(routes: list[dict], domain: str, local_port: int, path: str) -> bool:
+    other_paths = []
+    for route in routes:
+        matchers = [
+            matcher for matcher in route.get("match") or ({},)
+            if ("host" not in matcher or any(_matches_host(host, domain) for host in matcher["host"]))
+            and matcher.get("header") != {"Connection": ["*Upgrade*"], "Upgrade": ["websocket"]}
+        ]
+        if not matchers:
+            continue
+        paths = tuple(pattern for matcher in matchers for pattern in matcher.get("path", ("*",)))
+        if not paths or any(not pattern.startswith(XHTTP_PATH_SEPARATOR) and pattern != "*" for pattern in paths):
+            return False
+        unconditional_for_path = all(set(matcher) <= {"host", "path"} for matcher in matchers)
+        handles = route.get("handle", [])
+        if unconditional_for_path and len(handles) == 1:
+            handler = handles[0]
+            forwards_xhttp = False
+            if handler.get("handler") == "subroute":
+                forwards_xhttp = _routes_cover_xhttp_path(handler.get("routes", []), domain, local_port, path)
+            elif handler.get("handler") == "reverse_proxy" and "rewrite" not in handler:
+                proxy = _site_proxy_route((), route, h2c_only=True)
+                forwards_xhttp = proxy.upstream_ports == {local_port} and not proxy.incomplete
+            if forwards_xhttp:
+                if XhttpProxyRoute(paths, tuple(other_paths)).covers(path):
+                    return True
+                # Совместимый обработчик может покрывать лишь часть запросов xHTTP.
+                continue
+        # Более ранний обработчик с пересекающимся путём может завершить запрос.
+        other_paths.extend(paths)
+    return False
+
+
+def caddy_routes_cover_xhttp_path(site_routes: list[list[dict]], domain: str, local_port: int, path: str) -> bool:
+    """Подтвердить покрытие xHTTP на каждом подходящем слушателе."""
+    return bool(site_routes) and all(_routes_cover_xhttp_path(routes, domain, local_port, path) for routes in site_routes)
 
 
 def site_rename_routes(
@@ -624,6 +807,119 @@ def normalized_site_match_path(path: str, upstream_transport: str) -> str:
     if upstream_transport == "xhttp" and path.endswith("*"):
         return path[:-1]
     return path
+
+
+def _is_plain_reverse_proxy(body: list[list[str]], upstream: str) -> bool:
+    match body:
+        case [["reverse_proxy", target]] if target == upstream:
+            return True
+        case [["reverse_proxy", target, "{"], ["flush_interval", _], ["}"]] if target == upstream:
+            return True
+        case _:
+            return False
+
+
+@dataclass
+class _SiteHttpBranch:
+    patterns: tuple[str, ...]
+    conditions: list[list[str]]
+    body: list[list[str]]
+
+    def requires_websocket_upgrade(self) -> bool:
+        return sorted(self.conditions) == [
+            ["header", "Connection", "*Upgrade*"],
+            ["header", "Upgrade", "websocket"],
+        ]
+
+
+def _site_http_branches(text: str, address: str) -> tuple[_SiteHttpBranch, ...]:
+    found = _find_site_tls(text, host=None, public_port=443)
+    if found is None or not found[1]:
+        return ()
+    site = found[0]
+    try:
+        parse_site_address(address)
+    except ValueError:
+        return ()
+
+    lines = list(_caddy_token_lines(text))
+    if lines[0] != site.header or site.header.tokens != [address, "{"] or lines[-1].tokens != ["}"]:
+        return ()
+    if site.tls is not None:
+        tls_end = site.tls_end or site.tls
+        lines = [line for line in lines if not site.tls.start <= line.start <= tls_end.start]
+    directives = []
+    depth = 0
+    for line in lines[1:-1]:
+        if depth == 0:
+            directives.append([])
+        directives[-1].append(line.tokens)
+        depth += line.tokens.count("{") - line.tokens.count("}")
+        if depth < 0 or line.tokens[0] == "import":
+            return ()
+
+    named_paths = {}
+    handles = []
+    direct_proxy = None
+    for directive in directives:
+        match directive:
+            case [[name, "path", *patterns]] if name.startswith("@"):
+                if name in named_paths:
+                    return ()
+                named_paths[name] = (tuple(patterns), [])
+            case [[name, "{"], ["path", *patterns], *conditions, ["}"]] if name.startswith("@"):
+                if name in named_paths or any(row[0] not in ("header", "method") for row in conditions):
+                    return ()
+                named_paths[name] = (tuple(patterns), conditions)
+            case [["reverse_proxy", argument, *arguments], *body]:
+                if direct_proxy is not None:
+                    return ()
+                if argument.startswith(("@", XHTTP_PATH_SEPARATOR)) or argument == "*":
+                    direct_proxy = (argument, [["reverse_proxy", *arguments], *body])
+                else:
+                    direct_proxy = ("*", directive)
+            case [["handle", matcher, "{"], *body, ["}"]]:
+                handles.append((matcher, body))
+            case [["handle", "{"], *body, ["}"]]:
+                handles.append(("*", body))
+            case _:
+                return ()
+
+    if direct_proxy is not None:
+        if handles:
+            return ()
+        handles.append(direct_proxy)
+    branches = []
+    for matcher, body in handles:
+        if matcher.startswith(XHTTP_PATH_SEPARATOR) or matcher == "*":
+            patterns, conditions = (matcher,), []
+        else:
+            patterns, conditions = named_paths.get(matcher, ((), []))
+        if not patterns:
+            return ()
+        branches.append(_SiteHttpBranch(patterns, conditions, body))
+    return tuple(branches)
+
+
+def site_diagnostic_proxies(text: str, address: str) -> tuple[SiteDiagnosticProxy, ...]:
+    """Связать диагностические пути с каждым локальным upstream отдельного site."""
+    ports = dict.fromkeys(
+        (int(match["port"]), "xhttp" if match["scheme"] else "http")
+        for match in REVERSE_PROXY_RE.finditer(text)
+    )
+    if not ports:
+        return ()
+    branches = _site_http_branches(text, address) if any(transport == "http" for _, transport in ports) else ()
+    proxies = []
+    for port, transport in ports:
+        websocket_paths = tuple(
+            path for branch in branches
+            if transport == "http" and _is_plain_reverse_proxy(branch.body, f"127.0.0.1:{port}")
+            and (not branch.conditions or branch.requires_websocket_upgrade())
+            for path in branch.patterns
+        )
+        proxies.append(SiteDiagnosticProxy(port, transport, websocket_paths=websocket_paths))
+    return tuple(proxies)
 
 
 def format_site_config_conflict(site: SiteConfig) -> str:

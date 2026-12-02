@@ -45,6 +45,7 @@ TRANSPORT_SETTING_KEYS = ("transport", "grpcServiceName", "xhttpPath", "xhttpMod
 DEFAULT_REALITY_TRANSPORT = "tcp"
 DEFAULT_GRPC_SERVICE_NAME = "vless-grpc"
 DEFAULT_XHTTP_PATH = "/vless-xhttp"
+XHTTP_PATH_SEPARATOR = "/"
 DEFAULT_XHTTP_MODE = "auto"
 DEFAULT_XHTTP_TLS_LOCAL_PORT = 10000
 DEFAULT_XHTTP_TLS_PUBLIC_PORT = 443
@@ -329,6 +330,16 @@ def normalize_xhttp_path(value: str | None) -> str:
     if not path.startswith("/") or any(char.isspace() for char in path) or len(path) > 256:
         raise ValueError("XHTTP path must start with /, contain no spaces, and be at most 256 chars.")
     return path
+
+
+def xhttp_request_target(value: str) -> str:
+    """Базовый URL xHTTP с завершающим разделителем для путей сессии."""
+    path, query_separator, query = value.partition("?")
+    if not path.startswith(XHTTP_PATH_SEPARATOR):
+        path = XHTTP_PATH_SEPARATOR + path
+    if not path.endswith(XHTTP_PATH_SEPARATOR):
+        path += XHTTP_PATH_SEPARATOR
+    return path + query_separator + query
 
 
 def normalize_trojan_ws_path(value: str | None) -> str:

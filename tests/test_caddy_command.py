@@ -60,6 +60,28 @@ class CaddyCommandTests(unittest.TestCase):
             self.assertFalse(box.paths.systemd_dir.exists())
             self.assertEqual({call[1:] for call in box.processes.calls}, {("version",)})
 
+    def test_randomizer_preserves_inline_proxy_and_static_site(self) -> None:
+        with Sandbox() as box:
+            script_menu_processes(box)
+            domain = "api.example.com"
+            content = """api.example.com {
+    tls {
+        protocols tls1.2 tls1.2
+    }
+
+    reverse_proxy /secure/* h2c://127.0.0.1:10300
+    root * /usr/share/caddy
+    file_server
+}
+"""
+            site = sites.write_site_text(domain, content)
+            random_tls.write_random_tls_config(domain, 10300)
+
+            result = box.run_cli("caddy", "random-tls-run", "--domain", domain)
+
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            self.assertEqual(site.read_text(), content.replace("protocols tls1.2 tls1.2", "protocols tls1.3 tls1.3"))
+
 
 if __name__ == "__main__":
     unittest.main()
