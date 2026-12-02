@@ -10,6 +10,7 @@ import sys
 from calendar import monthrange
 from datetime import date, datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from xray_vps_manager.system import units as system_units, unit_sync
 from xray_vps_manager.core import clock
@@ -32,6 +33,9 @@ from xray_vps_manager.traffic import consistency as traffic_consistency
 from xray_vps_manager.xray import blocklist as xray_blocklist
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray.config import xhttp_request_target
+from xray_vps_manager.caddy import model as caddy_model
+from xray_vps_manager.caddy import service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
 
 from xray_vps_manager.runner import command_entry, require_root as _require_root
@@ -1346,7 +1350,8 @@ def caddy_expectations(diag):
         protocol = str(entry.get("protocol") or "vless").lower()
         transport = str(entry.get("transport") or "").lower()
         expected_transport = "http" if protocol == "trojan" or transport == "ws" else "xhttp"
-        expected_path = str(entry.get("wsPath") or entry.get("xhttpPath") or "")
+        path_key = "wsPath" if expected_transport == "http" else "xhttpPath"
+        expected_path = str(entry.get(path_key) or "")
         local_port = entry.get("localPort")
         public_port = entry.get("publicPort") or entry.get("port") or 443
         expectations.append(
@@ -1402,6 +1407,10 @@ def caddy_endpoint_request(item):
             "Sec-WebSocket-Key: eHlheS10ZXN0LWNoZWNrIQ==\r\n"
             "\r\n"
         )
+    if item.get("transport") == "xhttp":
+        request_path, query_separator, query = xhttp_request_target(path).partition("?")
+        # Xray передаёт путь как URL.Path и сохраняет escape-последовательности в RawQuery.
+        path = quote(request_path, safe="/:$&+,;=@") + query_separator + quote(query, safe=":/?[]@!$&'()*+,;=%")
     return (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {domain}\r\n"
@@ -1476,29 +1485,69 @@ def check_tls_diagnostics(diag, now=None, *, deep=False):
             issues.append(str(exc))
         checked_direct += 1
 
-    site_by_domain = {site.domain.lower(): site for site in caddy_sites.list_site_configs()}
-    for item in caddy_expectations(diag):
+    expectations = caddy_expectations(diag)
+    adapted = None
+    if any(item["transport"] == "xhttp" for item in expectations):
+        try:
+            adapted = caddy_service.adapt_config()
+        except StateError as exc:
+            issues.append(str(exc))
+    site_by_address = {site.domain.lower(): site for site in caddy_sites.list_site_configs()}
+    for item in expectations:
         domain = item["domain"]
-        site = site_by_domain.get(domain.lower())
+        address = f"{domain.lower()}:{item['publicPort']}"
+        site = site_by_address.get(address) or site_by_address.get(domain.lower())
+        proxy = site.diagnostic_proxy(item["transport"], item["localPort"]) if site else None
+        proxy_port = proxy.local_port if proxy else None
+        local_port = item["localPort"] or proxy_port
+        xhttp = item["transport"] == "xhttp"
+        path = item["path"]
+        if xhttp:
+            path, upstream_issue = client_diagnostics.check_managed_xhttp_upstream(
+                config, item["tag"], local_port, path,
+            )
+            if upstream_issue:
+                issues.append(upstream_issue)
         if not site:
             issues.append(f"{item['tag']}: Caddy site config not found for {domain}")
             checked_caddy += 1
             continue
-        if item["localPort"] and site.local_port != item["localPort"]:
-            issues.append(f"{item['tag']}: Caddy upstream mismatch for {domain}: {site.local_port} != {item['localPort']}")
-        if site.upstream_transport != item["transport"]:
-            issues.append(f"{item['tag']}: Caddy upstream transport mismatch for {domain}: {site.upstream_transport} != {item['transport']}")
-        if item["path"] and site.match_path != item["path"]:
-            issues.append(f"{item['tag']}: Caddy route path mismatch for {domain}: {site.match_path or '-'} != {item['path']}")
+        if item["localPort"] and proxy_port != item["localPort"]:
+            issues.append(f"{item['tag']}: Caddy upstream mismatch for {domain}: {proxy_port} != {item['localPort']}")
+        if proxy is None and site.diagnostic_proxies:
+            issues.append(f"{item['tag']}: could not identify a Caddy upstream for {domain}")
+        elif proxy is not None and proxy.transport != item["transport"]:
+            issues.append(f"{item['tag']}: Caddy upstream transport mismatch for {domain}: {proxy.transport} != {item['transport']}")
+        if xhttp and adapted is not None:
+            listener_port, site_routes = caddy_model.xhttp_site_routes(adapted, domain, item["publicPort"])
+            if not caddy_model.has_site_h2c_upstream(site_routes, local_port):
+                issues.append(
+                    f"{item['tag']}: Caddy h2c upstream {local_port} not found in the main Caddyfile "
+                    f"for {domain}:{listener_port}"
+                )
+            if path and (local_port is None or not caddy_model.caddy_routes_cover_xhttp_path(
+                site_routes, domain, local_port, path,
+            )):
+                issues.append(
+                    f"{item['tag']}: Caddy route path mismatch for {domain}: "
+                    f"no verified route for xHTTP requests for {path} to h2c upstream {local_port} in the main Caddyfile"
+                )
+        elif not xhttp and path:
+            websocket_paths = proxy.websocket_paths if proxy else ()
+            if not websocket_paths and len(site.diagnostic_proxies) <= 1:
+                websocket_paths = (site.match_path,)
+            if path not in websocket_paths:
+                actual_paths = ", ".join(websocket_paths) or "-"
+                issues.append(f"{item['tag']}: Caddy route path mismatch for {domain}: {actual_paths} != {path}")
         try:
             cert = fetch_remote_tls_certificate(domain, port=item["publicPort"])
             check_certificate_expiry(cert, f"{item['tag']} {domain}:{item['publicPort']}", now)
             certificate_domain_matches(cert, domain)
         except Exception as exc:
             issues.append(f"{item['tag']} {domain}:{item['publicPort']} TLS handshake/certificate check failed: {exc}")
-        if deep:
+        if deep and (not xhttp or path):
             try:
-                probe_caddy_endpoint(item)
+                probe_caddy_endpoint({**item, "path": path})
             except Exception as exc:
                 issues.append(f"{item['tag']} Caddy endpoint check failed: {exc}")
             checked_endpoints += 1
@@ -1595,6 +1644,7 @@ def run_diagnostics(full_integrity=False):
     diag.check("GeoIP warning routing", lambda: check_geoip_warning_routing(diag), fatal=False)
     diag.check("GeoIP bypass config", lambda: check_bypass_config(diag), fatal=False)
     diag.check("Activity blocklist routing", lambda: check_activity_blocklist_routing(diag), fatal=False)
+    diag.check("Caddy version", caddy_service.check_installed_version, fatal=False)
     diag.check("TLS certificate diagnostics", lambda: check_tls_diagnostics(diag, deep=full_integrity), fatal=False)
     if full_integrity:
         diag.check("Deprecated Trojan/WebSocket warnings", lambda: check_deprecated_trojan_websocket_usage(diag), fatal=False)

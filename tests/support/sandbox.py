@@ -591,6 +591,32 @@ class Sandbox:
     def env(self):
         return read_server_env(self.paths.server_env)
 
+    def leave_hot_rollback_journal(self) -> Path:
+        """Оставляет rollback-журнал, который SQLite должен откатить перед чтением."""
+        db_path = self.paths.manager_db
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            mode = conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0]
+            assert mode == "delete", mode
+            conn.execute("CREATE TABLE pending_change (payload BLOB)")
+            conn.executemany("INSERT INTO pending_change VALUES (?)", [(b"a" * 6000,)] * 40)
+
+        # Маленький кеш заставляет SQLite сбросить страницы до завершения транзакции.
+        pid = os.fork()
+        if pid == 0:
+            try:
+                conn = sqlite3.connect(db_path)
+                conn.execute("PRAGMA cache_size = 5")
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE pending_change SET payload = zeroblob(6000)")
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        _, wait_status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(wait_status) == 0, wait_status
+        journal = db_path.with_name(db_path.name + "-journal")
+        assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
+        return journal
+
     def db_rows(self, *tables):
         lines = []
         with closing(sqlite3.connect(self.paths.manager_db)) as conn:

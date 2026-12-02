@@ -1,5 +1,6 @@
 """Операции с процессом Caddy и применение конфигурации."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -14,6 +15,10 @@ from xray_vps_manager.core import fs, process, systemd
 from xray_vps_manager.core.errors import ConflictError, ManagerError, StateError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
+
+
+PACKAGE_INSTALLER = str(Path(__file__).with_name("install-caddy-download-proxy.sh"))
+CADDY_INSTALL_CONFLICT = 75
 
 
 class CaddyCommandRunner(Protocol):
@@ -135,13 +140,48 @@ def binary_available() -> bool:
     return shutil.which("caddy") is not None
 
 
+def check_installed_version() -> str:
+    exec_start = systemd.systemd_unit_exec_start("caddy.service")
+    user = ""
+    if exec_start is None:
+        executable = shutil.which("caddy")
+    else:
+        executable, user = exec_start
+        if Path(executable).name != "caddy":
+            raise StateError(f"Не удалось проверить версию Caddy. ExecStart запускает {executable}.")
+    if executable is None:
+        return "Caddy не установлен"
+    expected = process.run(["bash", PACKAGE_INSTALLER, "package-version"], check=True).stdout.strip()
+    command = [executable, "version"]
+    if user and user != "root":
+        command = ["runuser", "-u", user, "--", *command]
+    version = process.run(command, check=True).stdout.split()
+    installed_version = version[0].removeprefix("v") if version else "не определена"
+    if installed_version != expected:
+        raise StateError(
+            f"Версия Caddy: {installed_version}, ожидается {expected}. "
+            "Согласуйте переход на закреплённый пакет Caddy Stable после проверки на стенде."
+        )
+    return f"Caddy {expected}"
+
+
+def recover_pending_package_install(runner: CaddyCommandRunner | None = None) -> None:
+    if not paths().caddy_apt_pending.is_file():
+        return
+    try:
+        _run(["bash", PACKAGE_INSTALLER, "package-recover"], runner=runner)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError("Не удалось завершить закрепление установленного пакета Caddy.", detail=str(exc)) from exc
+
+
 def install_caddy_if_needed(runner: CaddyCommandRunner | None = None) -> bool:
     if binary_available():
+        recover_pending_package_install(runner)
         return False
     if not shutil.which("apt-get"):
         raise RuntimeError("Caddy is not installed and apt-get is unavailable.")
-    _run(["apt-get", "update"], runner=runner)
-    _run(["apt-get", "install", "-y", "caddy"], runner=runner)
+    _run(["env", "SYSTEMD_OFFLINE=1", "bash", PACKAGE_INSTALLER, "package-install"], runner=runner)
+    _run(["systemctl", "daemon-reload"], runner=runner)
     return True
 
 
@@ -193,11 +233,14 @@ class StagedCaddyPackage:
             self.initial_activation = _CaddyActivation.read(before_install=True)
             # Пакетные скрипты не должны запускать службу с конфигом по умолчанию.
             process.run_stream(
-                ["apt-get", "install", "-y", str(self.archive)],
+                ["bash", PACKAGE_INSTALLER, "package-install-staged", str(self.archive)],
                 env={**os.environ, "SYSTEMD_OFFLINE": "1"}, check=True,
             )
             process.run_stream(["systemctl", "daemon-reload"], check=True)
         except (OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == CADDY_INSTALL_CONFLICT:
+                self.initial_activation = None
+                raise ConflictError("Caddy was installed by another operation. Reload the connection settings and retry.") from exc
             raise StateError("Caddy installation failed while applying the connection.", detail=str(exc)) from exc
 
     def rollback_actions(self):
@@ -211,8 +254,7 @@ def stage_caddy_package(directory: Path) -> StagedCaddyPackage:
     if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
         raise StateError("Caddy is not installed and apt-get or dpkg-deb is unavailable.")
     try:
-        process.run_stream(["apt-get", "update"], check=True)
-        process.run_stream(["apt-get", "download", "caddy"], cwd=directory, check=True)
+        process.run_stream(["bash", PACKAGE_INSTALLER, "package-download", str(directory)], check=True)
         archives = list(directory.glob("caddy_*.deb"))
         if len(archives) != 1:
             raise StateError("Could not identify the downloaded Caddy package.")
@@ -243,32 +285,75 @@ class SiteCandidate:
     domain: str
     content: str
     previous_domain: str | None = None
+    source: sites.SiteRenameSource | None = None
 
     def validate(self, *, binary: str | Path = "caddy") -> None:
         """Проверить будущий site-файл без изменения рабочих файлов Caddy."""
+        self._inspect("validate", binary=binary, rename_source=self.source)
+
+    def validated_rename_routes(
+        self, source: sites.SiteRenameSource, previous_domain: str, *, public_port: int | None = None,
+    ) -> tuple[model.SiteProxyRoute, tuple[model.SiteProxyRoute, ...]]:
+        adapted = self._inspect("adapt", "--validate", rename_source=source)
+        try:
+            return model.site_rename_routes(
+                json.loads(adapted.stdout), self.domain, previous_domain, public_port=public_port,
+            )
+        except (TypeError, AttributeError, json.JSONDecodeError) as exc:
+            raise StateError("Не удалось прочитать маршруты из проверенной конфигурации Caddy.") from exc
+        except ValueError as exc:
+            raise ConflictError(str(exc)) from exc
+
+    def _inspect(
+        self, command: str, *args: str, binary: str | Path = "caddy",
+        rename_source: sites.SiteRenameSource | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         try:
             with TemporaryDirectory(prefix="xray-caddy-candidate-") as directory:
-                candidate = Path(directory) / "Caddyfile"
-                candidate.write_text(self.content)
-                process.run([str(binary), "validate", "--config", str(candidate)], check=True)
+                work_dir = Path(directory)
+                if rename_source is None:
+                    candidate = work_dir / "Caddyfile"
+                    candidate.write_text(self.content)
+                else:
+                    candidate = sites.stage_site_rename(work_dir, rename_source, self.domain, self.content)
+                return process.run([str(binary), command, "--config", str(candidate), *args], check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             raise StateError("Caddy site validation failed before applying the connection.",
                              detail=getattr(exc, "detail", "") or str(exc)) from exc
 
-    def prepare_update(self, *, runner: CaddyCommandRunner | None = None) -> "SiteUpdate":
+    def prepare_update(
+        self, *, runner: CaddyCommandRunner | None = None, rename_source: sites.SiteRenameSource | None = None,
+    ) -> "SiteUpdate":
+        rename_source = rename_source or self.source
         target = sites.site_config_path(self.domain)
-        previous_domain = self.previous_domain or None
-        previous = sites.site_config_path(previous_domain) if previous_domain is not None else target
-        creates_site = previous_domain is None or previous != target
+        previous = None
+        if rename_source is not None:
+            previous = rename_source.path
+        elif self.previous_domain:
+            previous = sites.site_config_path(self.previous_domain)
+        creates_site = previous != target
         if creates_site:
             # Сценарий уже держит общую блокировку. После применения Xray
             # домен проверяется ещё раз, включая конфликт под другим именем файла.
             sites.require_site_config_absent(self.domain)
-        paths_to_backup = (previous,) if previous_domain is not None else ()
-        backups = {path: sites.backup_file(path) for path in paths_to_backup}
+        planned_backup = None
+        if rename_source is not None:
+            rename_source.require_current()
+            planned_backup = rename_source.backup
+        backups = {previous: sites.backup_file(previous, destination=planned_backup)} if previous is not None else {}
         backups.setdefault(target, None)
         caddyfile = paths().caddyfile
-        return SiteUpdate(self, target, previous, backups, caddyfile, runner, creates_site)
+        return SiteUpdate(
+            self, target, previous or target, backups, caddyfile, runner, creates_site, rename_source=rename_source,
+        )
+
+
+def site_tls_candidate(domain: str, public_port: int, tls_min: str, tls_max: str) -> SiteCandidate:
+    path = sites.site_config_path(domain)
+    original = path.read_bytes()
+    content = model.set_address_tls_versions_in_text(original.decode("utf-8"), domain, public_port, tls_min, tls_max)
+    source = sites.SiteRenameSource(path, original, sites.backup_path(path))
+    return SiteCandidate(domain, content, source=source)
 
 
 @dataclass
@@ -287,6 +372,7 @@ class SiteUpdate:
     site_overwrite_started: bool = False
     previous_delete_started: bool = False
     initial_activation: _CaddyActivation | None = None
+    rename_source: sites.SiteRenameSource | None = None
 
     def _prepare_created_site(self, path: Path) -> None:
         path.chmod(0o644)
@@ -298,11 +384,37 @@ class SiteUpdate:
             info = self.target.lstat()
         except FileNotFoundError:
             return
-        if (info.st_dev, info.st_ino) == self.new_site_identity:
+        is_created_site = (info.st_dev, info.st_ino) == self.new_site_identity
+        if self.rename_source is not None:
+            if not is_created_site:
+                raise ConflictError("Сохранён файл, появившийся по новому пути Caddy site.")
+            sites.replace_caddyfile(
+                self.target, None, expected=self.candidate.content.encode(), regular_only=True,
+            )
+        elif is_created_site:
             sites.delete_site_config(self.target, keep_backup=False)
 
     def _remember_caddyfile_write(self, before: bytes | None, after: bytes) -> None:
         self.caddyfile_change = before, after
+
+    def _ensure_caddyfile_import(self) -> None:
+        try:
+            sites.ensure_caddyfile_import(self.caddyfile, before_write=self._remember_caddyfile_write)
+        except ConflictError:
+            self.caddyfile_change = None
+            raise
+
+    def _overwrite_site(self) -> None:
+        self.site_overwrite_started = True
+        try:
+            sites.write_site_text(
+                self.candidate.domain, self.candidate.content, caddyfile_path=self.caddyfile,
+                before_caddyfile_write=self._remember_caddyfile_write,
+            )
+        except ConflictError:
+            self.caddyfile_change = None
+            self.site_overwrite_started = False
+            raise
 
     def _activate_caddy(self) -> None:
         self.initial_activation = _CaddyActivation.read()
@@ -311,27 +423,45 @@ class SiteUpdate:
         else:
             _run(["systemctl", "start", "caddy"], runner=self.runner)
 
-    def apply(self) -> None:
+    def apply(self, *, restart_on_reload_failure: bool = False) -> None:
         try:
+            source = self.rename_source
+            if source is not None:
+                source.require_current()
             if self.creates_site:
                 fs.create_file(self.target, self.candidate.content.encode(), prepare=self._prepare_created_site)
-                sites.ensure_caddyfile_import(self.caddyfile, before_write=self._remember_caddyfile_write)
-            else:
+                self._ensure_caddyfile_import()
+            elif source is not None:
+                self._ensure_caddyfile_import()
+                source.require_current()
                 self.site_overwrite_started = True
-                sites.write_site_text(
-                    self.candidate.domain, self.candidate.content, caddyfile_path=self.caddyfile,
-                    before_caddyfile_write=self._remember_caddyfile_write,
-                )
+                try:
+                    sites.replace_caddyfile(
+                        self.target, self.candidate.content.encode(), expected=source.content, regular_only=True,
+                    )
+                except ConflictError:
+                    self.site_overwrite_started = False
+                    raise
+            else:
+                self._overwrite_site()
             if self.previous != self.target:
-                self.previous_delete_started = True
-                sites.delete_site_config(self.previous, keep_backup=False)
+                if source is not None:
+                    source.require_current()
+                    self.previous_delete_started = True
+                    try:
+                        sites.replace_caddyfile(self.previous, None, expected=source.content, regular_only=True)
+                    except ConflictError:
+                        self.previous_delete_started = False
+                        raise
+                else:
+                    self.previous_delete_started = True
+                    sites.delete_site_config(self.previous, keep_backup=False)
             validate_config(runner=self.runner)
             self._activate_caddy()
-            _run(["systemctl", "reload", "caddy"], runner=self.runner)
-        except ConflictError:
-            # Проверка ожидаемых байтов отказала до публикации Caddyfile.
-            self.caddyfile_change = None
-            raise
+            if restart_on_reload_failure:
+                _reload_caddy_with_restart_fallback(self.runner)
+            else:
+                _run(["systemctl", "reload", "caddy"], runner=self.runner)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise StateError("Caddy could not apply the connection site.", detail=str(exc)) from exc
 
@@ -346,13 +476,21 @@ class SiteUpdate:
             if self.new_site_identity is not None:
                 actions.append((f"Caddy site {self.target.name}", self._remove_created_site))
             if self.previous_delete_started:
-                actions.append((f"Caddy site {self.previous.name}", lambda: sites.restore_file(
-                    self.backups[self.previous], self.previous,
-                )))
+                if self.rename_source is not None:
+                    actions.append((f"Caddy site {self.previous.name}", self.rename_source.restore_if_absent))
+                else:
+                    actions.append((f"Caddy site {self.previous.name}", lambda: sites.restore_file(
+                        self.backups[self.previous], self.previous,
+                    )))
         elif self.site_overwrite_started:
-            actions.append((f"Caddy site {self.target.name}", lambda: sites.restore_file(
-                self.backups[self.target], self.target,
-            )))
+            if self.rename_source is not None:
+                actions.append((f"Caddy site {self.target.name}", lambda: self.rename_source.restore_if_replaced(
+                    self.candidate.content.encode(),
+                )))
+            else:
+                actions.append((f"Caddy site {self.target.name}", lambda: sites.restore_file(
+                    self.backups[self.target], self.target,
+                )))
         if self.caddyfile_change is not None:
             actions.append(("Caddyfile", self._restore_caddyfile))
         if restore_activation and self.initial_activation is not None:
@@ -424,6 +562,18 @@ def validate_config(*, runner: CaddyCommandRunner | None = None) -> None:
     _run(["caddy", "validate", "--config", str(paths().caddyfile)], runner=runner)
 
 
+def adapt_config() -> dict:
+    """Прочитать маршруты основного Caddyfile с учётом импортов."""
+    try:
+        result = process.run(["caddy", "adapt", "--config", str(paths().caddyfile)], timeout=20, check=True)
+        adapted = json.loads(result.stdout)
+        if not isinstance(adapted, dict):
+            raise ValueError("Caddy adapter did not return a JSON object")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise StateError("Could not adapt the main Caddyfile.", detail=str(exc)) from exc
+    return adapted
+
+
 @manager_lock(purpose="set up Caddy config")
 def install_and_reload(*, runner: CaddyCommandRunner | None = None) -> bool:
     installed_now = install_caddy_if_needed(runner)
@@ -441,9 +591,9 @@ def show_logs(*, runner: CaddyCommandRunner | None = None) -> None:
     _run(["journalctl", "-u", "caddy", "-n", "120", "--no-pager"], runner=runner)
 
 
-def check_tls_handshake(domain: str, version: str) -> subprocess.CompletedProcess[str]:
+def check_tls_handshake(domain: str, version: str, *, port: int = 443) -> subprocess.CompletedProcess[str]:
     return process.run(
-        ["timeout", "10", "openssl", "s_client", "-connect", f"{domain}:443",
+        ["timeout", "10", "openssl", "s_client", "-connect", f"{domain}:{port}",
          "-servername", domain, f"-{version}", "-brief"],
         timeout=15,
     )
@@ -496,31 +646,6 @@ def _restore_and_reload(*backups: tuple[Path | None, Path], runner: CaddyCommand
         validate_and_reload_caddy(runner)
     except Exception:
         pass
-
-
-@manager_lock(purpose="rename Caddy site")
-def rename_site(
-    site: model.SiteConfig, new_domain: str, *, local_port: int, runner: CaddyCommandRunner | None = None,
-) -> None:
-    old_path = site.path
-    new_path = sites.site_config_path(new_domain)
-    old_backup = sites.backup_file(old_path)
-    new_backup = sites.backup_file(new_path)
-    try:
-        sites.write_site_config(
-            new_domain,
-            local_port,
-            tls_min_version=site.tls_min_version,
-            tls_max_version=site.tls_max_version,
-            upstream_transport=site.upstream_transport,
-            route_path=site.match_path,
-        )
-        sites.delete_site_config(old_path, keep_backup=False)
-        validate_and_reload_caddy(runner)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        _restore_and_reload((old_backup, old_path), (new_backup, new_path), runner=runner)
-        raise SiteChangeError(exc, old_backup) from exc
-    sites.prune_site_backups(old_path, new_path, protect=(old_backup, new_backup))
 
 
 @manager_lock(purpose="remove Caddy site")

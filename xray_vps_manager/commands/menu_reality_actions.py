@@ -6,16 +6,17 @@ import json
 import re
 from contextlib import contextmanager
 from collections.abc import Callable
+from copy import deepcopy
 
 from xray_vps_manager.clients import connections as connection_store
 from xray_vps_manager.clients import connections_service
 from xray_vps_manager.commands import client_connections as connection_output
 from xray_vps_manager.commands.client_arguments import validate_connection_name
 from xray_vps_manager.commands.client_output import client_change_errors
-from xray_vps_manager.clients.repository import db_managed_connections, load_db_sql
+from xray_vps_manager.clients.repository import db_managed_connections, load_connection_snapshot
 from xray_vps_manager.clients.settings import fingerprint_or_default
 from xray_vps_manager.core.errors import ApplyConfigError, LockTimeout, ManagerError
-from xray_vps_manager.commands.presenters import apply_error_text, backup_text
+from xray_vps_manager.commands.presenters import apply_error_text, backup_text, print_initial_link_error
 from xray_vps_manager.core.terminal import table_border, table_row
 from xray_vps_manager.caddy import model as caddy_model
 from xray_vps_manager.caddy import sites as caddy_sites
@@ -147,14 +148,17 @@ def validate_xhttp_mode(value: str) -> str:
 def connection_rows(
     security_filter: str | None = None,
     protocol_filter: str | None = None,
+    *,
+    state: tuple[dict, dict] | None = None,
 ) -> list[dict[str, str | int]]:
-    config = load_config()
-    db = load_db_sql()
-    connection_store.ensure_connections(config, db)
+    with client_change_errors():
+        config, db = state if state is not None else (load_config(), load_connection_snapshot())
+    records = db_managed_connections(db)
+    connection_store.refresh_connection_records(config, records)
     rows = []
     for inbound in managed_connection_inbounds(config):
         settings = connection_settings_from_inbound(inbound)
-        entry = db_managed_connections(db).get(settings["tag"], {})
+        entry = records.get(settings["tag"], {})
         protocol = entry.get("protocol") or inbound.get("protocol") or "vless"
         if protocol_filter and protocol != protocol_filter:
             continue
@@ -209,8 +213,11 @@ def choose_connection(
     auto_single: bool = True,
     security_filter: str | None = None,
     protocol_filter: str | None = None,
+    *,
+    rows: list[dict[str, str | int]] | None = None,
 ) -> str:
-    rows = connection_rows(security_filter=security_filter, protocol_filter=protocol_filter)
+    if rows is None:
+        rows = connection_rows(security_filter=security_filter, protocol_filter=protocol_filter)
     if not rows:
         die("No matching connections found.")
     if len(rows) == 1 and auto_single:
@@ -571,14 +578,13 @@ def create_connection() -> None:
 def create_trojan_connection() -> None:
     config = load_config()
     print("Trojan через Caddy создаёт локальный Xray inbound protocol=trojan + WebSocket.")
-    print("Публично клиенты подключаются к DOMAIN:443, TLS-сертификат выпускает и обслуживает Caddy.")
+    print("При автоматической настройке Caddy клиенты подключаются к DOMAIN:443.")
     name = input("Имя Trojan-подключения: ").strip()
     default_local_port = connection_store.next_local_port(config, DEFAULT_TROJAN_TLS_LOCAL_PORT)
     print("LOCAL_PORT: локальный порт Xray на 127.0.0.1. Он не публикуется наружу.")
     local_port = validate_port(prompt(default_local_port, "LOCAL_PORT для Xray"))
     print("TLS_DOMAIN: домен/SNI для Trojan-ссылки без https:// и без порта.")
     domain = validate_host(input("TLS_DOMAIN: ").strip(), "TLS_DOMAIN")
-    public_port = validate_port(prompt(DEFAULT_TROJAN_TLS_PUBLIC_PORT, "PUBLIC_PORT для Caddy"))
     print("WS_PATH: WebSocket path для Trojan. Этот path попадёт в trojan:// ссылку и Caddy route.")
     ws_path = validate_trojan_ws_path(prompt(DEFAULT_TROJAN_WS_PATH, "WS_PATH"))
     fp = choose_fingerprint(fingerprint_or_default())
@@ -587,6 +593,7 @@ def create_trojan_connection() -> None:
         DEFAULT_TROJAN_TLS_MAX_VERSION,
     )
     install_caddy = ask_yes_no("Установить и настроить Caddy сейчас (production default)", True)
+    public_port = DEFAULT_TROJAN_TLS_PUBLIC_PORT
     if install_caddy:
         conflicts = connection_store.public_port_conflicts(config, public_port)
         if conflicts:
@@ -600,6 +607,8 @@ def create_trojan_connection() -> None:
             print(str(exc))
             print("Открой Caddy / TLS -> Site configs, чтобы обновить или удалить существующий site config.")
             return
+    else:
+        public_port = validate_port(prompt(public_port, "PUBLIC_PORT для ручной настройки TLS"))
     with client_change_errors():
         change = connections_service.add_trojan_caddy_connection(
             validate_connection_name(name), domain, local_port=local_port, public_port=public_port,
@@ -609,19 +618,50 @@ def create_trojan_connection() -> None:
     connection_output.print_added_trojan_connection(change)
 
 
+def update_trojan_connection() -> None:
+    config = load_config()
+    with client_change_errors():
+        db = load_connection_snapshot(retry_action="обновление Trojan-подключения")
+    # Для сравнения сохраняем конфиг и метаданные до нормализации строк меню.
+    rows = [row for row in connection_rows(protocol_filter="trojan", state=deepcopy((config, db)))
+            if row["transport"] == "ws"]
+    tag = choose_connection("обновления Trojan-подключения", auto_single=False, rows=rows)
+    if not tag:
+        return
+    expected_connection = connection_store.connection_snapshot(config, db, tag)
+
+    print("Нажми Enter, чтобы сохранить текущее значение.")
+    domain = input("TLS_DOMAIN: ").strip() or None
+    local_port = input("LOCAL_PORT: ").strip()
+    public_port = input("PUBLIC_PORT: ").strip()
+    ws_path = input("WS_PATH: ").strip() or None
+    fingerprint = input("FINGERPRINT: ").strip() or None
+    tls_min = input("TLS_MIN_VERSION (tls1.2, tls1.3, default): ").strip() or None
+    tls_max = input("TLS_MAX_VERSION (tls1.2, tls1.3, default): ").strip() or None
+
+    with client_change_errors():
+        change = connections_service.update_trojan_connection(
+            tag, expected_connection=expected_connection,
+            domain=domain, local_port=validate_port(local_port) if local_port else None,
+            public_port=validate_port(public_port) if public_port else None, ws_path=ws_path,
+            fingerprint_value=fingerprint, tls_min_version=tls_min, tls_max_version=tls_max,
+        )
+    connection_output.print_trojan_connection_change(change)
+
+
 def create_tls_xhttp_connection(name: str) -> None:
     config = load_config()
-    print("TLS-XHTTP подключение работает через Caddy: публично api.domain:443, внутри Xray слушает 127.0.0.1:LOCAL_PORT.")
+    print("TLS-XHTTP: управляемый Caddy слушает DOMAIN:443, Xray слушает 127.0.0.1:LOCAL_PORT.")
     domain = validate_host(input("TLS domain/SNI: ").strip(), "TLS_DOMAIN")
     default_local_port = connection_store.next_local_port(config)
     local_port = validate_port(prompt(default_local_port, "LOCAL_PORT для Xray"))
-    public_port = validate_port(prompt(DEFAULT_XHTTP_TLS_PUBLIC_PORT, "PUBLIC_PORT для Caddy"))
     fp = choose_fingerprint(fingerprint_or_default())
     path = validate_xhttp_path(prompt(DEFAULT_XHTTP_PATH, "XHTTP path"))
     mode = choose_xhttp_mode(DEFAULT_XHTTP_MODE)
     xhttp_extra = maybe_prompt_xhttp_advanced_settings(default_xhttp_path=path, default_xhttp_mode=mode)
     tls_min, tls_max = choose_tls_versions("tls1.2", "tls1.2")
     install_caddy = ask_yes_no("Установить и настроить Caddy сейчас", True)
+    public_port = DEFAULT_XHTTP_TLS_PUBLIC_PORT
     if install_caddy:
         conflicts = connection_store.public_port_conflicts(config, public_port)
         if conflicts:
@@ -635,6 +675,8 @@ def create_tls_xhttp_connection(name: str) -> None:
             print(str(exc))
             print("Открой Caddy / TLS -> Site configs, чтобы обновить или удалить существующий site config.")
             return
+    else:
+        public_port = validate_port(prompt(public_port, "PUBLIC_PORT для ручной настройки TLS"))
     with client_change_errors():
         change = connections_service.add_tls_xhttp_connection(
             validate_connection_name(name), domain, local_port=local_port, public_port=public_port,
@@ -661,6 +703,7 @@ def update_port() -> None:
     print(f"PORT обновлён: {change.result.port}")
     print(f"REALITY_DEST обновлён: {change.result.dest}")
     print(f"Backup: {backup_text(change.backup)}")
+    print_initial_link_error(change.link_error)
 
 
 def update_sni() -> None:
@@ -680,6 +723,7 @@ def update_sni() -> None:
     print(f"REALITY_SNI обновлён: {change.result.sni}")
     print(f"REALITY_DEST обновлён: {change.result.dest}")
     print(f"Backup: {backup_text(change.backup)}")
+    print_initial_link_error(change.link_error)
 
 
 def update_port_and_sni() -> None:
@@ -702,6 +746,7 @@ def update_port_and_sni() -> None:
     print(f"REALITY_SNI обновлён: {change.result.sni}")
     print(f"REALITY_DEST обновлён: {change.result.dest}")
     print(f"Backup: {backup_text(change.backup)}")
+    print_initial_link_error(change.link_error)
 
 
 def choose_fingerprint(default: str) -> str:
@@ -767,15 +812,10 @@ def update_fingerprint() -> None:
         return
     fp = choose_fingerprint(fingerprint_or_default())
     with _reality_change_errors():
-        connections_service.update_reality_fingerprint(tag, fp)
+        change = connections_service.update_reality_fingerprint(tag, fp)
     print(f"FINGERPRINT обновлён: {fp}")
     print("Xray перезапускать не нужно. Выведи клиенту новую ссылку через xray-client link ИМЯ.")
-
-
-def show_change_and_link_error(change, present) -> None:
-    present(change)
-    if change.link_error is not None:
-        raise change.link_error
+    print_initial_link_error(change.link_error)
 
 
 def update_transport() -> None:
@@ -792,15 +832,17 @@ def update_transport() -> None:
         str(current.get("xhttpMode") or DEFAULT_XHTTP_MODE),
     )
     with client_change_errors():
-        change = connections_service.update_transport(tag, refresh_link=True, **settings)
-    show_change_and_link_error(change, connection_output.print_transport_change)
+        change = connections_service.update_transport(tag, **settings)
+    connection_output.print_transport_change(change)
 
 
 def current_xhttp_extra(tag: str) -> dict:
     config = load_config()
-    db = load_db_sql()
-    connection_store.ensure_connections(config, db)
-    entry = db_managed_connections(db).get(tag, {})
+    with client_change_errors():
+        db = load_connection_snapshot()
+    records = db_managed_connections(db)
+    connection_store.refresh_connection_records(config, records)
+    entry = records.get(tag, {})
     if isinstance(entry.get("xhttpExtra"), dict):
         try:
             return normalize_xhttp_extra(entry["xhttpExtra"])
@@ -843,8 +885,8 @@ def update_xhttp_advanced() -> None:
         print("Неизвестное действие.")
         return
     with client_change_errors():
-        change = connections_service.update_xhttp_extra(tag, extra, refresh_link=True)
-    show_change_and_link_error(change, connection_output.print_xhttp_extra_change)
+        change = connections_service.update_xhttp_extra(tag, extra)
+    connection_output.print_xhttp_extra_change(change)
 
 
 def delete_connection(
@@ -873,7 +915,8 @@ def delete_connection(
         return
     with client_change_errors():
         change = connections_service.remove_connection(tag, refresh_link=True)
-    show_change_and_link_error(change, connection_output.print_removed_connection)
+    connection_output.print_removed_connection(change)
+    print_initial_link_error(change.link_error)
 
 
 def delete_trojan_connection(confirm: ConfirmCallback) -> None:

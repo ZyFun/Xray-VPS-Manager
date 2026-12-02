@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +20,9 @@ from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.db.repositories.client_undo import ClientUndo
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
+from xray_vps_manager.xray.config import (
+    TRANSPORT_SETTING_KEYS, apply_client_transport, client_name, clients, inbound_tag, managed_connection_inbounds,
+)
 
 
 def db_clients(db: dict[str, Any]) -> dict[str, Any]:
@@ -60,14 +63,23 @@ def get_client(conn, name):
     return _normalize_client(entry) if entry is not None else None
 
 
-def client_exists_in_sqlite(name: str) -> bool:
-    """Проверить наличие клиента перед изменением без запуска миграций SQLite."""
+@contextmanager
+def _read_without_migrations(*, read_only: bool):
+    db_path = paths().manager_db
     with database.report_errors(message="SQLite clients cannot be read"), \
-            closing(database.open_database(paths().manager_db, initialize=False)) as conn:
+            closing(database.connect(db_path, read_only=read_only)) as conn, database.transaction(conn):
+        database.initialized_schema_version(conn, db_path)
         try:
             schema.pending_migrations(conn)
         except RuntimeError as exc:
             raise StateError(str(exc)) from exc
+        yield conn
+
+
+def client_exists_in_sqlite(name: str) -> bool:
+    """Проверить наличие клиента перед изменением без запуска миграций SQLite."""
+    # Режим rw позволяет SQLite откатить незавершённую транзакцию из rollback-журнала.
+    with _read_without_migrations(read_only=False) as conn:
         return sqlite_clients.client_exists(conn, name)
 
 
@@ -105,12 +117,57 @@ save_traffic_limit_fields = sqlite_clients.save_traffic_limit_fields
 get_connection = sqlite_connections.get_connection
 save_connection = sqlite_connections.upsert_connection
 list_connections = sqlite_connections.list_connections
+connections_for_public_host = sqlite_connections.connections_for_public_host
 delete_connection = sqlite_connections.delete_connection
 get_route = sqlite_cascades.get_route
 save_route = sqlite_cascades.upsert_route
 list_routes = sqlite_cascades.list_routes
 delete_route = sqlite_cascades.delete_route
 get_traffic_entry = sqlite_traffic.get_traffic_entry
+list_client_route_entries = sqlite_clients.list_client_route_entries
+
+
+def write_connection_transport(conn, tag, record, previous):
+    """Сохранить подключение, transport его credentials и flow в связанных записях."""
+    if get_connection(conn, tag) != previous:
+        raise ConflictError("Connection settings changed. Reload them and retry.")
+    transport = record["transport"]
+    previous_settings = previous or {}
+    transport_changes = {
+        key: record.get(key)
+        for key in TRANSPORT_SETTING_KEYS
+        if record.get(key) != previous_settings.get(key)
+    }
+    stored_credentials = sqlite_clients.credential_configs_for_connection(conn, tag)
+    client_updates = {}
+    for name, (uuid, client) in sqlite_clients.client_configs_for_connection(conn, tag).items():
+        if isinstance(client, dict) and client:
+            updated = apply_client_transport(dict(client), transport)
+            if updated != client:
+                if not updated and name not in stored_credentials and uuid:
+                    # Пустой JSON не распознаётся как старый credential при enable.
+                    updated["id"] = uuid
+                client_updates[name] = updated
+    credential_updates = {}
+    for name, (old_transport, client) in stored_credentials.items():
+        if isinstance(client, dict):
+            updated = apply_client_transport(dict(client), transport)
+            if (transport, updated) != (old_transport, client):
+                credential_updates[name] = updated
+    undo = ClientUndo.capture_transport(
+        conn, tag, connection_changed=previous is None or bool(transport_changes),
+        clients=client_updates, credentials=credential_updates,
+    )
+    if previous is None:
+        save_connection(conn, tag, record)
+    elif transport_changes:
+        sqlite_connections.update_connection_extra(conn, tag, transport_changes)
+    for name, client in client_updates.items():
+        sqlite_clients.update_client_config(conn, name, client)
+    for name, client in credential_updates.items():
+        sqlite_clients.update_credential_transport(conn, name, tag, transport, client)
+    undo.record_written(conn)
+    return undo
 
 
 def get_credential(conn, name, tag):
@@ -242,6 +299,20 @@ def load_db_sql(
         raise SQLiteReadUnavailable(f"SQLite clients cannot be read: {exc}") from exc
 
 
+def load_connection_snapshot(*, retry_action: str = "действие") -> dict[str, Any]:
+    """Прочитать метаданные подключений без изменения SQLite."""
+    try:
+        with _read_without_migrations(read_only=True) as conn:
+            return {"connections": list_connections(conn)}
+    except StateError as exc:
+        if not database.is_readonly_rollback(exc.__cause__):
+            raise
+        raise StateError(
+            "SQLite не может прочитать manager.db до отката незавершённой транзакции.",
+            hint=f"Выполни xray-vps-manager sqlite migrate, затем повтори {retry_action}.",
+        ) from exc
+
+
 def load_db_from_sqlite(connection) -> dict[str, Any]:
     return {
         "connections": list_connections(connection),
@@ -250,20 +321,37 @@ def load_db_from_sqlite(connection) -> dict[str, Any]:
     }
 
 
-def load_client_link_state(name: str, active_tags: set[str]) -> dict[str, Any]:
-    """Прочитать данные одного клиента для ссылки в согласованном снимке SQLite."""
+def load_initial_link_state(config, identities: dict[str, set[str]], *, trojan_uuid=None) -> dict[str, Any]:
+    """Читает только возможных владельцев сохранённых ссылок и их подключения."""
+    active_names = set()
+    tags = set()
+    for inbound in managed_connection_inbounds(config):
+        protocol = inbound["protocol"]
+        identity_field = "id" if protocol == "vless" else "password"
+        for item in clients(inbound):
+            if item.get(identity_field) in identities.get(protocol, ()):
+                active_names.add(client_name(item))
+                tags.add(inbound_tag(inbound))
+
     with database.report_errors(message="SQLite clients cannot be read"), \
             database.session(read_snapshot=True) as conn, database.transaction(conn):
-        entry = get_client(conn, name)
-        tags = set(active_tags)
-        if entry is not None:
-            tags.update(client_credentials.db_credentials(entry))
+        names = active_names
+        for protocol, values in identities.items():
+            names.update(sqlite_clients.client_names_by_link_identity(conn, protocol, values))
+        if trojan_uuid:
+            names.update(sqlite_clients.client_names_by_link_identity(conn, "trojan", {trojan_uuid}, by_uuid=True))
+        entries = {}
+        for name in sorted(names):
+            entry = get_client(conn, name)
+            if entry is not None:
+                entries[name] = entry
+                tags.update(client_credentials.db_credentials(entry))
         connections = {}
         for tag in sorted(tags):
             record = get_connection(conn, tag)
             if record is not None:
                 connections[tag] = record
-        return {"clients": {name: entry} if entry is not None else {}, "connections": connections}
+        return {"clients": entries, "connections": connections}
 
 
 def _write_records(conn, db, deletions):

@@ -9,7 +9,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from xray_vps_manager.system import units as system_units
+from xray_vps_manager.clients import connections_service
 from xray_vps_manager.clients import service as client_service
+from xray_vps_manager.commands.presenters import print_initial_link_error
+from xray_vps_manager.core.errors import ManagerError
 from xray_vps_manager.core import process
 from xray_vps_manager.core.terminal import print_table
 from xray_vps_manager.caddy import model as caddy_model
@@ -416,16 +419,19 @@ def create_site_from_tls_connection() -> None:
     item = choose_tls_connection()
     if not item:
         return
-    domain = caddy_model.validate_domain(item["domain"])
     tls_min, tls_max = prompt_tls_versions(item["tlsMin"], item["tlsMax"])
-    apply_site_write(
-        domain,
-        item["localPort"],
-        tls_min,
-        tls_max,
-        upstream_transport=item["upstreamTransport"],
-        route_path=item["routePath"],
-    )
+    try:
+        result = connections_service.update_caddy_site_from_connection(
+            item,
+            tls_min_version=tls_min,
+            tls_max_version=tls_max,
+            runner=process.run_stream,
+        )
+    except ManagerError as exc:
+        die(str(exc))
+    except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as exc:
+        die(f"Caddy config failed. Previous site config was restored. Detail: {exc}")
+    print(f"Caddy site updated: {result.path}")
 
 
 def create_site_manual() -> None:
@@ -469,20 +475,21 @@ def update_site_domain() -> None:
     if site.local_port is None:
         print("Не удалось определить upstream local port в site config.")
         return
+    new_domain = prompt(site.domain, "NEW_DOMAIN")
     try:
-        new_domain = caddy_model.validate_domain(prompt(site.domain, "NEW_DOMAIN"))
-    except ValueError as exc:
-        die(str(exc))
-    if new_domain == site.domain:
+        change = connections_service.rename_caddy_site(site, new_domain)
+    except ManagerError as exc:
+        if exc.exit_code == 130:
+            raise KeyboardInterrupt from exc
+        die("\n".join(filter(None, (exc.message, exc.hint, exc.detail))))
+    if change is None:
         print("Домен не изменён.")
         return
-
-    try:
-        caddy_service.rename_site(site, new_domain, local_port=site.local_port, runner=process.run_stream)
-    except caddy_service.SiteChangeError as exc:
-        die(f"Caddy config failed. Restored backups. Detail: {exc}")
-    print(f"Caddy site domain changed: {site.domain} -> {new_domain}")
-    print("Важно: это не меняет VLESS-подключение в manager.db и не перевыпускает клиентские ссылки.")
+    print(f"Caddy site domain changed: {site.domain} -> {change.address}")
+    if change.updated_connections:
+        print("Важно: перевыпустите и выдайте клиентам новые ссылки VLESS/TLS/xHTTP и Trojan-WS "
+              "для изменённых подключений.")
+    print_initial_link_error(change.link_error)
 
 
 def delete_site(confirm: ConfirmCallback) -> None:
@@ -523,15 +530,19 @@ def show_logs() -> None:
 
 def tls_handshake_check() -> None:
     site = choose_site("проверки TLS handshake", auto_single=True)
-    domain = site.domain if site else input("DOMAIN: ").strip()
     try:
-        domain = caddy_model.validate_domain(domain)
+        if site:
+            domain, site_port = caddy_model.parse_site_address(site.domain)
+            port = site_port or 443
+        else:
+            domain = caddy_model.validate_domain(input("DOMAIN: ").strip())
+            port = validate_port(prompt(443, "PORT"))
     except ValueError as exc:
         die(str(exc))
     for version in ("tls1_2", "tls1_3"):
         print()
         print(f"Проверка {version.replace('_', '.')}:")
-        result = caddy_service.check_tls_handshake(domain, version)
+        result = caddy_service.check_tls_handshake(domain, version, port=port)
         output = (result.stdout or "") + (result.stderr or "")
         print(output.strip() or f"exit {result.returncode}")
 

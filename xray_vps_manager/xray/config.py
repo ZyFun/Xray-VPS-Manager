@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
+from collections.abc import Iterator
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from xray_vps_manager.xray.email import client_name
@@ -40,9 +41,11 @@ TLS_INBOUND_TAG = "vless-tls"
 TROJAN_INBOUND_TAG = "trojan-tls"
 DEFAULT_CONNECTION_NAME = "default"
 REALITY_TRANSPORTS = ("tcp", "grpc", "xhttp")
+TRANSPORT_SETTING_KEYS = ("transport", "grpcServiceName", "xhttpPath", "xhttpMode", "xhttpExtra")
 DEFAULT_REALITY_TRANSPORT = "tcp"
 DEFAULT_GRPC_SERVICE_NAME = "vless-grpc"
 DEFAULT_XHTTP_PATH = "/vless-xhttp"
+XHTTP_PATH_SEPARATOR = "/"
 DEFAULT_XHTTP_MODE = "auto"
 DEFAULT_XHTTP_TLS_LOCAL_PORT = 10000
 DEFAULT_XHTTP_TLS_PUBLIC_PORT = 443
@@ -189,6 +192,34 @@ def _protocol_serves_tcp(inbound: dict[str, Any]) -> bool:
     return not networks or "tcp" in networks
 
 
+def _tcp_listen_host(inbound: dict[str, Any]) -> str | None:
+    protocol = str(inbound.get("protocol", "")).lower()
+    if protocol in NON_TCP_PROTOCOLS or not _protocol_serves_tcp(inbound):
+        return None
+    stream = inbound.get("streamSettings") or {}
+    network = str(stream.get("network", "tcp") or "tcp").lower() if isinstance(stream, dict) else "tcp"
+    if network in NON_TCP_NETWORKS:
+        return None
+    listen = str(inbound.get("listen", "") or "").strip()
+    return None if listen.startswith("@") or PurePosixPath(listen).is_absolute() else listen
+
+
+def inbound_port_ranges(config: dict[str, Any], *, require_tcp: bool = False) -> Iterator[tuple[int, int]]:
+    """Литеральные порты inbound из конфига в виде включительных диапазонов."""
+    for inbound in config.get("inbounds", []):
+        if require_tcp and _tcp_listen_host(inbound) is None:
+            continue
+        for part in str(inbound.get("port", "")).split(","):
+            start, _, end = part.strip().partition("-")
+            if not start.isdecimal() or (end and not end.isdecimal()):
+                continue
+            try:
+                bounds = int(start), int(end or start)
+            except ValueError:
+                continue
+            yield bounds
+
+
 def inbound_listen_endpoints(config: dict[str, Any]) -> list[tuple[str, int]]:
     """TCP-адреса (host, port), которые Xray должен слушать по config: для пробы после рестарта.
 
@@ -202,16 +233,8 @@ def inbound_listen_endpoints(config: dict[str, Any]) -> list[tuple[str, int]]:
         port = inbound.get("port")
         if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
             continue
-        if str(inbound.get("protocol", "")).lower() in NON_TCP_PROTOCOLS:
-            continue
-        if not _protocol_serves_tcp(inbound):
-            continue
-        stream = inbound.get("streamSettings") or {}
-        network = str(stream.get("network", "tcp") or "tcp").lower() if isinstance(stream, dict) else "tcp"
-        if network in NON_TCP_NETWORKS:
-            continue
-        listen = str(inbound.get("listen", "") or "").strip()
-        if listen.startswith("/") or listen.startswith("@"):
+        listen = _tcp_listen_host(inbound)
+        if listen is None:
             continue
         host = WILDCARD_LISTEN_LOOPBACK.get(listen, listen)
         endpoints.append((host, port))
@@ -309,6 +332,16 @@ def normalize_xhttp_path(value: str | None) -> str:
     return path
 
 
+def xhttp_request_target(value: str) -> str:
+    """Базовый URL xHTTP с завершающим разделителем для путей сессии."""
+    path, query_separator, query = value.partition("?")
+    if not path.startswith(XHTTP_PATH_SEPARATOR):
+        path = XHTTP_PATH_SEPARATOR + path
+    if not path.endswith(XHTTP_PATH_SEPARATOR):
+        path += XHTTP_PATH_SEPARATOR
+    return path + query_separator + query
+
+
 def normalize_trojan_ws_path(value: str | None) -> str:
     path = (value or DEFAULT_TROJAN_WS_PATH).strip()
     if not path.startswith("/") or any(char.isspace() for char in path) or len(path) > 256:
@@ -386,7 +419,7 @@ def _normalize_non_negative_integer(value: Any, label: str) -> int:
     return number
 
 
-def _normalize_port(value: Any, label: str = "port") -> int:
+def normalize_port(value: Any, label: str = "port") -> int:
     port = _normalize_integer(value, label)
     if port < 1 or port > 65535:
         raise ValueError(f"{label} must be a number from 1 to 65535.")
@@ -560,7 +593,7 @@ def normalize_xhttp_download_settings(value: Any) -> dict[str, Any]:
         raise ValueError("Unsupported downloadSettings field(s): " + ", ".join(unknown))
     result: dict[str, Any] = {
         "address": _normalize_host_like(value.get("address"), "downloadSettings.address", required=True),
-        "port": _normalize_port(value.get("port") or 443, "downloadSettings.port"),
+        "port": normalize_port(value.get("port") or 443, "downloadSettings.port"),
         "network": "xhttp",
     }
     network = str(value.get("network") or "xhttp").strip().lower()

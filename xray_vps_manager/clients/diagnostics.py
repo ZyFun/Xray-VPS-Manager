@@ -6,7 +6,52 @@ from typing import Any
 
 from xray_vps_manager.clients import credentials as client_credentials
 from xray_vps_manager.clients.models import split_email
-from xray_vps_manager.xray.config import inbound_tag
+from xray_vps_manager.clients.connections import LOCAL_CONNECTION_LISTEN
+from xray_vps_manager.xray.config import (
+    WILDCARD_LISTEN_LOOPBACK,
+    connection_transport_settings_from_inbound,
+    find_inbound_by_tag,
+    inbound_tag,
+    normalize_port,
+    xhttp_request_target,
+)
+
+
+def check_managed_xhttp_upstream(
+    config: dict[str, Any], tag: str, local_port: int | None, path: str,
+) -> tuple[str, str | None]:
+    """Вернуть путь ссылки и результат сверки локального VLESS/xHTTP inbound."""
+    try:
+        inbound = find_inbound_by_tag(config, tag)
+    except ValueError:
+        return path, f"{tag}: managed Xray xHTTP inbound not found"
+
+    stream = inbound.get("streamSettings") or {}
+    if inbound.get("protocol") != "vless" or stream.get("network") != "xhttp" or stream.get("security", "none") != "none":
+        return path, f"{tag}: managed Xray inbound is not plain VLESS/xHTTP"
+    try:
+        generated_link_path = connection_transport_settings_from_inbound(inbound)["xhttpPath"]
+    except ValueError as exc:
+        return path, f"{tag}: invalid Xray xHTTP transport settings: {exc}"
+    path = path or generated_link_path
+    listen = str(inbound.get("listen") or "").strip()
+    if WILDCARD_LISTEN_LOOPBACK.get(listen, listen) != LOCAL_CONNECTION_LISTEN:
+        return path, f"{tag}: Xray xHTTP inbound listen mismatch: {listen} does not serve {LOCAL_CONNECTION_LISTEN}"
+    try:
+        inbound_port = normalize_port(inbound.get("port"), "Xray xHTTP inbound port")
+    except ValueError as exc:
+        return path, f"{tag}: {exc}"
+    if local_port is not None and inbound_port != local_port:
+        return path, f"{tag}: Xray xHTTP inbound port mismatch: {inbound_port} != {local_port}"
+    inbound_path = (stream.get("xhttpSettings") or {}).get("path") or ""
+    inbound_prefix = xhttp_request_target(inbound_path).partition("?")[0]
+    link_prefix = xhttp_request_target(path).partition("?")[0]
+    if inbound_prefix != link_prefix:
+        return path, f"{tag}: Xray xHTTP inbound path mismatch: {inbound_prefix} != {link_prefix}"
+    generated_prefix = xhttp_request_target(generated_link_path).partition("?")[0]
+    if inbound_prefix != generated_prefix:
+        return path, f"{tag}: Xray xHTTP inbound path mismatch for generated link: {inbound_prefix} != {generated_prefix}"
+    return path, None
 
 
 def _inbound_clients(inbound: dict[str, Any]) -> list[dict[str, Any]]:

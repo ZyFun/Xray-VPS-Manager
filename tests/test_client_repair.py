@@ -161,6 +161,21 @@ class ClientRepairTests(unittest.TestCase):
         with use(alternate):
             self.assertFalse(repository.client_exists_in_sqlite("alice"))
 
+    def test_set_days_recovers_hot_rollback_journal(self):
+        """236-R04: проверка клиента допускает штатное восстановление SQLite."""
+        journal = self.box.leave_hot_rollback_journal()
+
+        script_processes(self.box)
+        with running_xray(self.box):
+            result = self.run_client("set-days", "alice", "10")
+
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(journal.exists())
+        with database.session() as conn:
+            payloads = conn.execute("SELECT DISTINCT substr(payload, 1, 1) FROM pending_change")
+            self.assertEqual([row[0] for row in payloads], [b"a"])
+            self.assertEqual(repository.get_client(conn, "alice")["accessDays"], 10)
+
     def test_client_preflight_rejects_a_newer_schema_before_recommending_repair(self):
         supported = schema.CURRENT_SCHEMA_VERSION
         newer = supported + 1

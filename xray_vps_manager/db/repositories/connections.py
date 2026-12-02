@@ -92,8 +92,35 @@ def get_connection(connection: sqlite3.Connection, tag: str) -> dict[str, Any] |
     return _record_from_row(row)
 
 
+def update_connection_extra(connection: sqlite3.Connection, tag: str, changes: dict[str, Any]) -> None:
+    row = connection.execute("SELECT extra_json FROM reality_connections WHERE tag = ?", (tag,)).fetchone()
+    stored = decode_json(row["extra_json"])
+    extra = stored if isinstance(stored, dict) else {}
+    for key, value in changes.items():
+        if value is None:
+            extra.pop(key, None)
+        else:
+            extra[key] = value
+    connection.execute("UPDATE reality_connections SET extra_json = ? WHERE tag = ?", (encode_json(extra), tag))
+
+
 def list_connections(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     rows = connection.execute("SELECT * FROM reality_connections ORDER BY tag").fetchall()
+    return {row["tag"]: _record_from_row(row) for row in rows}
+
+
+def connections_for_public_host(connection: sqlite3.Connection, domain: str) -> dict[str, dict[str, Any]]:
+    rows = connection.execute(
+        """
+        SELECT * FROM reality_connections
+        WHERE COALESCE(
+            NULLIF(CASE WHEN json_valid(extra_json) THEN json_extract(extra_json, '$.publicHost') END, ''),
+            sni
+        ) = ? COLLATE NOCASE
+        ORDER BY tag
+        """,
+        (domain,),
+    )
     return {row["tag"]: _record_from_row(row) for row in rows}
 
 

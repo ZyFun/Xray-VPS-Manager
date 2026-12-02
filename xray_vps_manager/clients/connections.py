@@ -9,6 +9,7 @@ from typing import Callable
 from xray_vps_manager.clients import credentials as client_credentials
 from xray_vps_manager.clients.repository import db_clients, db_managed_connections
 from xray_vps_manager.clients.settings import FINGERPRINTS, fingerprint, server_env_values
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.core.time import utc_stamp
 from xray_vps_manager.caddy import model as caddy_model
 from xray_vps_manager.xray import crypto as xray_crypto
@@ -23,6 +24,7 @@ from xray_vps_manager.xray.config import (
     DEFAULT_TROJAN_WS_PATH,
     INBOUND_TAG,
     TLS_INBOUND_TAG,
+    TRANSPORT_SETTING_KEYS,
     TROJAN_INBOUND_TAG,
     apply_client_transport,
     apply_reality_transport,
@@ -32,6 +34,7 @@ from xray_vps_manager.xray.config import (
     connection_transport_settings_from_inbound,
     default_connection_tag,
     find_inbound_by_tag,
+    inbound_port_ranges,
     inbound_tag,
     managed_connection_inbounds,
     normalize_xhttp_extra,
@@ -43,6 +46,10 @@ from xray_vps_manager.xray.config import (
     vless_connection_inbounds,
 )
 from xray_vps_manager.clients.models import client_name
+
+
+PUBLIC_CONNECTION_LISTEN = "0.0.0.0"
+LOCAL_CONNECTION_LISTEN = "127.0.0.1"
 
 
 @dataclass
@@ -290,6 +297,13 @@ def connection_entry(
     return entry
 
 
+def connection_snapshot(config: dict[str, Any], db: dict[str, Any], tag: str) -> dict[str, Any] | None:
+    inbound = next((item for item in managed_connection_inbounds(config) if inbound_tag(item) == tag), None)
+    if inbound is None:
+        return None
+    return {"record": db_managed_connections(db).get(tag), "inbound": inbound}
+
+
 def connection_display_name(config: dict[str, Any], db: dict[str, Any], tag: str) -> str:
     return connection_entry(config, db, tag).get("name") or connection_name_from_tag(tag)
 
@@ -328,11 +342,11 @@ def connection_rows(config: dict[str, Any], db: dict[str, Any]) -> list[list[Any
 
 
 def used_ports(config: dict[str, Any]) -> set[int]:
+    """TCP-порты, указанные у существующих inbound Xray."""
     ports = set()
-    for inbound in config.get("inbounds", []):
-        port = inbound.get("port")
-        if isinstance(port, int):
-            ports.add(port)
+    for start, end in inbound_port_ranges(config, require_tcp=True):
+        if 0 <= start <= end <= 65535:
+            ports.update(range(start, end + 1))
     return ports
 
 
@@ -344,6 +358,14 @@ def next_local_port(config: dict[str, Any], start: int = DEFAULT_XHTTP_TLS_LOCAL
         if port > 65535:
             raise ValueError("No free local port found.")
     return port
+
+
+def validate_managed_caddy_public_port(public_port: int) -> None:
+    if public_port != 443:
+        raise ValidationError(
+            f"Managed Caddy requires PUBLIC_PORT 443 (received {public_port}). "
+            "Use --public-port 443, or configure TLS manually for a different public port."
+        )
 
 
 def public_port_conflicts(config: dict[str, Any], public_port: int) -> list[dict[str, Any]]:
@@ -429,7 +451,7 @@ def make_reality_inbound(
     )
     return {
         "tag": tag,
-        "listen": "0.0.0.0",
+        "listen": PUBLIC_CONNECTION_LISTEN,
         "port": port,
         "protocol": "vless",
         "settings": {
@@ -447,7 +469,7 @@ def make_reality_inbound(
 def make_trojan_tls_inbound(tag: str, port: int, cert_file: str, key_file: str) -> dict[str, Any]:
     return {
         "tag": tag,
-        "listen": "0.0.0.0",
+        "listen": PUBLIC_CONNECTION_LISTEN,
         "port": port,
         "protocol": "trojan",
         "settings": {
@@ -475,7 +497,7 @@ def make_trojan_tls_inbound(tag: str, port: int, cert_file: str, key_file: str) 
 def make_trojan_ws_inbound(tag: str, local_port: int, ws_path: str = "") -> dict[str, Any]:
     return {
         "tag": tag,
-        "listen": "127.0.0.1",
+        "listen": LOCAL_CONNECTION_LISTEN,
         "port": local_port,
         "protocol": "trojan",
         "settings": {
@@ -516,7 +538,7 @@ def make_tls_xhttp_inbound(
     )
     return {
         "tag": tag,
-        "listen": "127.0.0.1",
+        "listen": LOCAL_CONNECTION_LISTEN,
         "port": local_port,
         "protocol": "vless",
         "settings": {
@@ -916,7 +938,7 @@ def update_connection_transport(
     xhttp_mode: str = "",
     xhttp_extra: dict[str, Any] | None = None,
 ) -> UpdateConnectionTransportResult:
-    ensure_connections(config, db)
+    """Подготовить новый inbound и метаданные выбранного подключения."""
     tag = resolve_connection_identifier(config, db, identifier)
     inbound = find_inbound_by_tag(config, tag)
     security = db_managed_connections(db).get(tag, {}).get("security") or inbound.get("streamSettings", {}).get("security") or "reality"
@@ -946,19 +968,9 @@ def update_connection_transport(
 
     connections = db_managed_connections(db)
     entry = connections.setdefault(tag, {"tag": tag, "name": connection_name_from_tag(tag)})
-    for key in ("transport", "grpcServiceName", "xhttpPath", "xhttpMode", "xhttpExtra"):
+    for key in TRANSPORT_SETTING_KEYS:
         entry.pop(key, None)
     entry.update(settings)
-    for name, client_entry in db_clients(db).items():
-        credentials = client_credentials.normalize_entry_credentials(client_entry)
-        credential = credentials.get(tag)
-        if credential:
-            client = dict(credential.get("client") or {})
-            if client:
-                apply_client_transport(client, settings["transport"])
-                credential["client"] = client
-                credential["transport"] = settings["transport"]
-                client_credentials.sync_legacy_fields(client_entry)
 
     return UpdateConnectionTransportResult(
         tag=tag,
@@ -1029,6 +1041,7 @@ def update_trojan_connection(
     fingerprint_value: str | None = None,
     tls_min_version: str | None = None,
     tls_max_version: str | None = None,
+    allow_existing_public_port: bool = False,
 ) -> UpdateTrojanConnectionResult:
     ensure_connections(config, db)
     tag = resolve_connection_identifier(config, db, identifier)
@@ -1053,6 +1066,16 @@ def update_trojan_connection(
 
     next_public_host = caddy_model.validate_domain(domain or previous_public_host)
     next_public_port = public_port if public_port is not None else previous_public_port
+    caddy_enabled = bool(entry.get("caddy", True))
+    # Сценарий может сначала сравнить параметры старого сайта, затем проверить порт перед применением.
+    use_legacy_port = (
+        allow_existing_public_port
+        and next_public_port == previous_public_port
+        and next_public_port != DEFAULT_TROJAN_TLS_PUBLIC_PORT
+    )
+    check_caddy_port = caddy_enabled and not use_legacy_port
+    if check_caddy_port:
+        validate_managed_caddy_public_port(next_public_port)
     next_local_port = local_port if local_port is not None else previous_local_port
     next_ws_path = normalize_trojan_ws_path(ws_path) if ws_path is not None else previous_ws_path
     next_fingerprint = (
@@ -1066,8 +1089,7 @@ def update_trojan_connection(
 
     if port_used_by_other_inbound(config, tag, next_local_port):
         raise ValueError(f"LOCAL_PORT is already used by another inbound: {next_local_port}")
-    conflicts = public_port_conflicts(config, next_public_port)
-    if conflicts:
+    if check_caddy_port and (conflicts := public_port_conflicts(config, next_public_port)):
         tags = ", ".join(inbound.get("tag") or "(no-tag)" for inbound in conflicts)
         raise ValueError(
             f"Caddy cannot listen on public port {next_public_port}: "
@@ -1103,7 +1125,7 @@ def update_trojan_connection(
         fingerprint=next_fingerprint,
         tls_min_version=next_tls_min,
         tls_max_version=next_tls_max,
-        caddy_enabled=bool(entry.get("caddy", True)),
+        caddy_enabled=caddy_enabled,
         previous_public_host=previous_public_host,
         previous_public_port=previous_public_port,
         previous_local_port=previous_local_port,

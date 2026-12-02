@@ -9,7 +9,9 @@ import stat
 import tarfile
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from glob import glob, has_magic
 from pathlib import Path
 from subprocess import TimeoutExpired
 
@@ -59,10 +61,10 @@ def backup_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.bak.{timestamp}")
 
 
-def backup_file(path: Path) -> Path | None:
+def backup_file(path: Path, *, destination: Path | None = None) -> Path | None:
     if not path.exists():
         return None
-    backup = backup_path(path)
+    backup = destination if destination is not None else backup_path(path)
     shutil.copy2(path, backup)
     return backup
 
@@ -504,23 +506,166 @@ def delete_site_backup(value: str, backup_dir: Path | None = None) -> Path:
 def parse_site_config(path: Path) -> model.SiteConfig:
     text = path.read_text() if path.exists() else ""
     domain = model.first_site_address(text) or path.stem
-    port_match = model.REVERSE_PROXY_RE.search(text)
-    upstream_transport = "xhttp" if port_match and port_match.group("scheme") else "http"
+    proxies = model.site_diagnostic_proxies(text, domain)
+    first_proxy = proxies[0] if proxies else None
+    local_port = first_proxy.local_port if first_proxy else None
+    upstream_transport = first_proxy.transport if first_proxy else "http"
     route_path = model.normalized_site_match_path(model.first_path_matcher_path(text), upstream_transport)
-    protocols_match = model.PROTOCOLS_RE.search(text)
+    tls_min, tls_max = model.site_tls_versions(text) or ("default", "default")
     modified_at = ""
     if path.exists():
         modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return model.SiteConfig(
         path=path,
         domain=domain,
-        local_port=int(port_match.group("port")) if port_match else None,
-        tls_min_version=protocols_match.group("min") if protocols_match else "default",
-        tls_max_version=protocols_match.group("max") if protocols_match else "default",
+        local_port=local_port,
+        tls_min_version=tls_min,
+        tls_max_version=tls_max,
         modified_at=modified_at,
         upstream_transport=upstream_transport,
         match_path=route_path,
+        diagnostic_proxies=proxies,
     )
+
+
+@dataclass(frozen=True)
+class SiteRenameSource:
+    path: Path
+    content: bytes
+    backup: Path
+
+    def _is_current(self) -> bool:
+        return not self.path.is_symlink() and self.path.is_file() and read_caddyfile(self.path) == self.content
+
+    def require_current(self) -> None:
+        if not self._is_current():
+            raise ConflictError("Caddy site изменился. Выберите его заново.")
+
+    def restore_if_absent(self) -> None:
+        if self._is_current():
+            return
+        try:
+            fs.create_file(self.path, self.content, prepare=lambda path: shutil.copystat(self.backup, path))
+        except FileExistsError as exc:
+            raise ConflictError("Сохранён файл, появившийся по прежнему пути Caddy site.") from exc
+
+    def restore_if_replaced(self, replacement: bytes) -> None:
+        if not self._is_current():
+            replace_caddyfile(self.path, self.content, expected=replacement, regular_only=True)
+
+
+_CADDY_IMPORT_TOKENS = re.compile(
+    r'^(?:\ufeff)?[^\S\r\n]*(?:'
+    r'(?:import|"import"|`import`)[^\S\r\n]+(?P<pattern>"[^"\r\n]*"|`[^`\r\n]*`|\S+)'
+    r'|(?P<dynamic>\{(?:args[.\[]|blocks?[.}])|(?:import|"import"|`import`)\\\r?$))'
+    r'|(?<!\S)#[^\r\n]*'
+    r'|(?<!\S)"(?:\\[\s\S]|[^"\\])*"'
+    r'|(?<!\S)`[^`]*`'
+    rf'|(?<!\S){model.CADDY_HEREDOC_PATTERN}',
+    re.MULTILINE,
+)
+_CADDY_ENV = re.compile(r"\{\$([^}]+)\}")
+
+
+def _stage_caddy_imports(caddyfile: Path, directory: Path, live_directory: Path) -> None:
+    pending = [caddyfile]
+    staged = set()
+    while pending:
+        path = pending.pop()
+        if path in staged:
+            continue
+        staged.add(path)
+        data = path.read_bytes().decode("utf-8")
+        live_path = live_directory / path.relative_to(directory)
+
+        def unsupported_import() -> ConflictError:
+            return ConflictError(
+                "Не удалось безопасно подготовить импорты Caddy для проверки смены домена.",
+                detail=f"Проверьте директивы import в {live_path}.",
+            )
+
+        def expand_env(match: re.Match[str]) -> str:
+            name, _, default = match[1].partition(":")
+            return os.environ.get(name, default)
+
+        expanded = _CADDY_ENV.sub(expand_env, data)
+        imports = [match["pattern"] for match in _CADDY_IMPORT_TOKENS.finditer(data) if match["pattern"] is not None]
+        expanded_imports = []
+        for match in _CADDY_IMPORT_TOKENS.finditer(expanded):
+            if match["dynamic"] is not None:
+                raise unsupported_import()
+            if match["pattern"] is not None:
+                expanded_imports.append(match["pattern"])
+        if imports != expanded_imports:
+            raise unsupported_import()
+
+        def redirect_import(match: re.Match[str]) -> str:
+            token = match["pattern"]
+            if token is None:
+                return match[0]
+            quote = token[:1] if token.startswith(('"', '`')) else ""
+            raw = token[1:-1] if quote else token
+            if not raw or any(char in raw for char in "{}\\\"`"):
+                raise unsupported_import()
+            pattern = Path(raw)
+            if pattern.is_absolute() and ".." in pattern.parts:
+                raise unsupported_import()
+            normalized = Path(os.path.normpath(live_path.parent / pattern))
+            if not normalized.is_relative_to(live_directory) or has_magic(str(normalized.parent)):
+                raise unsupported_import()
+            relative = normalized.relative_to(live_directory)
+            for parent in relative.parents:
+                if (live_directory / parent).is_symlink():
+                    raise unsupported_import()
+            staged_pattern = directory / relative
+            for name in glob(str(staged_pattern), include_hidden=True):
+                imported = Path(name)
+                if staged_pattern.name.startswith("*") and imported.name.startswith("."):
+                    continue
+                if not imported.is_file() or (live_directory / imported.relative_to(directory)).is_symlink():
+                    raise unsupported_import()
+                pending.append(imported)
+            if not pattern.is_absolute():
+                return match[0]
+            redirected = str(staged_pattern)
+            if not quote and any(char.isspace() for char in redirected):
+                quote = '"'
+            if quote and quote in redirected:
+                raise unsupported_import()
+            return match[0][:match.start("pattern") - match.start()] + quote + redirected + quote
+
+        rewritten = _CADDY_IMPORT_TOKENS.sub(redirect_import, data)
+        # Импортируемый файл мог быть связан с рабочим файлом для экономии места.
+        if path.is_symlink():
+            path.unlink()
+        path.write_bytes(rewritten.encode("utf-8"))
+
+
+def stage_site_rename(directory: Path, source: SiteRenameSource, domain: str, content: str) -> Path:
+    """Подготовить дерево импортов, которое увидит Caddy после переименования."""
+    caddyfile = paths().caddyfile
+    conf_dir = paths().caddy_conf_dir
+    if conf_dir.parent != caddyfile.parent or conf_dir.is_symlink() or source.path.is_symlink():
+        raise ConflictError("Не удалось подготовить рабочий каталог Caddy для проверки смены домена.")
+    # copytree сохраняет права каталогов. Внешняя временная папка остаётся приватной.
+    directory = directory / directory.name
+    staged_caddyfile = directory / caddyfile.name
+    staged_conf_dir = directory / conf_dir.name
+    target = site_config_path(domain, conf_dir)
+    replaced = (caddyfile, source.path, target, source.backup)
+
+    def exclude(source: str, names: list[str]) -> set[str]:
+        return {name for name in names if Path(source) / name in replaced}
+
+    shutil.copytree(caddyfile.parent, directory, symlinks=True, copy_function=os.symlink, ignore=exclude)
+    (staged_conf_dir / target.name).write_text(content, encoding="utf-8")
+    (staged_conf_dir / source.backup.name).write_bytes(source.content)
+    current = read_caddyfile(caddyfile)
+    if current is not None:
+        staged_caddyfile.write_bytes(current)
+    ensure_caddyfile_import(staged_caddyfile, conf_dir)
+    _stage_caddy_imports(staged_caddyfile, directory, caddyfile.parent)
+    return staged_caddyfile
 
 
 def list_site_configs(conf_dir: Path | None = None) -> list[model.SiteConfig]:
@@ -534,6 +679,14 @@ def site_config_for_domain(domain: str, conf_dir: Path | None = None) -> model.S
     if not site_path.exists():
         raise FileNotFoundError(f"Caddy site config not found: {site_path}")
     return parse_site_config(site_path)
+
+
+def read_site_tls_versions(domain: str, public_port: int) -> tuple[str, str]:
+    path = site_config_path(domain)
+    versions = model.site_tls_versions(path.read_text(), host=domain, public_port=public_port)
+    if versions is None:
+        raise ValueError(f"Не удалось определить действующие границы TLS сайта {domain}.")
+    return versions
 
 
 def site_config_conflicts_for_domain(domain: str, conf_dir: Path | None = None) -> list[model.SiteConfig]:
@@ -555,10 +708,12 @@ def site_config_conflicts_for_domain(domain: str, conf_dir: Path | None = None) 
     return matches
 
 
-def require_site_config_absent(domain: str, conf_dir: Path | None = None) -> None:
+def require_site_config_absent(
+    domain: str, conf_dir: Path | None = None, *, replacing: Path | None = None,
+) -> None:
     conf_dir = paths().caddy_conf_dir if conf_dir is None else conf_dir
     domain = model.validate_domain(domain)
-    conflicts = site_config_conflicts_for_domain(domain, conf_dir)
+    conflicts = [site for site in site_config_conflicts_for_domain(domain, conf_dir) if site.path != replacing]
     if not conflicts:
         return
     details = "; ".join(model.format_site_config_conflict(site) for site in conflicts)
@@ -576,12 +731,15 @@ def read_caddyfile(path: Path) -> bytes | None:
         return None
 
 
-def replace_caddyfile(path: Path, content: bytes | None, *, expected: bytes | None) -> None:
+def replace_caddyfile(
+    path: Path, content: bytes | None, *, expected: bytes | None, regular_only: bool = False,
+) -> None:
     """Меняет файл через атомарную запись с проверкой ожидаемых байтов."""
     target = path.resolve()
 
     def check_expected() -> None:
-        if path.resolve() != target or read_caddyfile(target) != expected:
+        invalid_type = regular_only and (path.is_symlink() or (expected is not None and not path.is_file()))
+        if invalid_type or path.resolve() != target or read_caddyfile(target) != expected:
             raise ConflictError("Файл изменился после начала операции. Сохранена его текущая версия.")
 
     check_expected()

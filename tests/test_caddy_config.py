@@ -11,6 +11,59 @@ from xray_vps_manager.caddy import model, random_tls, service, sites
 
 
 class CaddyConfigTests(unittest.TestCase):
+    def test_public_listener_checks_bound_ip_against_connection_address(self) -> None:
+        for bind, public_host, expected in (
+            (":8443", "old.example", model.PublicListener.CONFIRMED),
+            ("tcp4/0.0.0.0:8443", "192.0.2.10", model.PublicListener.CONFIRMED),
+            ("tcp6/[::]:8443", "2001:db8::10", model.PublicListener.CONFIRMED),
+            ("tcp6/[::]:8443", "192.0.2.10", model.PublicListener.ABSENT),
+            ("tcp6/:8443", "192.0.2.10", model.PublicListener.ABSENT),
+            ("tcp4/0.0.0.0:8443", "old.example", model.PublicListener.UNVERIFIED),
+            ("tcp6/[::]:8443", "old.example", model.PublicListener.UNVERIFIED),
+            ("tcp4/0.0.0.0:8443", "2001:db8::10", model.PublicListener.ABSENT),
+            ("192.0.2.10:8443", "old.example", model.PublicListener.UNVERIFIED),
+            ("192.0.2.10:8443", "192.0.2.11", model.PublicListener.UNVERIFIED),
+            ("192.0.2.10:8443", "192.0.2.10", model.PublicListener.CONFIRMED),
+            ("[::ffff:192.0.2.10]:8443", "192.0.2.10", model.PublicListener.CONFIRMED),
+            ("127.0.0.1:8443", "127.0.0.1", model.PublicListener.ABSENT),
+        ):
+            with self.subTest(bind=bind, public_host=public_host):
+                route = model.SiteProxyRoute((bind,), frozenset({18100}), False)
+                self.assertEqual(route.public_listener(8443, public_host), expected)
+
+    def test_site_rename_routes_selects_host_and_listener(self) -> None:
+        def route(host, *handlers):
+            return {
+                "match": [{"host": [host]}],
+                "handle": [{"handler": "subroute", "routes": [{"handle": handlers}]}],
+            }
+
+        def proxy(*addresses):
+            return {"handler": "reverse_proxy", "upstreams": [{"dial": address} for address in addresses]}
+
+        local_proxy = proxy("127.0.0.1:18100", "tcp/127.0.0.1:18101")
+        routes = [
+            route("selected.example", local_proxy),
+            route("other.example", proxy("127.0.0.1:18102", "{vars.backend}")),
+        ]
+        adapted = {"apps": {"http": {"servers": {
+            "server": {"listen": [":8443"], "routes": routes},
+            "other_port": {
+                "listen": ["127.0.0.1:9443"], "routes": [route("selected.example", proxy("127.0.0.1:18103"))],
+            },
+        }}}}
+
+        with self.assertRaisesRegex(ValueError, "используется в нескольких блоках Caddy"):
+            model.site_rename_routes(adapted, "selected.example", "other.example")
+        selected, remaining = model.site_rename_routes(adapted, "selected.example", "other.example", public_port=8443)
+        self.assertEqual(selected, model.SiteProxyRoute((":8443",), frozenset({18100, 18101}), False))
+        self.assertEqual(remaining, (model.SiteProxyRoute((":8443",), frozenset({18102}), True),))
+        local_proxy["dynamic_upstreams"] = {"source": "a"}
+        selected, _ = model.site_rename_routes(adapted, "selected.example", "other.example", public_port=8443)
+        self.assertTrue(selected.incomplete)
+        selected, _ = model.site_rename_routes(adapted, "missing.example", "other.example")
+        self.assertEqual(selected, model.SiteProxyRoute((), frozenset(), True))
+
     def test_site_block_terminates_tls_and_proxies_h2c_to_local_xhttp(self) -> None:
         block = model.caddy_site_block(
             "api.example.com",
@@ -257,6 +310,64 @@ class CaddyConfigTests(unittest.TestCase):
         self.assertEqual(item.local_port, 10100)
         self.assertEqual(item.upstream_transport, "http")
         self.assertEqual(item.match_path, "/trojan-private")
+
+    def test_parse_site_config_reads_active_tls_protocols_of_selected_site(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vpn.example.com.caddy"
+            path.write_text(
+                "(common_headers) {\n"
+                "    header X-Demo demo\n"
+                "}\n"
+                "vpn.example.com {\n"
+                "    tls /cert.pem /key.pem { # custom certificate\n"
+                "        # protocols tls1.2 tls1.2\n"
+                "        protocols tls1.3 # maximum uses the Caddy default\n"
+                "    }\n"
+                "    handle /brace {\n"
+                "        respond \"{\" 200\n"
+                "    }\n"
+                "}\n"
+                "other.example.com {\n"
+                "    tls {\n"
+                "        protocols tls1.2 tls1.2\n"
+                "    }\n"
+                "}\n"
+            )
+
+            item = sites.parse_site_config(path)
+
+        self.assertEqual((item.tls_min_version, item.tls_max_version), ("tls1.3", "tls1.3"))
+
+    def test_site_tls_versions_returns_default_for_requested_site_with_quoted_brace(self) -> None:
+        text = (
+            "vpn.example.com:8443 {\n"
+            "    tls {\n"
+            "        protocols tls1.3 tls1.3\n"
+            "    }\n"
+            "}\n"
+            "vpn.example.com {\n"
+            "    respond \"{\" 200\n"
+            "}\n"
+        )
+
+        self.assertEqual(model.site_tls_versions(text, host="vpn.example.com"), ("default", "default"))
+        self.assertEqual(model.site_tls_versions(text, host="vpn.example.com", public_port=8443),
+                         ("tls1.3", "tls1.3"))
+        with_import = text.replace("    respond", "    import tls_profile\n    respond", 1)
+        self.assertIsNone(model.site_tls_versions(with_import, host="vpn.example.com"))
+
+    def test_set_address_tls_versions_preserves_certificate_arguments_and_crlf(self) -> None:
+        before = "vpn.example.com {\r\n    tls /cert.pem /key.pem # certificate\r\n    respond \"site\" 200\r\n}\r\n"
+        expected = before.replace(
+            "    tls /cert.pem /key.pem # certificate\r\n",
+            "    tls /cert.pem /key.pem { # certificate\r\n        protocols tls1.3 tls1.3\r\n    }\r\n",
+        )
+
+        updated = model.set_address_tls_versions_in_text(before, "vpn.example.com", 443, "tls1.3", "tls1.3")
+
+        self.assertEqual(updated, expected)
+        reset = model.set_address_tls_versions_in_text(updated, "vpn.example.com", 443, "default", "default")
+        self.assertEqual(reset, expected.replace("        protocols tls1.3 tls1.3\r\n", ""))
 
     def test_parse_site_config_normalizes_xhttp_wildcard_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

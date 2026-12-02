@@ -169,9 +169,124 @@ def get_client(connection: sqlite3.Connection, name: str) -> dict[str, Any] | No
     return _entry_from_row(connection, row)
 
 
+def client_names_by_link_identity(
+    connection: sqlite3.Connection, protocol: str, identities: set[str], *, by_uuid: bool = False,
+) -> set[str]:
+    """Находит кандидатов для проверки credential после нормализации записи клиента."""
+    if not identities:
+        return set()
+    lookup_uuid = protocol == "vless" or by_uuid
+    field = "id" if lookup_uuid else "password"
+    json_identity = f"CASE WHEN json_valid(xray_client_json) THEN json_extract(xray_client_json, '$.{field}') END"
+    credential_identity = "credential_uuid" if lookup_uuid else json_identity
+    legacy_identity = f"COALESCE(NULLIF({json_identity}, ''), uuid)" if lookup_uuid else json_identity
+    placeholders = ", ".join("?" for _ in identities)
+    rows = connection.execute(
+        f"""
+        SELECT client_name
+        FROM client_credentials
+        WHERE protocol = ? AND {credential_identity} IN ({placeholders})
+        UNION
+        SELECT name
+        FROM clients
+        WHERE {legacy_identity} IN ({placeholders})
+          AND NOT EXISTS (
+              SELECT 1 FROM client_credentials WHERE client_name = clients.name
+          )
+        """,
+        (protocol, *identities, *identities),
+    )
+    names = {row["client_name"] for row in rows}
+    if lookup_uuid:
+        # В исторических credentials UUID может остаться в Xray JSON или в записи клиента.
+        fallback = connection.execute(
+            f"""
+            SELECT credential.client_name
+            FROM client_credentials AS credential
+            JOIN clients ON clients.name = credential.client_name
+            WHERE credential.protocol = ?
+              AND (credential.credential_uuid IS NULL OR credential.credential_uuid = '')
+              AND COALESCE(
+                  NULLIF(CASE WHEN json_valid(credential.xray_client_json)
+                              THEN json_extract(credential.xray_client_json, '$.id') END, ''),
+                  clients.uuid
+              ) IN ({placeholders})
+            """,
+            (protocol, *identities),
+        )
+        names.update(row["client_name"] for row in fallback)
+    return names
+
+
 def list_clients(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     rows = connection.execute("SELECT * FROM clients ORDER BY name").fetchall()
     return {row["name"]: _entry_from_row(connection, row) for row in rows}
+
+
+def list_client_route_entries(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Поля для тега балансировщика, выбора каскада и email клиентских правил."""
+    entries = {}
+    for row in connection.execute(
+        """
+        SELECT name, uuid, created_at, connection_tag, selected_cascade_tag, xray_client_json,
+               CASE WHEN json_valid(extra_json) THEN json_extract(extra_json, '$.protocol') END AS protocol
+        FROM clients ORDER BY name
+        """
+    ):
+        entries[row["name"]] = {
+            "id": row["uuid"],
+            "created": row["created_at"] or "",
+            "connection": row["connection_tag"] or "",
+            "selectedCascadeTag": row["selected_cascade_tag"] or "",
+            "client": decode_json(row["xray_client_json"]),
+            "protocol": row["protocol"],
+            "credentials": {},
+        }
+    for row in connection.execute(
+        """
+        SELECT credential.client_name, credential.connection_tag, credential.created_at,
+               CASE WHEN json_valid(credential.xray_client_json)
+                    THEN json_extract(credential.xray_client_json, '$.email') END AS email
+        FROM client_credentials AS credential
+        JOIN clients ON clients.name = credential.client_name
+        ORDER BY credential.client_name, credential.connection_tag
+        """
+    ):
+        tag = row["connection_tag"]
+        entries[row["client_name"]]["credentials"][tag] = {
+            "connection": tag, "created": row["created_at"] or "", "client": {"email": row["email"]},
+        }
+    return entries
+
+
+def client_configs_for_connection(connection: sqlite3.Connection, tag: str) -> dict[str, tuple[str, Any]]:
+    rows = connection.execute(
+        "SELECT name, uuid, xray_client_json FROM clients WHERE connection_tag = ?", (tag,),
+    )
+    return {row["name"]: (row["uuid"], decode_json(row["xray_client_json"])) for row in rows}
+
+
+def credential_configs_for_connection(connection: sqlite3.Connection, tag: str):
+    rows = connection.execute(
+        "SELECT client_name, transport, xray_client_json FROM client_credentials WHERE connection_tag = ?", (tag,),
+    )
+    return {row["client_name"]: (row["transport"], decode_json(row["xray_client_json"])) for row in rows}
+
+
+def update_client_config(connection: sqlite3.Connection, name: str, client: dict[str, Any]) -> None:
+    connection.execute("UPDATE clients SET xray_client_json = ? WHERE name = ?", (encode_json(client), name))
+
+
+def update_credential_transport(
+    connection: sqlite3.Connection, name: str, tag: str, transport: str, client: dict[str, Any],
+) -> None:
+    connection.execute(
+        """
+        UPDATE client_credentials SET transport = ?, xray_client_json = ?
+        WHERE client_name = ? AND connection_tag = ?
+        """,
+        (transport, encode_json(client), name, tag),
+    )
 
 
 def delete_client(connection: sqlite3.Connection, name: str) -> bool:
