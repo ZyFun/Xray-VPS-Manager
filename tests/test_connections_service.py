@@ -49,6 +49,14 @@ def state(box):
     )
 
 
+def prepare_schema_7():
+    with database.write_session() as conn:
+        conn.execute("DROP INDEX idx_activity_alert_events_raw_ref_event")
+        conn.execute("DROP INDEX idx_activity_blocklist_source_event")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 8")
+        conn.execute("PRAGMA user_version = 7")
+
+
 def seed_starter_file(box, tag=INBOUND_TAG, *, protocol="vless"):
     result = box.run_cli("client", "link", "alice", "--connection", tag)
     assert (result.exit_code, result.stderr) == (0, "")
@@ -59,6 +67,109 @@ def seed_starter_file(box, tag=INBOUND_TAG, *, protocol="vless"):
 
 
 class RealityMenuConnectionTests(unittest.TestCase):
+    def prepare_reality_selection(self, box):
+        script_menu_processes(box)
+        created = box.run_cli("client", "add-connection", "Reserve", "8443", "reserve.example",
+                              "firefox", "xhttp")
+        self.assertEqual((created.exit_code, created.stderr), (0, ""))
+        added = box.run_cli("client", "add", "bob", "10", "--connection", "vless-reality-2")
+        self.assertEqual((added.exit_code, added.stderr), (0, ""))
+        box.processes.calls.clear()
+
+    def test_cancelling_reality_connection_menu_does_not_migrate_sqlite(self):
+        """143-R03: выбор и последующая отмена сохраняют схему 7 и рабочие данные."""
+        actions = (
+            ("3", "0"), ("4", "0"), ("5", "0"), ("6", "0"), ("7", "0"),
+            ("8", "0"), ("8", "1", "0"), ("9", "2", "n"), ("10", "2", ""),
+        )
+        for answers in actions:
+            with self.subTest(answers=answers), Sandbox() as box, running_xray(box), mock.patch("socket.socket"):
+                self.prepare_reality_selection(box)
+                prepare_schema_7()
+                paths = box.paths
+                before = state(box)
+                db_bytes = paths.manager_db.read_bytes()
+                config_backups = set(paths.config_dir.glob("config.json.bak.*"))
+                original_input = input
+                versions_at_selection = []
+
+                def read_input(prompt):
+                    if prompt == "Подключение: ":
+                        with closing(database.connect(read_only=True)) as conn:
+                            versions_at_selection.append(schema.schema_version(conn))
+                    return original_input(prompt)
+
+                with mock.patch("builtins.input", side_effect=read_input):
+                    result = box.run_menu(["2", "1", *answers, "0", "0", "0"])
+
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                if answers[0] == "8":
+                    self.assertRegex(result.stdout, r"\| 1\s+\| Reserve\s+\| vless-reality-2\s+\|")
+                else:
+                    self.assertRegex(result.stdout, r"\| 1\s+\| Reality\s+\| vless-reality\s+\|")
+                    self.assertRegex(result.stdout, r"\| 2\s+\| Reserve\s+\| vless-reality-2\s+\|")
+                self.assertEqual(versions_at_selection, [7])
+                with closing(database.connect(read_only=True)) as conn:
+                    self.assertEqual(schema.schema_version(conn), 7)
+                self.assertEqual(state(box), before)
+                self.assertEqual(paths.manager_db.read_bytes(), db_bytes)
+                self.assertEqual(set(paths.config_dir.glob("config.json.bak.*")), config_backups)
+                self.assertFalse(paths.db_backup_dir.exists())
+                self.assertFalse(paths.backup_dir.exists())
+                self.assertEqual(set(box.processes.calls) - {("/usr/local/bin/xray", "version")}, set())
+                box.assert_restarted(times=0)
+
+    def test_reality_selection_reports_hot_journal_without_recovering_it(self):
+        with Sandbox() as box:
+            script_menu_processes(box)
+            journal = box.leave_hot_rollback_journal()
+            files = (journal, box.paths.manager_db, box.paths.config, box.paths.server_env)
+            before = [path.read_bytes() for path in files]
+
+            result = box.run_menu(["2", "1", "3", "0", "0", "0"])
+
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn("SQLite не может прочитать manager.db", result.stderr)
+            self.assertIn("Выполни xray-vps-manager sqlite migrate, затем повтори действие.", result.stderr)
+            self.assertEqual([path.read_bytes() for path in files], before)
+            box.assert_restarted(times=0)
+
+    def test_confirming_reality_port_migrates_only_after_input_and_applies(self):
+        for version in (7, schema.CURRENT_SCHEMA_VERSION):
+            with self.subTest(version=version), Sandbox() as box, running_xray(box), mock.patch("socket.socket"):
+                self.prepare_reality_selection(box)
+                if version == 7:
+                    prepare_schema_7()
+                before = box.config()
+                clients_before = box.db_rows("clients", "client_credentials")
+                config_backups = set(box.paths.config_dir.glob("config.json.bak.*"))
+                original_input = input
+                versions_at_port = []
+
+                def read_input(prompt):
+                    if prompt == "PORT [443]: ":
+                        with closing(database.connect(read_only=True)) as conn:
+                            versions_at_port.append(schema.schema_version(conn))
+                    return original_input(prompt)
+
+                with mock.patch("builtins.input", side_effect=read_input):
+                    result = box.run_menu(["2", "1", "3", "1", "5443", "0", "0", "0"])
+
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                self.assertIn("PORT обновлён: 5443", result.stdout)
+                self.assertEqual(versions_at_port, [version])
+                with closing(database.connect(read_only=True)) as conn:
+                    self.assertEqual(schema.schema_version(conn), schema.CURRENT_SCHEMA_VERSION)
+                    self.assertEqual(repository.get_connection(conn, INBOUND_TAG)["port"], 5443)
+                self.assertEqual(box.db_rows("clients", "client_credentials"), clients_before)
+                self.assertEqual(find_inbound_by_tag(box.config(), INBOUND_TAG)["port"], 5443)
+                self.assertEqual(find_inbound_by_tag(box.config(), "vless-reality-2"),
+                                 find_inbound_by_tag(before, "vless-reality-2"))
+                self.assertEqual(box.env()["PORT"], "5443")
+                self.assertEqual(len(set(box.paths.config_dir.glob("config.json.bak.*")) - config_backups), 1)
+                self.assertTrue(any(call[1:3] == ("run", "-test") for call in box.processes.calls))
+                box.assert_restarted(times=1)
+
     def test_cli_and_menu_transport_do_not_restore_a_different_connection(self):
         for entrypoint in ("cli", "menu"):
             with self.subTest(entrypoint=entrypoint), Sandbox() as box, running_xray(box):
@@ -1042,13 +1153,6 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
         script_caddy(box)
         seed_starter_file(box)
 
-    def prepare_schema_7(self):
-        with database.write_session() as conn:
-            conn.execute("DROP INDEX idx_activity_alert_events_raw_ref_event")
-            conn.execute("DROP INDEX idx_activity_blocklist_source_event")
-            conn.execute("DELETE FROM schema_migrations WHERE version = 8")
-            conn.execute("PRAGMA user_version = 7")
-
     def test_trojan_menu_rejects_update_after_selected_tag_is_reused(self):
         """236-R03: открытая форма не изменяет подключение, получившее тот же тег."""
         with Sandbox() as box, running_xray(box):
@@ -1131,7 +1235,7 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                 script_menu_processes(box)
                 created = box.run_cli("client", *TROJAN)
                 self.assertEqual((created.exit_code, created.stderr), (0, ""))
-                self.prepare_schema_7()
+                prepare_schema_7()
                 before = box.paths.manager_db.read_bytes()
 
                 if entry_point == "cli":
@@ -1859,7 +1963,7 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                 site.write_bytes(original)
                 concurrent = original.replace(b"protocols tls1.2 tls1.3", desired, 1)
                 self.assertNotEqual(concurrent, original)
-                self.prepare_schema_7()
+                prepare_schema_7()
                 files, rows = state(box)
                 before_db = paths.manager_db.read_bytes()
                 files[site] = concurrent

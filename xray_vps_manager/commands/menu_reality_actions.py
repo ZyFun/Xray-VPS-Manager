@@ -13,7 +13,7 @@ from xray_vps_manager.clients import connections_service
 from xray_vps_manager.commands import client_connections as connection_output
 from xray_vps_manager.commands.client_arguments import validate_connection_name
 from xray_vps_manager.commands.client_output import client_change_errors
-from xray_vps_manager.clients.repository import db_managed_connections, load_connection_snapshot, load_db_sql
+from xray_vps_manager.clients.repository import db_managed_connections, load_connection_snapshot
 from xray_vps_manager.clients.settings import fingerprint_or_default
 from xray_vps_manager.core.errors import ApplyConfigError, LockTimeout, ManagerError
 from xray_vps_manager.commands.presenters import apply_error_text, backup_text, print_initial_link_error
@@ -151,12 +151,14 @@ def connection_rows(
     *,
     state: tuple[dict, dict] | None = None,
 ) -> list[dict[str, str | int]]:
-    config, db = state if state is not None else (load_config(), load_db_sql())
-    connection_store.ensure_connections(config, db)
+    with client_change_errors():
+        config, db = state if state is not None else (load_config(), load_connection_snapshot())
+    records = db_managed_connections(db)
+    connection_store.refresh_connection_records(config, records)
     rows = []
     for inbound in managed_connection_inbounds(config):
         settings = connection_settings_from_inbound(inbound)
-        entry = db_managed_connections(db).get(settings["tag"], {})
+        entry = records.get(settings["tag"], {})
         protocol = entry.get("protocol") or inbound.get("protocol") or "vless"
         if protocol_filter and protocol != protocol_filter:
             continue
@@ -619,7 +621,7 @@ def create_trojan_connection() -> None:
 def update_trojan_connection() -> None:
     config = load_config()
     with client_change_errors():
-        db = load_connection_snapshot()
+        db = load_connection_snapshot(retry_action="обновление Trojan-подключения")
     # Для сравнения сохраняем конфиг и метаданные до нормализации строк меню.
     rows = [row for row in connection_rows(protocol_filter="trojan", state=deepcopy((config, db)))
             if row["transport"] == "ws"]
@@ -836,9 +838,11 @@ def update_transport() -> None:
 
 def current_xhttp_extra(tag: str) -> dict:
     config = load_config()
-    db = load_db_sql()
-    connection_store.ensure_connections(config, db)
-    entry = db_managed_connections(db).get(tag, {})
+    with client_change_errors():
+        db = load_connection_snapshot()
+    records = db_managed_connections(db)
+    connection_store.refresh_connection_records(config, records)
+    entry = records.get(tag, {})
     if isinstance(entry.get("xhttpExtra"), dict):
         try:
             return normalize_xhttp_extra(entry["xhttpExtra"])

@@ -299,8 +299,8 @@ def load_db_sql(
         raise SQLiteReadUnavailable(f"SQLite clients cannot be read: {exc}") from exc
 
 
-def load_connection_snapshot() -> dict[str, Any]:
-    """Прочитать метаданные подключений до принятия решения о записи."""
+def load_connection_snapshot(*, retry_action: str = "действие") -> dict[str, Any]:
+    """Прочитать метаданные подключений без изменения SQLite."""
     try:
         with _read_without_migrations(read_only=True) as conn:
             return {"connections": list_connections(conn)}
@@ -309,7 +309,7 @@ def load_connection_snapshot() -> dict[str, Any]:
             raise
         raise StateError(
             "SQLite не может прочитать manager.db до отката незавершённой транзакции.",
-            hint="Выполни xray-vps-manager sqlite migrate, затем повтори обновление Trojan-подключения.",
+            hint=f"Выполни xray-vps-manager sqlite migrate, затем повтори {retry_action}.",
         ) from exc
 
 

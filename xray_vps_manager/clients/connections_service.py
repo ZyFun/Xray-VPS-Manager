@@ -590,7 +590,7 @@ def update_trojan_connection(identifier, *, expected_connection: dict | None = N
 
     return _change(
         "update-trojan-connection", edit, refresh_link=True, precheck_caddy=True,
-        load_preview_db=repository.load_connection_snapshot,
+        load_preview_db=lambda: repository.load_connection_snapshot(retry_action="обновление Trojan-подключения"),
     )
 
 
