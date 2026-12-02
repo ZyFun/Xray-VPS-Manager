@@ -1,0 +1,7 @@
+2026/10/20 22:21:20.101234 from 203.0.113.10:51000 accepted tcp:one.example:443 [vless-reality -> direct] email: alice|created=2025-12-01T10:00:00Z
+2026/10/20 22:36:24.505678 from tcp:[2001:db8::10]:51003 accepted udp:[2001:db8::53]:53 [trojan-tls >> direct] email: alice|created=2026-03-01T10:00:00Z|connection=trojan-tls
+2026/10/20 22:37:00 from tcp:192.0.2.14:52001 accepted tcp:two.example:443 [local ==> proxy]
+2026/10/20 22:38:00.001122 from tcp:192.0.2.15:52002 rejected  proxy/vless/inbound: invalid request
+2026/10/20 22:39:00 from tcp:[2001:db8::11]:52003 accepted tcp:[2001:db8::44]:443
+2026/10/20 22:40:00 from udp:198.51.100.20:52004 accepted udp:three.example:53 [direct]
+2026/10/20 22:41:00 from tcp:[2001:db8::12]:52005 accepted tcp:four.example:443 [vless-reality ->

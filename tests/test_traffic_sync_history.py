@@ -452,6 +452,26 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(credentials[("alice", "trojan-tls")], latest_seen)
         self.assertEqual(credentials[("alice", "vless-reality")], first_seen)
 
+    def test_access_log_uses_known_email_independently_of_status(self) -> None:
+        access_log = self.box.paths.access_log
+        payload = (
+            f"2026/10/20 22:21:20.1234 from tcp:[2001:db8::10]:51003 rejected tcp:one.example:443 email: {ALICE_VLESS}\n"
+            "2026/10/20 22:22:20 from 192.0.2.14:52001 accepted tcp:one.example:443 email: alice|created=2025-11-01T10:00:00Z\n"
+            "2026/10/20 22:23:20 from 192.0.2.14:52001 accepted tcp:one.example:443 [local ==> direct]\n"
+            "2026/10/20 22:24:20 from 192.0.2.14:52001 accepted tcp:one.example:443 [local ==>"
+        ).encode()
+        access_log.write_bytes(payload)
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+
+        seen = ("2026-10-20T22:21:20Z", "access-log", "2026-10-20T22:21:20Z")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], seen)
+        self.assertEqual(self.sandbox.rows("credential_traffic_totals")[1][7:10], seen)
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(
+                connection.execute("SELECT offset FROM file_offsets WHERE name = 'traffic-access-log'").fetchone()[0],
+                len(payload),
+            )
+
     def test_reads_unprocessed_access_log_tail_in_one_call(self) -> None:
         """Текущее поведение, баг XR-REV-039"""
         access_log = self.box.paths.access_log
