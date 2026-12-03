@@ -193,7 +193,7 @@ def validate(command, args):
         if command == 'menu':
             Form().check(args)
         elif command == 'traffic-sync':
-            Form(switches=('--quiet',)).check(args)
+            Form(switches=('--quiet', '--exec-stop')).check(args)
         elif args not in ([], ['--all'], ['all']):
             raise UsageError('Expected --all or no arguments.')
         return

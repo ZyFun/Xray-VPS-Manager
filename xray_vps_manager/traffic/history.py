@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
+from collections.abc import Container
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Callable, Iterable
@@ -39,6 +40,14 @@ class HistoryChanges:
             (name, connection_tag, *history_bucket_key(bucket_time)),
             incoming,
             outgoing,
+        )
+
+    def for_owners(self, clients: Container[str], credentials: Container[tuple[str, str]]) -> HistoryChanges:
+        """Оставить дельты записей, присутствующих в итогах прогона."""
+        return HistoryChanges(
+            self.cutoff,
+            {key: value for key, value in self.clients.items() if key[0] in clients},
+            {key: value for key, value in self.credentials.items() if key[:2] in credentials},
         )
 
 

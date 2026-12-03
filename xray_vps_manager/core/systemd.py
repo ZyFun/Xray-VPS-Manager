@@ -16,6 +16,13 @@ DEFAULT_VERIFY_TIMEOUT = 3.0
 DEFAULT_POLL_INTERVAL = 0.5
 SHOW_TIMEOUT_FLOOR = 2.0
 UNIT_FAILED_SUBSTATES = ("failed", "auto-restart", "stop-sigterm", "stop-sigkill", "final-sigterm", "final-sigkill")
+_XRAY_SERVICE_PROPERTY_QUERY = (
+    "busctl", "--system", "get-property", "org.freedesktop.systemd1",
+    "/org/freedesktop/systemd1/unit/xray_2eservice", "org.freedesktop.systemd1.Service",
+)
+_DEFAULT_TRY_RESTART_TIMEOUT = 30
+_DEFAULT_SERVICE_TIMEOUT = 90
+_RESTART_COMMAND_RESERVE = 5
 
 # Manager-units, которые пишут manager.db/config.json: останавливаются на время cleanup и restore (XR-REV-012).
 MANAGER_UNITS = (
@@ -206,6 +213,46 @@ def systemd_unit_state(unit: str, timeout: float = 10) -> dict[str, str]:
     return _systemd_unit_properties(unit, "ActiveState,SubState,NRestarts", timeout)
 
 
+def _finite_seconds(line: str) -> float | None:
+    fields = line.split()
+    if len(fields) != 2 or fields[0] != "t":
+        return None
+    try:
+        microseconds = int(fields[1])
+    except ValueError:
+        return None
+    # UINT64_MAX означает infinity в systemd.
+    if 0 <= microseconds < 2**64 - 1:
+        return microseconds / 1_000_000
+    return None
+
+
+def _read_xray_timeouts(*properties: str) -> tuple[float | None, ...]:
+    unknown = (None,) * len(properties)
+    try:
+        result = process.run((*_XRAY_SERVICE_PROPERTY_QUERY, *properties), timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return unknown
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != len(properties):
+        return unknown
+    return tuple(_finite_seconds(line) for line in lines)
+
+
+def xray_stop_timeout() -> float | None:
+    """Вернуть конечный TimeoutStopSec xray.service из systemd, в секундах."""
+    return _read_xray_timeouts("TimeoutStopUSec")[0]
+
+
+def xray_restart_timeout() -> float:
+    """Бюджет доставки xray.service с одним ExecStop."""
+    stop, start = _read_xray_timeouts("TimeoutStopUSec", "TimeoutStartUSec")
+    stop = _DEFAULT_SERVICE_TIMEOUT if stop is None else stop
+    start = _DEFAULT_SERVICE_TIMEOUT if start is None else start
+    # TimeoutStopSec применяется отдельно к ExecStop и к завершению Xray.
+    return max(_DEFAULT_TRY_RESTART_TIMEOUT, 2 * stop + start + _RESTART_COMMAND_RESERVE)
+
+
 def systemd_unit_activation_state(unit: str, timeout: float = 10, *, include_load_state: bool = False) -> dict[str, str]:
     """Состояние службы и её автозагрузки через один вызов `systemctl show`."""
     properties = "LoadState,ActiveState,UnitFileState" if include_load_state else "ActiveState,UnitFileState"
@@ -355,6 +402,6 @@ def daemon_reload() -> None:
     process.run(['systemctl', 'daemon-reload'], check=True)
 
 
-def try_restart(unit: str) -> None:
+def try_restart(unit: str, *, timeout: float = _DEFAULT_TRY_RESTART_TIMEOUT) -> None:
     """systemd try-restart: не запускает неактивный unit, ошибки передаёт вызывающему."""
-    process.run(['systemctl', 'try-restart', unit], check=True)
+    process.run(['systemctl', 'try-restart', unit], timeout=timeout, check=True)

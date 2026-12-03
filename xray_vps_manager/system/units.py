@@ -20,8 +20,9 @@ _ONESHOT_UNITS = frozenset({
     'xray-raw-log-rotate.service', 'xray-caddy-random-tls@.service',
 })
 
+_SERVER_PATHS = Paths.default()
 _TEXTS = {
-    'xray.service': """[Unit]
+    'xray.service': f"""[Unit]
 Description=Xray Service
 Documentation=https://github.com/XTLS/Xray-core
 After=network.target nss-lookup.target
@@ -33,8 +34,8 @@ Group=xray
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
-ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
-ExecStop=-+/usr/local/sbin/xray-traffic-sync --quiet
+ExecStart={_SERVER_PATHS.xray_bin} run -config {_SERVER_PATHS.config}
+ExecStop=-+{_SERVER_PATHS.sbin_dir / 'xray-traffic-sync'} --quiet --exec-stop
 Restart=on-failure
 RestartPreventExitStatus=23
 LimitNPROC=10000
@@ -217,6 +218,9 @@ def _restart_changed(name: str) -> None:
         # Выполняющийся oneshot находится в activating: try-restart прервёт
         # его и станет ждать нового запуска, который может ждать manager.lock
         # у sync. После reload новое определение применится при следующем старте.
+        return
+    if name == 'xray.service':
+        systemd.try_restart(name, timeout=systemd.xray_restart_timeout())
         return
     if "@." not in name:
         # try-restart работает и для таймера: перезапускает только активный.

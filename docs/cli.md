@@ -26,7 +26,7 @@ xray-vps-manager activity --help
 | `xray-vps-manager sqlite`, `xray-vps-manager units` | Справка, код 0 |
 | `xray-menu` | Интерактивное меню |
 | `xray-activity`, `xray-telegram`, `xray-warp` | Статус |
-| `xray-traffic-sync` | Синхронизация; поддерживается только рабочий флаг `--quiet` |
+| `xray-traffic-sync` | Синхронизация, `--quiet` скрывает обычный вывод. Служебный флаг `--exec-stop` используется в `xray.service` |
 | `xray-set-cascade`, `xray-set-bypass` | Добавление с вводом необходимых данных |
 | `xray-test` | Диагностика |
 

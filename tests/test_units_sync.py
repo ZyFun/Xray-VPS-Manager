@@ -15,6 +15,14 @@ from xray_vps_manager.core.errors import StateError, ValidationError
 from xray_vps_manager.system import units, unit_sync
 
 
+XRAY_RESTART_TIMEOUT_QUERY = (
+    "busctl", "--system", "get-property", "org.freedesktop.systemd1",
+    "/org/freedesktop/systemd1/unit/xray_2eservice", "org.freedesktop.systemd1.Service",
+    "TimeoutStopUSec", "TimeoutStartUSec",
+)
+XRAY_UNIT_TIMEOUTS = ProcessResult(stdout="t 90000000\nt 20000000\n")
+
+
 class UnitsSyncTests(unittest.TestCase):
     def setUp(self):
         self.server = Sandbox().__enter__()
@@ -80,6 +88,8 @@ class UnitsSyncTests(unittest.TestCase):
         def systemctl(command):
             if command == ["systemctl", "daemon-reload"]:
                 return ProcessResult()
+            if tuple(command) == XRAY_RESTART_TIMEOUT_QUERY:
+                return XRAY_UNIT_TIMEOUTS
             if command[:2] == ["systemctl", "try-restart"]:
                 if command[2] in active:
                     restarted.append(command[2])
@@ -90,6 +100,7 @@ class UnitsSyncTests(unittest.TestCase):
         self.assertEqual(restarted, ["xray.service"])
         self.assertEqual(active, {"xray.service"})
         self.assertEqual(calls, [["systemctl", "daemon-reload"],
+                                list(XRAY_RESTART_TIMEOUT_QUERY),
                                 *[["systemctl", "try-restart", name] for name in changed]])
         for name in set(units.UNIT_NAMES) - set(changed):
             self.assertEqual(self.snapshot()[name], before[name])
@@ -250,6 +261,7 @@ class UnitsSyncTests(unittest.TestCase):
         target.write_text("old\n")
         self.server.processes.script({
             ("systemctl", "daemon-reload"): [ProcessResult(returncode=1, stderr="reload failed"), ProcessResult()],
+            XRAY_RESTART_TIMEOUT_QUERY: XRAY_UNIT_TIMEOUTS,
             ("systemctl", "try-restart", "xray.service"): ProcessResult(),
         })
         result = self.server.run_cli("units", "sync")
@@ -265,10 +277,61 @@ class UnitsSyncTests(unittest.TestCase):
         target.write_text("old\n")
         self.server.processes.script({
             ("systemctl", "daemon-reload"): ProcessResult(),
+            XRAY_RESTART_TIMEOUT_QUERY: XRAY_UNIT_TIMEOUTS,
             ("systemctl", "try-restart", "xray.service"): ProcessResult(returncode=1, stderr="restart failed"),
         })
         result = self.server.run_cli("units", "sync")
         self.assertEqual(result.exit_code, 1)
+        self.assertEqual(target.read_text(), "old\n")
+        self.assertEqual(self.server.processes.calls[-1], ("systemctl", "daemon-reload"))
+
+    def test_xray_unit_sync_waits_for_a_restart_longer_than_thirty_seconds(self):
+        self.install()
+        target = self.directory / "xray.service"
+        expected = units.unit_text("xray.service")
+        target.write_text(expected.replace(" --exec-stop", ""))
+        restart = ("systemctl", "try-restart", "xray.service")
+        restart_timeouts = []
+
+        def wait_for_xray(command, *, timeout, **kwargs):
+            restart_timeouts.append(timeout)
+            if timeout < 40:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return ProcessResult()
+
+        self.server.processes.script({
+            ("systemctl", "daemon-reload"): ProcessResult(),
+            XRAY_RESTART_TIMEOUT_QUERY: XRAY_UNIT_TIMEOUTS,
+            restart: wait_for_xray,
+        })
+        result = self.server.run_cli("units", "sync")
+
+        self.assertEqual((result.exit_code, result.stderr), (0, ""))
+        self.assertEqual(restart_timeouts, [205])
+        self.assertEqual(target.read_text(), expected)
+        self.assertEqual(
+            self.server.processes.calls, [("systemctl", "daemon-reload"), XRAY_RESTART_TIMEOUT_QUERY, restart],
+        )
+
+    def test_xray_unit_sync_restores_file_after_restart_exhausts_its_budget(self):
+        self.install()
+        target = self.directory / "xray.service"
+        target.write_text("old\n")
+        restart = ("systemctl", "try-restart", "xray.service")
+
+        def timed_out(command, *, timeout, **kwargs):
+            self.assertEqual(timeout, 205)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        self.server.processes.script({
+            ("systemctl", "daemon-reload"): ProcessResult(),
+            XRAY_RESTART_TIMEOUT_QUERY: ProcessResult(stdout="t 18446744073709551615\nt 20000000\n"),
+            restart: timed_out,
+        })
+        result = self.server.run_cli("units", "sync")
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Истекло время", result.stderr)
         self.assertEqual(target.read_text(), "old\n")
         self.assertEqual(self.server.processes.calls[-1], ("systemctl", "daemon-reload"))
 
