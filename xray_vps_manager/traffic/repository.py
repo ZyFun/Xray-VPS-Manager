@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,57 @@ def save_traffic_db(
     write_traffic_db_to_sqlite_for_write(db, db_path=db_path, strict=True, history_changes=history_changes)
 
 
+def _totals_values(entry: dict[str, Any]) -> tuple:
+    last = entry.get("last", {})
+    return (
+        entry.get("email"), entry.get("incoming"), entry.get("outgoing"),
+        last.get("uplink"), last.get("downlink"),
+        entry.get("lastOnline"), entry.get("lastOnlineSource"), entry.get("lastAccepted"), entry.get("updated"),
+    )
+
+
+@dataclass(frozen=True)
+class TrafficTotals:
+    clients: dict[str, dict[str, Any]]
+    credentials: dict[tuple[str, str], dict[str, Any]]
+
+    @classmethod
+    def from_snapshot(cls, db: dict[str, Any]) -> TrafficTotals:
+        return cls(
+            {name: entry for name, entry in traffic_clients(db).items() if isinstance(entry, dict)},
+            {
+                (str(name), str(tag)): entry
+                for name, credentials in traffic_credentials(db).items() if isinstance(credentials, dict)
+                for tag, entry in credentials.items() if isinstance(entry, dict)
+            },
+        )
+
+    def values(self) -> dict[tuple[str, ...], tuple]:
+        """Запомнить значения итогов до изменения записей, без бакетов истории."""
+        return {
+            **{(name,): _totals_values(entry) for name, entry in self.clients.items()},
+            **{key: _totals_values(entry) for key, entry in self.credentials.items()},
+        }
+
+    def changed_since(self, previous: dict[tuple[str, ...], tuple]) -> TrafficTotals:
+        return TrafficTotals(
+            {name: entry for name, entry in self.clients.items() if _totals_values(entry) != previous.get((name,))},
+            {key: entry for key, entry in self.credentials.items() if _totals_values(entry) != previous.get(key)},
+        )
+
+
+def save_totals(
+    totals: TrafficTotals,
+    history_changes: HistoryChanges,
+    *,
+    db_path: Path,
+    access_log: dict[str, Any] | None,
+    handoff: dict[str, Any] | None,
+) -> None:
+    """Записать изменившиеся итоги, дельты истории и позицию журнала за один прогон."""
+    _write_traffic(totals, db_path, history_changes, access_log, handoff)
+
+
 def ensure_entry(entries: dict, name: str, email: str) -> dict:
     entry = entries.setdefault(
         name,
@@ -123,67 +175,87 @@ def write_traffic_db_to_sqlite_for_write(
     получают только дельты изменённых бакетов и общую обрезку старше `cutoff`; целиком пишется
     история только новых записей (например, первой credential, скопировавшей историю клиента).
     """
-    entries = traffic_clients(db)
-    credential_entries = traffic_credentials(db)
     try:
-        with database.write_session(database.database_path(db_path)) as connection:
-            mirrorable_clients = {
-                name for name, entry in entries.items()
-                if isinstance(entry, dict) and sqlite_clients.client_exists(connection, name)
-            }
-            stored_clients: set[str] = set()
-            stored_credentials: set[tuple[str, str]] = set()
-            if history_changes is not None:
-                # Обрезка до дельт — тот же порядок, что в памяти: prune_history до восстановления пропусков.
-                sqlite_traffic.delete_history_before(connection, history_changes.cutoff.isoformat())
-                stored_clients = sqlite_traffic.traffic_client_names(connection)
-                stored_credentials = sqlite_traffic.credential_traffic_keys(connection)
-            for name in sorted(mirrorable_clients):
-                if name in stored_clients:
-                    sqlite_traffic.upsert_traffic_totals(connection, name, entries[name])
-                else:
-                    sqlite_traffic.upsert_traffic_entry(connection, name, entries[name])
-            written_credentials: set[tuple[str, str]] = set()
-            if "credentials" in db:
-                for name, credentials in credential_entries.items():
-                    if not isinstance(credentials, dict):
-                        continue
-                    known = sqlite_clients.list_client_credentials(connection, name)
-                    for connection_tag, entry in credentials.items():
-                        if isinstance(entry, dict) and str(connection_tag) in known:
-                            key = (str(name), str(connection_tag))
-                            if key in stored_credentials:
-                                sqlite_traffic.upsert_credential_traffic_totals(connection, *key, entry)
-                            else:
-                                sqlite_traffic.upsert_credential_traffic_entry(connection, *key, entry)
-                            written_credentials.add(key)
-            if history_changes is not None:
-                for (name, day_key, hour), (incoming, outgoing) in sorted(history_changes.clients.items()):
-                    if name in mirrorable_clients and name in stored_clients:
-                        sqlite_traffic.add_history_delta(connection, name, day_key, hour, incoming, outgoing)
-                for (name, connection_tag, day_key, hour), (incoming, outgoing) in sorted(
-                    history_changes.credentials.items()
-                ):
-                    key = (name, connection_tag)
-                    if key in written_credentials and key in stored_credentials:
-                        sqlite_traffic.add_credential_history_delta(
-                            connection,
-                            name,
-                            connection_tag,
-                            day_key,
-                            hour,
-                            incoming,
-                            outgoing,
-                        )
-            sqlite_traffic.upsert_access_log_state(connection, db.get("accessLog"))
-            handoff = db.get(client_traffic_handoff.DB_FIELD)
-            if handoff is not None:
-                client_traffic_handoff.save(connection, handoff)
+        totals = TrafficTotals.from_snapshot(db)
+        if history_changes is not None:
+            history_changes = history_changes.for_owners(totals.clients, totals.credentials)
+        _write_traffic(
+            totals, database.database_path(db_path), history_changes,
+            db.get("accessLog"), db.get(client_traffic_handoff.DB_FIELD),
+        )
         return True
     except Exception:
         if strict:
             raise
         return False
+
+
+def _write_traffic(
+    totals: TrafficTotals,
+    db_path: Path,
+    history_changes: HistoryChanges | None,
+    access_log: dict[str, Any] | None,
+    handoff: dict[str, Any] | None,
+) -> None:
+    client_candidates = set(totals.clients)
+    credential_candidates = set(totals.credentials)
+    if history_changes is not None:
+        client_candidates.update(key[0] for key in history_changes.clients)
+        credential_candidates.update(key[:2] for key in history_changes.credentials)
+
+    with database.write_session(db_path) as connection:
+        mirrorable_clients = {
+            name for name in client_candidates if sqlite_clients.client_exists(connection, name)
+        }
+        known_by_name = {
+            name: sqlite_clients.list_client_credentials(connection, name)
+            for name in {name for name, _ in credential_candidates}
+        }
+        mirrorable_credentials = {
+            (name, tag) for name, tag in credential_candidates if tag in known_by_name[name]
+        }
+        stored_clients: set[str] = set()
+        stored_credentials: set[tuple[str, str]] = set()
+        if history_changes is not None:
+            # Обрезка до дельт — тот же порядок, что в памяти: prune_history до восстановления пропусков.
+            sqlite_traffic.delete_history_before(connection, history_changes.cutoff.isoformat())
+            if client_candidates:
+                stored_clients = sqlite_traffic.traffic_client_names(connection)
+            if credential_candidates:
+                stored_credentials = sqlite_traffic.credential_traffic_keys(connection)
+        for name in sorted(totals.clients.keys() & mirrorable_clients):
+            entry = totals.clients[name]
+            if name in stored_clients:
+                sqlite_traffic.upsert_traffic_totals(connection, name, entry)
+            else:
+                sqlite_traffic.upsert_traffic_entry(connection, name, entry)
+        for key in sorted(totals.credentials.keys() & mirrorable_credentials):
+            entry = totals.credentials[key]
+            if key in stored_credentials:
+                sqlite_traffic.upsert_credential_traffic_totals(connection, *key, entry)
+            else:
+                sqlite_traffic.upsert_credential_traffic_entry(connection, *key, entry)
+        if history_changes is not None:
+            for (name, day_key, hour), (incoming, outgoing) in sorted(history_changes.clients.items()):
+                if name in mirrorable_clients and name in stored_clients:
+                    sqlite_traffic.add_history_delta(connection, name, day_key, hour, incoming, outgoing)
+            for (name, connection_tag, day_key, hour), (incoming, outgoing) in sorted(
+                history_changes.credentials.items()
+            ):
+                key = (name, connection_tag)
+                if key in mirrorable_credentials and key in stored_credentials:
+                    sqlite_traffic.add_credential_history_delta(
+                        connection,
+                        name,
+                        connection_tag,
+                        day_key,
+                        hour,
+                        incoming,
+                        outgoing,
+                    )
+        sqlite_traffic.upsert_access_log_state(connection, access_log)
+        if handoff is not None:
+            client_traffic_handoff.save(connection, handoff)
 
 
 def remove_traffic_clients_from_sqlite_for_write(

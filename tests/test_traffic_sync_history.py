@@ -165,7 +165,7 @@ class TrafficSyncSandbox:
             stdout = (FIXTURES / stats).read_text()
         else:
             stdout = statsquery_output(stats)
-        command = ("/usr/local/bin/xray", "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+        command = (str(self.box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
         self.box.processes.script({command: self.box.processes.ok(stdout)})
         calls_before = len(self.box.processes.calls)
         with clock.frozen(instant):
@@ -452,6 +452,26 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(credentials[("alice", "trojan-tls")], latest_seen)
         self.assertEqual(credentials[("alice", "vless-reality")], first_seen)
 
+    def test_access_log_uses_known_email_independently_of_status(self) -> None:
+        access_log = self.box.paths.access_log
+        payload = (
+            f"2026/10/20 22:21:20.1234 from tcp:[2001:db8::10]:51003 rejected tcp:one.example:443 email: {ALICE_VLESS}\n"
+            "2026/10/20 22:22:20 from 192.0.2.14:52001 accepted tcp:one.example:443 email: alice|created=2025-11-01T10:00:00Z\n"
+            "2026/10/20 22:23:20 from 192.0.2.14:52001 accepted tcp:one.example:443 [local ==> direct]\n"
+            "2026/10/20 22:24:20 from 192.0.2.14:52001 accepted tcp:one.example:443 [local ==>"
+        ).encode()
+        access_log.write_bytes(payload)
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+
+        seen = ("2026-10-20T22:21:20Z", "access-log", "2026-10-20T22:21:20Z")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], seen)
+        self.assertEqual(self.sandbox.rows("credential_traffic_totals")[1][7:10], seen)
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(
+                connection.execute("SELECT offset FROM file_offsets WHERE name = 'traffic-access-log'").fetchone()[0],
+                len(payload),
+            )
+
     def test_reads_unprocessed_access_log_tail_in_one_call(self) -> None:
         """Текущее поведение, баг XR-REV-039"""
         access_log = self.box.paths.access_log
@@ -578,6 +598,10 @@ def history_statements(statements: list, verb: str) -> list:
     ]
 
 
+def totals_upserts(statements: list[str], table: str) -> list[str]:
+    return [statement for statement in statements if statement.lstrip().startswith(f"INSERT INTO {table}(")]
+
+
 class TrafficSyncHistoryWriteTests(unittest.TestCase):
     """VIREI-247: прогон пишет в историю только изменившиеся бакеты, а не всю историю заново."""
 
@@ -586,6 +610,30 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.sandbox = TrafficSyncSandbox(self)
         seed_golden(self.sandbox)
+
+    def test_sync_writes_only_traffic_and_log_offset(self) -> None:
+        allowed = {*TABLES, "file_offsets"}
+        mutations = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+        touched_tables = set()
+        connect = database.connect
+
+        def authorize(action, table, column, schema, origin):
+            if action in mutations:
+                touched_tables.add(table)
+                if table not in allowed:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def guarded_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_authorizer(authorize)
+            return connection
+
+        with mock.patch.object(database, "connect", side_effect=guarded_connect):
+            self.sandbox.run(RUN1, "statsquery-run1.json")
+
+        self.assertEqual(touched_tables, allowed)
+        self.assertEqual(self.sandbox.state(), EXPECTED_AFTER_RUN1)
 
     def traced_run(self, instant: datetime, stats) -> list:
         statements = []
@@ -599,6 +647,53 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
         with mock.patch.object(database, "connect", side_effect=traced_open):
             self.sandbox.run(instant, stats)
         return statements
+
+    def test_repeated_sample_skips_unchanged_totals_and_keeps_log_state(self) -> None:
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        before = self.sandbox.state(with_rowid=True)
+
+        statements = self.traced_run(RUN2, "statsquery-run1.json")
+
+        self.assertEqual(totals_upserts(statements, "traffic_totals"), [])
+        self.assertEqual(totals_upserts(statements, "credential_traffic_totals"), [])
+        self.assertEqual(self.sandbox.state(with_rowid=True), before)
+        with closing(self.sandbox.open()) as connection:
+            log_state = sqlite_traffic.get_access_log_state(connection)
+        self.assertEqual(log_state["updated"], STAMP2)
+
+    def test_zero_byte_delta_can_change_runtime_counters_and_last_online(self) -> None:
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        self.sandbox.box.paths.access_log.write_bytes((FIXTURES / "access-tail.log").read_bytes())
+        counters = RUN1_COUNTERS | {ALICE_VLESS: (0, 0)}
+        before = self.sandbox.state(with_rowid=True)
+
+        statements = self.traced_run(RUN2, counters)
+
+        self.assertEqual(len(totals_upserts(statements, "traffic_totals")), 1)
+        self.assertEqual(len(totals_upserts(statements, "credential_traffic_totals")), 2)
+        after = self.sandbox.state(with_rowid=True)
+        self.assertEqual(after["traffic_history"], before["traffic_history"])
+        self.assertEqual(after["credential_traffic_history"], before["credential_traffic_history"])
+        totals = {row[1]: row[3:9] for row in after["traffic_totals"]}
+        self.assertEqual(totals["alice"], (10050, 20060, 10, 20, "2026-10-20T22:36:24Z", "access-log"))
+        credentials = {row[1:3]: row[4:10] for row in after["credential_traffic_totals"]}
+        self.assertEqual(credentials[("alice", "vless-reality")][2:4], (0, 0))
+        self.assertEqual(credentials[("alice", "trojan-tls")][4:], ("2026-10-20T22:36:24Z", "access-log"))
+
+    def test_repair_writes_missing_history_without_resaving_totals(self) -> None:
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        before = self.sandbox.state()
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute(
+                "DELETE FROM traffic_history WHERE client_name = 'bob' AND bucket_date = '2026-10-15'",
+            )
+
+        statements = self.traced_run(RUN2, "statsquery-run1.json")
+
+        self.assertEqual(self.sandbox.state(), before)
+        self.assertEqual(len(history_statements(statements, "INSERT")), 1)
+        self.assertEqual(totals_upserts(statements, "traffic_totals"), [])
+        self.assertEqual(totals_upserts(statements, "credential_traffic_totals"), [])
 
     def test_one_active_client_changes_only_its_current_buckets(self) -> None:
         # Первый прогон обрезает старые бакеты и восстанавливает пропуск bob: дальше этого нет.
@@ -635,9 +730,9 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
         try:
             connection.execute(
                 """
-                CREATE TRIGGER fail_bob_credential_totals
+                CREATE TRIGGER fail_alice_credential_totals
                 BEFORE UPDATE ON credential_traffic_totals
-                WHEN NEW.client_name = 'bob'
+                WHEN NEW.client_name = 'alice' AND NEW.connection_tag = 'vless-reality'
                 BEGIN
                     SELECT RAISE(ABORT, 'simulated write failure');
                 END
@@ -654,7 +749,7 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
 
         connection = self.sandbox.open()
         try:
-            connection.execute("DROP TRIGGER fail_bob_credential_totals")
+            connection.execute("DROP TRIGGER fail_alice_credential_totals")
             connection.commit()
         finally:
             connection.close()

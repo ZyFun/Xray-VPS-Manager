@@ -840,69 +840,6 @@
     "count": 1
   },
   {
-    "module": "commands.traffic_sync",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/config.json')",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/server.env')",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/traffic.lock')",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "<module>",
-    "category": "subprocess",
-    "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "query_runtime_stats",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/bin/xray')",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "run_capture",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='PIPE', ctx=Load())",
-    "count": 2
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "run_capture",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "sync",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='LOCK_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='w')], keywords=[])",
-    "count": 1
-  },
-  {
-    "module": "commands.traffic_sync",
-    "scope": "sync_access_log",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='ACCESS_LOG_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='rb')], keywords=[])",
-    "count": 1
-  },
-  {
     "module": "commands.update",
     "scope": "<module>",
     "category": "/usr/local/",
@@ -1061,13 +998,6 @@
     "scope": "<module>",
     "category": "/usr/local/",
     "ast": "Constant(value='[Unit]\\nDescription=Rotate raw Xray access/error logs\\nAfter=xray.service\\nConditionPathExists=/usr/local/etc/xray/config.json\\n\\n[Service]\\nType=oneshot\\nExecStart=/usr/local/sbin/xray-activity rotate-raw-logs --due\\n')",
-    "count": 1
-  },
-  {
-    "module": "system.units",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='[Unit]\\nDescription=Xray Service\\nDocumentation=https://github.com/XTLS/Xray-core\\nAfter=network.target nss-lookup.target\\nWants=network-online.target\\n\\n[Service]\\nUser=xray\\nGroup=xray\\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\\nAmbientCapabilities=CAP_NET_BIND_SERVICE\\nNoNewPrivileges=true\\nExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json\\nExecStop=-+/usr/local/sbin/xray-traffic-sync --quiet\\nRestart=on-failure\\nRestartPreventExitStatus=23\\nLimitNPROC=10000\\nLimitNOFILE=1000000\\n\\n[Install]\\nWantedBy=multi-user.target\\n')",
     "count": 1
   },
   {

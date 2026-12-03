@@ -21,10 +21,10 @@ from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import menu_status
 from xray_vps_manager.commands import telegram as telegram_command
 from xray_vps_manager.commands import test as test_command
-from xray_vps_manager.commands import traffic_sync
 from xray_vps_manager.core import time as core_time
 from xray_vps_manager.core.server_env import read_server_env
 from xray_vps_manager.telegram import traffic as telegram_traffic
+from xray_vps_manager.traffic import sync as traffic_sync
 from tests.support.sandbox import Sandbox
 
 VALID = "Europe/Moscow"
@@ -196,22 +196,22 @@ class ActivityReportTimezoneTests(TimezoneLabelCase):
 class TrafficSyncBucketTimezoneTests(TimezoneLabelCase):
     """B1.1: bucket `xray-traffic-sync` и журнал используют общую политику."""
 
-    def bucket_timezone(self, argv):
-        output = StringIO()
-        with mock.patch.object(sys, "argv", argv), redirect_stdout(output):
-            tzinfo = traffic_sync.manager_timezone()
-            bucket = traffic_sync.local_bucket_time()
-        return tzinfo, bucket, output.getvalue()
+    def bucket_timezone(self, *, quiet=False):
+        messages = []
+        progress = (lambda _: None) if quiet else messages.append
+        tzinfo = traffic_sync.manager_timezone(progress)
+        bucket = traffic_sync.local_bucket_time(progress)
+        return tzinfo, bucket, "".join(line + "\n" for line in messages)
 
     def test_valid_and_empty_zone_choose_bucket_timezone_silently(self) -> None:
         self.write_env(VALID)
-        tzinfo, bucket, output = self.bucket_timezone(["xray-traffic-sync"])
+        tzinfo, bucket, output = self.bucket_timezone()
         self.assertEqual(tzinfo, ZoneInfo(VALID))
         self.assertEqual(bucket.tzinfo, ZoneInfo(VALID))
         self.assertEqual(output, "")
 
         self.write_env("")
-        tzinfo, bucket, output = self.bucket_timezone(["xray-traffic-sync"])
+        tzinfo, bucket, output = self.bucket_timezone()
         self.assertEqual(datetime(2026, 6, 12, tzinfo=tzinfo).utcoffset(), SERVER_OFFSET)
         self.assertEqual(bucket.utcoffset(), SERVER_OFFSET)
         self.assertEqual(output, "")
@@ -220,12 +220,12 @@ class TrafficSyncBucketTimezoneTests(TimezoneLabelCase):
         """B1.1 / XR-REV-038: bucket и отчёты согласованы; журнал содержит общую пометку."""
         self.write_env(INVALID)
 
-        tzinfo, bucket, output = self.bucket_timezone(["xray-traffic-sync"])
+        tzinfo, bucket, output = self.bucket_timezone()
         self.assertEqual(datetime(2026, 6, 12, tzinfo=tzinfo).utcoffset(), SERVER_OFFSET)
         self.assertEqual(bucket.utcoffset(), SERVER_OFFSET)
         self.assertEqual(output, (WARNING + "\n") * 2)
 
-        _tzinfo, _bucket, quiet_output = self.bucket_timezone(["xray-traffic-sync", "--quiet"])
+        _tzinfo, _bucket, quiet_output = self.bucket_timezone(quiet=True)
         self.assertEqual(quiet_output, "")
 
 

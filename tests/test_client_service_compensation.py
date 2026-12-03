@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_client_characterization import ALICE_KEY, TABLES, add_reality, script_processes, write_config
-from tests.test_client_manager_lock import lock_is_free
+from tests.test_client_manager_lock import XRAY_STOP_TIMEOUT_QUERY, lock_is_free
 from xray_vps_manager.clients import credentials, repository, service
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_policy_recovery
@@ -30,7 +30,6 @@ RELATED_TABLES = (
 )
 RESTART = ("systemctl", "restart", "xray")
 STOP = ("systemctl", "stop", "xray")
-STATS = ("/usr/local/bin/xray", "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
 SECONDARY_CREDENTIAL = "11111111-1111-4111-8111-111111111111"
 _START_WORKER = subprocess.Popen
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +57,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.enterContext(running_xray(self.box))
         script_processes(self.box)
         self.processes = self.box.processes
+        self.processes.script({XRAY_STOP_TIMEOUT_QUERY: self.processes.ok("t 90000000\n")})
         path = self.box.paths.config
         self.candidate_test = (
             str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config",
@@ -134,6 +134,10 @@ class ClientServiceCompensationTests(unittest.TestCase):
             )
         return email
 
+    @property
+    def stats_command(self):
+        return (str(self.box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+
     def script_execstop(self, email, value, *, activity_locked=False, observations=None, after_sync=None):
         stats = {"stat": [{"name": f"user>>>{email}>>>traffic>>>uplink", "value": value}]}
 
@@ -144,13 +148,13 @@ class ClientServiceCompensationTests(unittest.TestCase):
                 self.assertFalse(lock_is_free(self.box.paths.activity_lock))
             if observations is not None:
                 observations.append(self.query("SELECT name FROM clients ORDER BY name"))
-            result = self.box.run_cli("traffic-sync", "--quiet")
+            result = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
             self.assertEqual(result.exit_code, 0, result.stderr)
             if after_sync is not None:
                 after_sync()
             return self.processes.ok()
 
-        self.processes.script({STOP: stop, STATS: self.processes.ok(json.dumps(stats))})
+        self.processes.script({STOP: stop, self.stats_command: self.processes.ok(json.dumps(stats))})
 
     def prepare_policy(self, command):
         with database.write_session() as conn:
@@ -834,11 +838,11 @@ class ClientServiceCompensationTests(unittest.TestCase):
             self.assertTrue(lock_is_free(self.box.paths.traffic_lock))
             self.assertFalse(lock_is_free(self.box.paths.activity_lock))
             self.assertEqual(self.query("SELECT name FROM clients ORDER BY name"), [("alice",)])
-            sync = self.box.run_cli("traffic-sync", "--quiet")
+            sync = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
             self.assertEqual((sync.exit_code, sync.stderr), (0, ""))
             return self.processes.ok()
 
-        self.processes.script({STOP: stop, STATS: self.processes.ok(json.dumps(stats))})
+        self.processes.script({STOP: stop, self.stats_command: self.processes.ok(json.dumps(stats))})
 
     def test_remove_connection_keeps_execstop_delta_in_retained_client_total(self):
         self.configure_connection_delete_execstop()
@@ -902,7 +906,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
             {"name": f"user>>>{email}>>>traffic>>>uplink", "value": value}
             for email, value in ((primary, 175), (alternate, alternate_runtime))
         ]}
-        self.processes.script({STATS: self.processes.ok(json.dumps(stats))})
+        self.processes.script({self.stats_command: self.processes.ok(json.dumps(stats))})
         return primary, alternate
 
     def test_remove_connection_assigns_legacy_baseline_to_first_logged_retired_credential(self):
@@ -954,7 +958,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
             ]}))
 
         self.processes.script({
-            STATS: [stats(175, 30), stats(0, 20)],
+            self.stats_command: [stats(175, 30), stats(0, 20)],
             "systemctl show --property=ActiveState,SubState,NRestarts xray": [
                 self.processes.ok("ActiveState=active\nSubState=running\nNRestarts=1\n"),
                 self.processes.ok("ActiveState=active\nSubState=running\nNRestarts=0\n"),
@@ -1025,7 +1029,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
             }))
 
         self.processes.script({
-            STATS: [stats(email, 175), stats(other_email, 10), stats(email, 200)],
+            self.stats_command: [stats(email, 175), stats(other_email, 10), stats(email, 200)],
             "systemctl show --property=ActiveState,SubState,NRestarts xray": [
                 self.processes.ok("ActiveState=failed\nSubState=failed\nNRestarts=0\n"),
                 self.processes.ok("ActiveState=active\nSubState=running\nNRestarts=0\n"),

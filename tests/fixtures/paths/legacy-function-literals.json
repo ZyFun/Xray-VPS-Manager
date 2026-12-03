@@ -47,7 +47,6 @@
   ["commands/test.py", "check_telegram_runtime", "/usr/local/sbin/xray-telegram", 1],
   ["commands/test.py", "check_traffic_sync_runtime", "/usr/local/sbin/xray-traffic-sync", 1],
   ["commands/test.py", "describe_caddy_endpoint_response", "/", 1],
-  ["commands/traffic_sync.py", "query_runtime_stats", "/usr/local/bin/xray", 1],
   ["commands/update.py", "download_direct_assets", "/", 1],
   ["commands/update.py", "latest_from_redirect", "/", 2],
   ["commands/update.py", "latest_from_redirect", "/dev/null", 1],

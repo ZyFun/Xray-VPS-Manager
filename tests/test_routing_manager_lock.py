@@ -3,8 +3,7 @@
 import ast
 import base64
 import fcntl
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -28,7 +27,6 @@ from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import menu_reality_actions
 from xray_vps_manager.commands import set_bypass
 from xray_vps_manager.commands import set_cascade
-from xray_vps_manager.commands import traffic_sync
 from xray_vps_manager.commands import warp
 from xray_vps_manager.core import locks as core_locks
 from xray_vps_manager.core import paths as core_paths
@@ -55,7 +53,7 @@ LOCK_TIMEOUTS = {
     set_bypass: {"MANAGER_LOCK_TIMEOUT": 0.2},
     warp: {"MANAGER_LOCK_TIMEOUT": 0.2},
 }
-# ExecStop=-+/usr/local/sbin/xray-traffic-sync --quiet должен завершиться, пока сценарий держит manager.lock.
+# ExecStop вызывает финальный замер трафика, пока сценарий держит manager.lock.
 EXEC_STOP_TIMEOUT = 20
 
 
@@ -267,34 +265,8 @@ def routing_worker(argv: list) -> int:
 
 
 def exec_stop_traffic_sync(argv: list) -> int:
-    """ExecStop xray.service: xray-traffic-sync --quiet в отдельном процессе во время рестарта Xray."""
-    root = Path(argv[0])
-    email = "alice|created=2026-06-12T08:00:00Z"
-    traffic_db = {
-        "clients": {
-            "alice": {"email": email, "incoming": 100, "outgoing": 200, "last": {"uplink": 10, "downlink": 20}, "history": {}}
-        }
-    }
-    runtime = {
-        f"user>>>{email}>>>traffic>>>uplink": 15,
-        f"user>>>{email}>>>traffic>>>downlink": 30,
-    }
-    with mock.patch.object(core_paths, "MANAGER_LOCK_PATH", root / "manager.lock"), \
-        mock.patch.object(traffic_sync, "LOCK_PATH", root / "traffic.lock"), \
-        mock.patch.object(traffic_sync, "ACCESS_LOG_PATH", root / "missing-access.log"), \
-        mock.patch.object(traffic_sync, "known_credentials", return_value={("alice", "vless-reality"): email}), \
-        mock.patch.object(traffic_sync, "query_runtime_stats", return_value=runtime), \
-        mock.patch.object(
-            traffic_sync,
-            "local_bucket_time",
-            return_value=datetime(2026, 6, 12, 8, 0, tzinfo=timezone.utc),
-        ), \
-        mock.patch.object(traffic_sync, "now", return_value="2026-06-12T08:05:00Z"), \
-        mock.patch.object(traffic_sync, "log"), \
-        mock.patch.object(traffic_sync.client_repository, "load_db_sql", return_value={"clients": {}}), \
-        mock.patch.object(traffic_sync.traffic_repository, "load_traffic_db_for_read", return_value=traffic_db), \
-        mock.patch.object(traffic_sync, "save_traffic"):
-        return traffic_sync.sync()
+    """ExecStop xray.service запускает финальный замер в отдельном процессе при рестарте."""
+    return client_lock_tests.traffic_sync_worker(argv)
 
 
 def start_worker(function: str, *args: str) -> subprocess.Popen:
@@ -734,6 +706,15 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
         for title, (action, answers) in scenarios.items():
             with self.subTest(title):
                 self.setUp()
+                fixtures = TESTS_DIR / "fixtures"
+                sample = json.loads((fixtures / "config" / "reality-single.json").read_text())
+                sample_inbound = next(item for item in sample["inbounds"] if item["tag"] == "vless-reality")
+                config = stored_config(self.root)
+                inbound = next(item for item in config["inbounds"] if item["tag"] == "vless-reality")
+                inbound["settings"]["clients"] = sample_inbound["settings"]["clients"]
+                (self.root / "config.json").write_text(json.dumps(config))
+                with closing(database.open_database(self.root / "manager.db")) as connection, connection:
+                    connection.executescript((fixtures / "db" / "one-client.sql").read_text())
                 stops = []
 
                 def restart() -> None:

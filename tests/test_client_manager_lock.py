@@ -3,6 +3,7 @@
 import ast
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
+from importlib.util import resolve_name
 from io import StringIO
 import json
 import os
@@ -20,6 +21,7 @@ from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.core import locks as core_locks
 from xray_vps_manager.db import database
+from xray_vps_manager.traffic import sync as traffic_sync
 from tests.support.sandbox import Sandbox
 from tests.test_restart_verification import FakeClock, FakeSocket, show_output
 from xray_vps_manager.core import process, systemd
@@ -34,6 +36,10 @@ CLIENT_DB_WRITES = {
     "save_server_env_values",
 }
 WORKER_TIMEOUT = 30
+XRAY_STOP_TIMEOUT_QUERY = (
+    "busctl", "--system", "get-property", "org.freedesktop.systemd1",
+    "/org/freedesktop/systemd1/unit/xray_2eservice", "org.freedesktop.systemd1.Service", "TimeoutStopUSec",
+)
 # Сколько медленный писатель держит окно между load_db и save_db, ожидая второго писателя.
 SLOW_WRITER_WINDOW = "2.0"
 
@@ -276,9 +282,12 @@ def traffic_sync_worker(argv: list) -> int:
             {"name": f"user>>>{email}>>>traffic>>>uplink", "value": "15"},
             {"name": f"user>>>{email}>>>traffic>>>downlink", "value": "30"},
         ]})
-        command = ("/usr/local/bin/xray", "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
-        box.processes.script({command: box.processes.ok(stats)})
-        result = box.run_cli("traffic-sync", "--quiet")
+        command = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+        box.processes.script({
+            command: box.processes.ok(stats),
+            XRAY_STOP_TIMEOUT_QUERY: box.processes.ok("t 90000000\n"),
+        })
+        result = box.run_cli("traffic-sync", "--quiet", "--exec-stop")
         print(result.stdout, end="")
         print(result.stderr, end="", file=sys.stderr)
         return result.exit_code
@@ -522,28 +531,193 @@ class LostUpdateScenariosTests(unittest.TestCase):
         self.assertNotIn("vless-reality-2", self.inbound_tags())
 
 
+def client_repository_write_calls(tree: ast.AST) -> set[str]:
+    repository = "xray_vps_manager.clients.repository"
+    imports = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    imports[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                module = resolve_name("." * node.level + module, "xray_vps_manager.traffic")
+            for alias in node.names:
+                imports[alias.asname or alias.name] = f"{module}.{alias.name}"
+
+    def qualified_name(node: ast.expr) -> str:
+        if isinstance(node, ast.Name):
+            return imports.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            return f"{qualified_name(node.value)}.{node.attr}"
+        return ""
+
+    writers = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            module, _, name = qualified_name(node.func).rpartition(".")
+            if module == repository and (name.startswith("save_") or name == "write_db_to_sqlite_for_write"):
+                writers.add(name)
+    return writers
+
+
 class TrafficSyncWithoutManagerLockTests(unittest.TestCase):
     """traffic-sync вызывается из ExecStop xray.service внутри рестарта под manager.lock."""
 
-    def test_traffic_sync_does_not_reference_manager_lock(self) -> None:
-        tree = ast.parse((PACKAGE_DIR / "commands" / "traffic_sync.py").read_text(encoding="utf-8"))
-        imported = set()
+    def test_traffic_sync_does_not_take_manager_lock_or_write_clients(self) -> None:
+        tree = ast.parse((PACKAGE_DIR / "traffic" / "sync.py").read_text(encoding="utf-8"))
         names = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                imported.add(node.module or "")
                 names.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.Import):
-                imported.update(alias.name for alias in node.names)
             elif isinstance(node, ast.Name):
                 names.add(node.id)
             elif isinstance(node, ast.Attribute):
                 names.add(node.attr)
 
-        self.assertNotIn("xray_vps_manager.core.locks", imported)
-        self.assertNotIn("locks", names)
+        self.assertIn("traffic_lock", names)
         self.assertNotIn("manager_lock", names)
-        self.assertFalse({"save_db", "write_db_to_sqlite_for_write"} & names)
+        self.assertEqual(client_repository_write_calls(tree), set())
+
+    def test_client_repository_write_check_resolves_imports(self) -> None:
+        snippets = (
+            "from xray_vps_manager.clients import repository as repo\nrepo.save_client(conn, name, entry)",
+            "import xray_vps_manager.clients.repository as repo\nrepo.save_client(conn, name, entry)",
+            "import xray_vps_manager.clients.repository\nxray_vps_manager.clients.repository.save_client(conn, name, entry)",
+            "from ..clients.repository import save_client as persist\npersist(conn, name, entry)",
+        )
+        for source in snippets:
+            with self.subTest(source=source):
+                self.assertEqual(client_repository_write_calls(ast.parse(source)), {"save_client"})
+
+        traffic_write = "from xray_vps_manager.traffic import repository as repo\nrepo.save_totals(totals, history)"
+        self.assertEqual(client_repository_write_calls(ast.parse(traffic_write)), set())
+
+    def test_traffic_sync_holds_traffic_lock_during_runtime_query(self) -> None:
+        with Sandbox() as box:
+            command = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+
+            def stats(*args, **kwargs):
+                self.assertFalse(lock_is_free(box.paths.traffic_lock))
+                return box.processes.ok('{"stat": []}')
+
+            box.processes.script({command: stats})
+            result = box.run_cli("traffic-sync", "--quiet")
+
+            self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+            self.assertTrue(lock_is_free(box.paths.traffic_lock))
+
+    def test_traffic_sync_exits_after_traffic_lock_timeout_without_querying_xray(self) -> None:
+        with Sandbox() as box, foreign_lock_holder(box.paths.traffic_lock, "cmd=traffic-sync"), \
+                mock.patch.object(core_locks, "time") as clock:
+            clock.monotonic.side_effect = (0, 60)
+
+            result = box.run_cli("traffic-sync", "--quiet")
+
+            self.assertEqual((result.exit_code, result.stdout), (1, ""))
+            self.assertIn("ERROR: Другая операция менеджера ещё выполняется", result.stderr)
+            self.assertIn("cmd=traffic-sync", result.stderr)
+            self.assertEqual(box.processes.calls, [])
+            self.assertFalse(lock_is_free(box.paths.traffic_lock))
+
+    def test_exec_stop_preserves_final_delta_when_lock_is_released_before_deadline(self) -> None:
+        for stop_seconds, release_after in ((90, 61), (60, 46)):
+            with self.subTest(stop_seconds=stop_seconds, release_after=release_after):
+                self.assert_final_traffic_delta(stop_seconds, release_after)
+
+    def assert_final_traffic_delta(self, stop_seconds, release_after) -> None:
+        with Sandbox() as box, foreign_lock_holder(box.paths.manager_lock, "cmd=restart"):
+            email = next(
+                item for item in box.config()["inbounds"] if item["tag"] == "vless-reality"
+            )["settings"]["clients"][0]["email"]
+            with database.write_session() as connection:
+                connection.execute(
+                    "INSERT INTO credential_traffic_totals("
+                    "client_name, connection_tag, email, last_runtime_uplink, last_runtime_downlink"
+                    ") VALUES ('alice', 'vless-reality', ?, 100, 200)",
+                    (email,),
+                )
+            command = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+            stats = json.dumps({"stat": [
+                {"name": f"user>>>{email}>>>traffic>>>uplink", "value": "115"},
+                {"name": f"user>>>{email}>>>traffic>>>downlink", "value": "230"},
+            ]})
+            clock = FakeClock()
+            started = clock.now
+            advance = clock.sleep
+
+            def read_stats(*args, **kwargs):
+                advance(2)
+                return box.processes.ok(stats)
+
+            box.processes.script({
+                XRAY_STOP_TIMEOUT_QUERY: box.processes.ok(f"t {stop_seconds * 1_000_000}\n"),
+                command: read_stats,
+            })
+            with box.paths.traffic_lock.open("w") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+
+                def advance_and_release(seconds):
+                    advance(seconds)
+                    if clock.now - started >= release_after:
+                        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+                with (
+                    mock.patch.object(clock, "sleep", side_effect=advance_and_release),
+                    mock.patch.object(core_locks, "time", clock),
+                    mock.patch.object(traffic_sync, "time", clock),
+                ):
+                    result = box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+
+            self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+            self.assertGreaterEqual(clock.now - started, release_after + 2)
+            self.assertLess(clock.now - started, stop_seconds)
+            self.assertEqual(box.processes.calls, [XRAY_STOP_TIMEOUT_QUERY, command])
+            self.assertFalse(lock_is_free(box.paths.manager_lock))
+            with database.session() as connection:
+                row = connection.execute("SELECT incoming_bytes, outgoing_bytes FROM traffic_totals").fetchone()
+                self.assertEqual(tuple(row), (15, 30))
+
+    def test_exec_stop_uses_short_or_fallback_wait(self) -> None:
+        cases = (("t 3000000", 3.0, 3.0), ("t 18446744073709551615", 60.0, 5.0), ("invalid", 60.0, 5.0))
+        for value, lock_timeout, stats_timeout in cases:
+            with self.subTest(value=value), Sandbox() as box:
+                command = (
+                    str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>",
+                )
+                box.processes.script({
+                    XRAY_STOP_TIMEOUT_QUERY: box.processes.ok(value),
+                    command: box.processes.ok('{"stat": []}'),
+                })
+                with (
+                    mock.patch.object(traffic_sync, "time", FakeClock()),
+                    mock.patch.object(core_locks, "acquire_flock", wraps=core_locks.acquire_flock) as acquire,
+                ):
+                    result = box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+                self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+                self.assertEqual(acquire.call_args.args[1], lock_timeout)
+                self.assertEqual(box.processes.requests[1][1]["timeout"], stats_timeout)
+
+    def test_exec_stop_does_not_start_write_after_deadline(self) -> None:
+        with Sandbox() as box:
+            command = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+            clock = FakeClock()
+
+            def read_stats(*args, **kwargs):
+                clock.sleep(3)
+                return box.processes.ok('{"stat": []}')
+
+            box.processes.script({XRAY_STOP_TIMEOUT_QUERY: box.processes.ok("t 3000000"), command: read_stats})
+            before = box.db_rows("traffic_totals", "credential_traffic_totals", "file_offsets")
+            with mock.patch.object(traffic_sync, "time", clock):
+                result = box.run_cli("traffic-sync", "--exec-stop")
+
+            self.assertEqual(
+                (result.exit_code, result.stdout, result.stderr),
+                (1, "Traffic sync skipped: Xray stop deadline exceeded.\n", ""),
+            )
+            self.assertEqual(box.db_rows("traffic_totals", "credential_traffic_totals", "file_offsets"), before)
 
     def test_traffic_sync_finishes_while_manager_lock_is_busy(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
