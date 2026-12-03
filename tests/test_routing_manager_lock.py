@@ -53,7 +53,7 @@ LOCK_TIMEOUTS = {
     set_bypass: {"MANAGER_LOCK_TIMEOUT": 0.2},
     warp: {"MANAGER_LOCK_TIMEOUT": 0.2},
 }
-# ExecStop=-+/usr/local/sbin/xray-traffic-sync --quiet должен завершиться, пока сценарий держит manager.lock.
+# ExecStop вызывает финальный замер трафика, пока сценарий держит manager.lock.
 EXEC_STOP_TIMEOUT = 20
 
 
@@ -265,7 +265,7 @@ def routing_worker(argv: list) -> int:
 
 
 def exec_stop_traffic_sync(argv: list) -> int:
-    """ExecStop xray.service: xray-traffic-sync --quiet в отдельном процессе во время рестарта Xray."""
+    """ExecStop xray.service запускает финальный замер в отдельном процессе при рестарте."""
     return client_lock_tests.traffic_sync_worker(argv)
 
 

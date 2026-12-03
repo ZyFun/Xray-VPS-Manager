@@ -12,6 +12,13 @@ from tempfile import TemporaryDirectory
 from typing import Callable, Iterable, Optional
 
 
+def read_from_offset(path: Path, offset: int) -> tuple[bytes, int]:
+    """Прочитать файл с указанной позиции и вернуть данные с новым смещением."""
+    with path.open("rb") as source:
+        source.seek(offset)
+        return source.read(), source.tell()
+
+
 def replace_directory(source: Path, destination: Path, prepare: Optional[Callable[[Path], None]] = None) -> None:
     """Replace ``destination`` with a copy of ``source`` using two renames.
 
