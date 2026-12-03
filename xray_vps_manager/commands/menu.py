@@ -27,7 +27,7 @@ from xray_vps_manager import __version__
 from xray_vps_manager.runner import command_entry, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
-MENU_UPDATED = "2026-12-02 19:26 UTC"
+MENU_UPDATED = "2026-12-03 16:52 UTC"
 
 
 def die(message):
