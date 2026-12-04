@@ -2,7 +2,6 @@
 
 import json
 import time
-from calendar import monthrange
 from collections.abc import Callable
 from datetime import date, datetime, tzinfo
 from pathlib import Path
@@ -24,7 +23,6 @@ from xray_vps_manager.xray.accesslog import parse_access_line
 from xray_vps_manager.xray.config import INBOUND_TAG
 from xray_vps_manager.xray.email import split_email
 
-HISTORY_RETENTION_MONTHS = 6
 type Progress = Callable[[str], None]
 
 
@@ -37,15 +35,6 @@ def manager_timezone(progress: Progress) -> tzinfo:
 
 def local_bucket_time(progress: Progress) -> datetime:
     return clock.now().astimezone(manager_timezone(progress)).replace(microsecond=0)
-
-
-def subtract_months(day, months):
-    month = day.month - months
-    year = day.year
-    while month <= 0:
-        month += 12
-        year -= 1
-    return date(year, month, min(day.day, monthrange(year, month)[1]))
 
 
 def max_time(left, right):
@@ -160,17 +149,6 @@ def normalize_future_last_online(entry, stamp):
     return True
 
 
-def add_history_delta(entry, bucket_time, incoming, outgoing):
-    if incoming <= 0 and outgoing <= 0:
-        return
-    history = entry.setdefault("history", {})
-    date_key = bucket_time.strftime("%Y-%m-%d")
-    hour_key = bucket_time.strftime("%H")
-    hour = history.setdefault(date_key, {}).setdefault(hour_key, {"incoming": 0, "outgoing": 0})
-    hour["incoming"] = int(hour.get("incoming", 0)) + incoming
-    hour["outgoing"] = int(hour.get("outgoing", 0)) + outgoing
-
-
 def copy_entry_state(source):
     if not isinstance(source, dict):
         return {}
@@ -206,7 +184,7 @@ def ensure_credential_entry(db, name, connection_tag, email, *, seed_from_aggreg
 
 
 def prune_history(db, bucket_time):
-    cutoff = subtract_months(bucket_time.date(), HISTORY_RETENTION_MONTHS)
+    cutoff = clock.subtract_months(bucket_time.date(), traffic_history.HISTORY_RETENTION_MONTHS)
     entries = list(db.setdefault("clients", {}).values())
     for credentials in db.setdefault("credentials", {}).values():
         if isinstance(credentials, dict):
@@ -301,7 +279,7 @@ def record_runtime_sample(entry, runtime, email, bucket_time):
     entry["last"] = current
     entry["incoming"] = int(entry.get("incoming", 0)) + incoming
     entry["outgoing"] = int(entry.get("outgoing", 0)) + outgoing
-    add_history_delta(entry, bucket_time, incoming, outgoing)
+    traffic_history.add_history_delta(entry, bucket_time, incoming, outgoing)
     return incoming, outgoing
 
 
@@ -318,7 +296,7 @@ def sync_retired_credentials(retired, runtime, bucket_time, stamp, access_seen, 
             # прогоне, даже если команда переноса аварийно завершится.
             aggregate["incoming"] += incoming
             aggregate["outgoing"] += outgoing
-            add_history_delta(aggregate, bucket_time, incoming, outgoing)
+            traffic_history.add_history_delta(aggregate, bucket_time, incoming, outgoing)
             history_changes.add_client(key[0], bucket_time, incoming, outgoing)
             online = entry.get("lastOnline", "")
             if online and max_time(aggregate.get("lastOnline", ""), online) == online:
@@ -388,10 +366,10 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     }
     stamp = clock.utc_stamp()
     bucket_time = local_bucket_time(progress)
-    history_cutoff = subtract_months(bucket_time.date(), HISTORY_RETENTION_MONTHS)
+    history_cutoff = clock.subtract_months(bucket_time.date(), traffic_history.HISTORY_RETENTION_MONTHS)
     history_changes = traffic_history.HistoryChanges(history_cutoff)
     db["version"] = 2
-    db["historyRetentionMonths"] = HISTORY_RETENTION_MONTHS
+    db["historyRetentionMonths"] = traffic_history.HISTORY_RETENTION_MONTHS
     entries = db.setdefault("clients", {})
     db.setdefault("credentials", {})
 
@@ -429,7 +407,7 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         history_changes.add_credential(name, connection_tag, bucket_time, delta_up, delta_down)
         entry["incoming"] = int(entry.get("incoming", 0)) + delta_up
         entry["outgoing"] = int(entry.get("outgoing", 0)) + delta_down
-        add_history_delta(entry, bucket_time, delta_up, delta_down)
+        traffic_history.add_history_delta(entry, bucket_time, delta_up, delta_down)
         history_changes.add_client(name, bucket_time, delta_up, delta_down)
         traffic_changed = delta_up > 0 or delta_down > 0
         if traffic_changed and (name, connection_tag) not in access_seen:
