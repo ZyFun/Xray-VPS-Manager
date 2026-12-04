@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.support.sandbox import Sandbox
 from xray_vps_manager.commands import test as test_command
 from xray_vps_manager.db import database
 from xray_vps_manager.db import schema as sqlite_schema
@@ -14,6 +15,7 @@ from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import telegram as sqlite_telegram
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
+from xray_vps_manager.traffic import limits as traffic_limits
 
 
 class SQLiteDiagnosticsTests(unittest.TestCase):
@@ -284,16 +286,14 @@ class SQLiteDiagnosticsTests(unittest.TestCase):
             self.assertIn("telegramSubscriptions=2", result)
 
     def test_diagnostics_load_runtime_state_from_sqlite(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            db_path = Path(tmp_dir) / "manager.db"
-            self.make_sqlite_db(db_path)
+        with Sandbox(db=None) as box:
+            self.make_sqlite_db(box.paths.manager_db)
             diag = test_command.Diagnostics()
 
-            with mock.patch.object(test_command, "MANAGER_DB_PATH", db_path):
-                clients_result = test_command.check_client_db(diag)
-                traffic_result = test_command.check_traffic_db(diag)
-                exceptions_result = test_command.check_activity_exceptions_db(diag)
-                telegram_result = test_command.check_telegram_bot_db(diag)
+            clients_result = test_command.check_client_db(diag)
+            traffic_result = test_command.check_traffic_db(diag)
+            exceptions_result = test_command.check_activity_exceptions_db(diag)
+            telegram_result = test_command.check_telegram_bot_db(diag)
 
             self.assertIn("clients loaded from SQLite", clients_result)
             self.assertIn("traffic loaded from SQLite", traffic_result)
@@ -303,6 +303,43 @@ class SQLiteDiagnosticsTests(unittest.TestCase):
             self.assertIn("alice", diag.context["traffic_db"]["clients"])
             self.assertEqual(diag.context["activity_exceptions_db"]["items"][0]["value"], "*.example.com")
             self.assertIn("111", diag.context["telegram_bot_db"]["clientSubscriptions"])
+
+    def test_traffic_history_check_includes_the_leap_day_cutoff_in_manager_timezone(self) -> None:
+        diag = self.make_diag()
+        diag.context["server_env"] = {"MANAGER_TIMEZONE": "Europe/Moscow"}
+        diag.context["client_db"]["clients"]["alice"]["created"] = "2024-02-29T00:00:00Z"
+        diag.context["traffic_db"]["clients"]["alice"] = {
+            "incoming": 30,
+            "outgoing": 50,
+            "history": {
+                "2024-02-28": {"08": {"incoming": 100, "outgoing": 100}},
+                "2024-02-29": {"08": {"incoming": "30", "outgoing": 45}},
+            },
+        }
+
+        with Sandbox(now="2024-08-28T22:00:00Z", tz="UTC"):
+            with self.assertRaisesRegex(RuntimeError, "alice: missing 5 bytes"):
+                test_command.check_traffic_history_consistency(diag)
+
+    def test_traffic_limit_check_counts_whole_month_while_usage_stops_at_today(self) -> None:
+        diag = self.make_diag()
+        client = diag.context["client_db"]["clients"]["alice"]
+        client.update(enabled=False, disabledReason="traffic-limit", trafficLimit={"period": "monthly", "bytes": 50})
+        entry = {
+            "history": {
+                "2026-06-12": {"08": {"incoming": "10", "outgoing": None}},
+                "2026-06-30": {"23": {"incoming": 15, "outgoing": 25}},
+                "2026-07-01": {"00": {"incoming": 100, "outgoing": 100}},
+            },
+        }
+        diag.context["traffic_db"]["clients"]["alice"] = entry
+
+        with Sandbox(now="2026-06-12T12:00:00Z"):
+            self.assertEqual(traffic_limits.traffic_limit_usage(entry, "monthly"), 10)
+            self.assertEqual(test_command.check_traffic_limit_reset_state(diag), "traffic-limit reset state OK")
+            client["trafficLimit"]["bytes"] = 51
+            with self.assertRaisesRegex(RuntimeError, "current period 2026-06 uses 50 of 51 bytes"):
+                test_command.check_traffic_limit_reset_state(diag)
 
 
 if __name__ == "__main__":

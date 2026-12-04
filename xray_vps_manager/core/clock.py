@@ -1,6 +1,7 @@
 """Канон времени и единая политика локальной зоны менеджера."""
 from __future__ import annotations
 
+from calendar import monthrange
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from io import BufferedReader
 from pathlib import Path
 import os
 import struct
-from datetime import date, datetime, time, timezone, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Iterator, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -150,6 +151,22 @@ def manager_timezone(env: Mapping[str, str] | None = None) -> ManagerTimezone:
 
 def today(tz: tzinfo) -> date:
     return now().astimezone(tz).date()
+
+
+def iter_dates(start: date, end: date) -> Iterator[date]:
+    current = start
+    while current <= end:
+        yield current
+        current += timedelta(days=1)
+
+
+def subtract_months(day: date, months: int) -> date:
+    month = day.month - months
+    year = day.year
+    while month <= 0:
+        month += 12
+        year -= 1
+    return date(year, month, min(day.day, monthrange(year, month)[1]))
 
 
 def local_midnight(day: date, tz: tzinfo) -> datetime:

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any
 
-from xray_vps_manager.traffic.history import HistoryChanges
+from xray_vps_manager.traffic.history import HistoryChanges, add_history_delta, traffic_bucket_totals
 
 
 @dataclass(frozen=True)
@@ -39,12 +39,6 @@ def parse_timestamp(value: str | None) -> datetime | None:
 def client_created_date(entry: dict[str, Any]) -> date | None:
     parsed = parse_timestamp(entry.get("created") or entry.get("created_at"))
     return parsed.date() if parsed else None
-
-
-def traffic_bucket_totals(bucket: dict[str, Any] | None) -> tuple[int, int]:
-    if not isinstance(bucket, dict):
-        return 0, 0
-    return int(bucket.get("incoming") or 0), int(bucket.get("outgoing") or 0)
 
 
 def history_totals(entry: dict[str, Any], cutoff_date: date | None = None) -> tuple[int, int]:
@@ -125,18 +119,6 @@ def repair_bucket_time(entry: dict[str, Any], bucket_time: datetime) -> datetime
     return parsed.astimezone(bucket_time.tzinfo)
 
 
-def add_history_delta(entry: dict[str, Any], bucket_time: datetime, incoming: int, outgoing: int) -> None:
-    history = entry.setdefault("history", {})
-    if not isinstance(history, dict):
-        history = {}
-        entry["history"] = history
-    day_key = bucket_time.strftime("%Y-%m-%d")
-    hour_key = bucket_time.strftime("%H")
-    bucket = history.setdefault(day_key, {}).setdefault(hour_key, {"incoming": 0, "outgoing": 0})
-    bucket["incoming"] = int(bucket.get("incoming") or 0) + int(incoming or 0)
-    bucket["outgoing"] = int(bucket.get("outgoing") or 0) + int(outgoing or 0)
-
-
 def repair_retained_history_gaps(
     traffic_db: dict[str, Any],
     client_entries: dict[str, Any],
@@ -153,7 +135,7 @@ def repair_retained_history_gaps(
         if not isinstance(entry, dict):
             continue
         repair_time = repair_bucket_time(entry, bucket_time)
-        add_history_delta(entry, repair_time, gap.missing_incoming, gap.missing_outgoing)
+        add_history_delta(entry, repair_time, gap.missing_incoming, gap.missing_outgoing, repair=True)
         if history_changes is not None:
             history_changes.add_client(gap.name, repair_time, gap.missing_incoming, gap.missing_outgoing)
     return repaired

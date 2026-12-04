@@ -7,8 +7,7 @@ import ssl
 import stat
 import subprocess
 import sys
-from calendar import monthrange
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -30,6 +29,7 @@ from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import telegram as sqlite_telegram
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.traffic import consistency as traffic_consistency
+from xray_vps_manager.traffic import history as traffic_history
 from xray_vps_manager.xray import blocklist as xray_blocklist
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
@@ -867,47 +867,11 @@ def access_expired(entry, now):
     return now >= expires_at.astimezone(now.tzinfo)
 
 
-def traffic_bucket_totals(bucket):
-    if not isinstance(bucket, dict):
-        return 0
-    return int(bucket.get("incoming", 0) or 0) + int(bucket.get("outgoing", 0) or 0)
-
-
-def day_total(entry, day):
-    history = entry.get("history", {})
-    if not isinstance(history, dict):
-        return 0
-    hours = history.get(day.isoformat(), {})
-    if not isinstance(hours, dict):
-        return 0
-    return sum(traffic_bucket_totals(bucket) for bucket in hours.values())
-
-
-def month_total(entry, month_key):
-    year, month = (int(part, 10) for part in month_key.split("-", 1))
-    current = date(year, month, 1)
-    end = date(year, month, monthrange(year, month)[1])
-    total = 0
-    while current <= end:
-        total += day_total(entry, current)
-        current = date.fromordinal(current.toordinal() + 1)
-    return total
-
-
-def subtract_months(day, months):
-    month = day.month - months
-    year = day.year
-    while month <= 0:
-        month += 12
-        year -= 1
-    return date(year, month, min(day.day, monthrange(year, month)[1]))
-
-
 def check_traffic_history_consistency(diag):
     client_db = diag.context.get("client_db", {})
     traffic_db = diag.context.get("traffic_db", {})
-    now = datetime.now(manager_timezone(diag)).replace(microsecond=0)
-    cutoff = subtract_months(now.date(), 6)
+    today = clock.today(manager_timezone(diag))
+    cutoff = clock.subtract_months(today, traffic_history.HISTORY_RETENTION_MONTHS)
     gaps = traffic_consistency.retained_history_gaps(
         traffic_db,
         client_db.get("clients", {}),
@@ -933,10 +897,10 @@ def traffic_limit_status(client_entry, traffic_entry, now):
 
     if period == "daily":
         period_key = now.date().isoformat()
-        used = day_total(traffic_entry, now.date())
+        used = sum(traffic_history.day_total(traffic_entry, now.date()))
     else:
         period_key = now.strftime("%Y-%m")
-        used = month_total(traffic_entry, period_key)
+        used = sum(traffic_history.month_total(traffic_entry, period_key))
     return {
         "periodKey": period_key,
         "limitBytes": limit_bytes,
@@ -949,7 +913,7 @@ def check_traffic_limit_reset_state(diag):
     client_db = diag.context.get("client_db", {})
     traffic_db = diag.context.get("traffic_db", {})
     traffic_clients = traffic_db.get("clients", {})
-    now = datetime.now(manager_timezone(diag)).replace(microsecond=0)
+    now = clock.now().astimezone(manager_timezone(diag)).replace(microsecond=0)
     stale = []
 
     for name, entry in client_db.get("clients", {}).items():

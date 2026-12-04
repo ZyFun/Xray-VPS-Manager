@@ -5,10 +5,12 @@ from __future__ import annotations
 from calendar import monthrange
 from collections.abc import Container
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
-from typing import Callable, Iterable
+from datetime import date, datetime
+from typing import Callable
 
+from xray_vps_manager.core.clock import iter_dates
 
+HISTORY_RETENTION_MONTHS = 6
 TrafficFormatter = Callable[[int], str]
 
 
@@ -65,11 +67,28 @@ def add_bucket_delta(deltas: dict, key: tuple, incoming: int, outgoing: int) -> 
     totals[1] += outgoing
 
 
-def iter_dates(start: date, end: date) -> Iterable[date]:
-    current = start
-    while current <= end:
-        yield current
-        current += timedelta(days=1)
+def add_history_delta(
+    entry: dict,
+    bucket_time: datetime,
+    incoming: int,
+    outgoing: int,
+    *,
+    repair: bool = False,
+) -> None:
+    """Добавить дельту в снимок истории. При восстановлении допустимы пустые значения."""
+    if not repair and incoming <= 0 and outgoing <= 0:
+        return
+    history = entry.setdefault("history", {})
+    if repair and not isinstance(history, dict):
+        history = entry["history"] = {}
+    day_key, hour = history_bucket_key(bucket_time)
+    bucket = history.setdefault(day_key, {}).setdefault(f"{hour:02d}", {"incoming": 0, "outgoing": 0})
+    for direction, delta in (("incoming", incoming), ("outgoing", outgoing)):
+        previous = bucket.get(direction, 0)
+        if repair:
+            bucket[direction] = int(previous or 0) + int(delta or 0)
+        else:
+            bucket[direction] = int(previous) + delta
 
 
 def month_bounds(month_key: str, today: date | None = None) -> tuple[date, date]:
