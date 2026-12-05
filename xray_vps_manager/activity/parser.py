@@ -103,13 +103,17 @@ def iter_geoip_entries():
             yield country_code
 
 
+def read_geoip_codes() -> list[str]:
+    try:
+        return sorted(set(iter_geoip_entries()))
+    except Exception:
+        return []
+
+
 def available_geoip_codes() -> list[str]:
     global _GEOIP_CODES_CACHE
     if _GEOIP_CODES_CACHE is None:
-        try:
-            _GEOIP_CODES_CACHE = sorted(set(iter_geoip_entries()))
-        except Exception:
-            _GEOIP_CODES_CACHE = []
+        _GEOIP_CODES_CACHE = read_geoip_codes()
     return _GEOIP_CODES_CACHE
 
 

@@ -8,7 +8,7 @@ import time
 
 from xray_vps_manager.clients import repository, routes as client_route_service
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import ManagerError, NotFoundError, StateError, ValidationError
+from xray_vps_manager.core.errors import NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -36,13 +36,6 @@ class CascadeChange:
 class CascadeAdded(CascadeChange):
     upstream: str
     active: bool
-
-
-class ProbeFailed(ManagerError):
-    def __init__(self) -> None:
-        # CLI уже напечатал ошибку до восстановления. При сбое восстановления
-        # сохраняем прежнюю диагностику «Проба: 1» от временного конфига.
-        super().__init__(str(self.exit_code))
 
 
 def load_route_db():
@@ -334,7 +327,7 @@ def _probe(tag: str, progress: Report, report_error: Report) -> None:
     progress(f"Temporary SOCKS inbound: {host}:{port}")
     if not route_test.wait_for_tcp(host, port, report_error=report_error):
         report_error("ERROR: Temporary SOCKS inbound did not become ready.")
-        raise ProbeFailed()
+        raise route_test.ProbeFailed()
     time.sleep(0.5)
     progress(f"Testing outbound through Xray cascade: {tag}")
     ok = False
@@ -349,4 +342,4 @@ def _probe(tag: str, progress: Report, report_error: Report) -> None:
             progress(f"FAIL {url} -> {detail}")
     if not ok:
         report_error("ERROR: No test endpoint succeeded through cascade.")
-        raise ProbeFailed()
+        raise route_test.ProbeFailed()

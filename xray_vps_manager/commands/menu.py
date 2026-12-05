@@ -19,16 +19,19 @@ from xray_vps_manager.commands import (
     menu_timezone_actions,
     menu_traffic_actions,
     menu_xray_actions,
+    set_bypass,
     set_cascade,
 )
 from xray_vps_manager.commands.menu_io import exec_with_scripted_input, keep_scripted_input
+from xray_vps_manager.commands.presenters import bypass_errors
 from xray_vps_manager.core import clock
-from xray_vps_manager.core.errors import StateError
+from xray_vps_manager.core.errors import ManagerError, StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.terminal import red, table_border, table_row
 
 from xray_vps_manager import __version__
-from xray_vps_manager.runner import command_entry, fail as _fail
+from xray_vps_manager.routing import bypass
+from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
 MENU_UPDATED = "2026-12-05 14:39 UTC"
@@ -750,16 +753,33 @@ def geoip_routing_menu_handlers():
     }
 
 
+def run_bypass_menu_action(action, *args):
+    try:
+        try:
+            with bypass_errors():
+                bypass.check_config_exists()
+                action(*args)
+        except ManagerError as exc:
+            if exc.exit_code == 130:
+                raise KeyboardInterrupt from exc
+            error_exit(exc)
+    except SystemExit:
+        # Ошибка внешней команды завершала действие, сохраняя меню.
+        pass
+    except Exception:
+        traceback.print_exc()
+
+
 def geoip_bypass_menu_handlers():
     return {
-        "1": ("Показать bypass routes", lambda: call(["xray-set-bypass", "list"])),
-        "2": ("Добавить/заменить bypass-сервер", lambda: call(["xray-set-bypass", "add"])),
-        "3": ("Изменить GeoIP-регион", lambda: call(["xray-set-bypass", "region"])),
-        "4": ("Изменить тестовую цель", lambda: call(["xray-set-bypass", "target"])),
-        "5": ("Включить bypass", lambda: call(["xray-set-bypass", "enable"])),
-        "6": ("Отключить bypass", lambda: call(["xray-set-bypass", "disable"])),
-        "7": ("Проверить bypass", lambda: call(["xray-set-bypass", "test"])),
-        "8": ("Удалить bypass", lambda: call(["xray-set-bypass", "remove"])),
+        "1": ("Показать bypass routes", lambda: run_bypass_menu_action(set_bypass.cmd_status)),
+        "2": ("Добавить/заменить bypass-сервер", lambda: run_bypass_menu_action(set_bypass.cmd_add, [])),
+        "3": ("Изменить GeoIP-регион", lambda: run_bypass_menu_action(set_bypass.cmd_region, [])),
+        "4": ("Изменить тестовую цель", lambda: run_bypass_menu_action(set_bypass.cmd_target, [])),
+        "5": ("Включить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_enable, [])),
+        "6": ("Отключить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_disable, [])),
+        "7": ("Проверить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_test, [])),
+        "8": ("Удалить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_remove, [])),
     }
 
 

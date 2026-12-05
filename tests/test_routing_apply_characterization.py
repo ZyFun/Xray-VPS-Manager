@@ -4,6 +4,7 @@ import base64
 import json
 import socket
 from subprocess import TimeoutExpired
+import sys
 import unittest
 from unittest import mock
 
@@ -390,6 +391,35 @@ class RoutingApplyTests(unittest.TestCase):
                     self.assert_probe(self.restarts[0], "bypass-route-test-socks", 18109)
                 self.assertEqual(self.restarts[1], original)
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_bypass_probe_reports_failure_before_restore_failure(self):
+        self.path.write_text(json.dumps(legacy_config()))
+        original = self.path.read_bytes()
+        processes = self.box.processes
+        stderr_at_restore = []
+
+        def restart(_argv, **_kwargs):
+            if self.path.read_bytes() != original:
+                return processes.ok()
+            stderr_at_restore.append(sys.stderr.getvalue())
+            return processes.result(1, stderr="restore restart failed")
+
+        processes.script({
+            "systemctl restart xray": restart,
+            **{curl(10809, url, bypass=True): processes.result(1, stderr="probe failed")
+               for url in ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.amazonaws.com")},
+        })
+        result = self.box.run_cli("bypass", "test", "ru")
+
+        diagnostic = "ERROR: GeoIP bypass test failed."
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(stderr_at_restore, [diagnostic + "\n"] * 2)
+        self.assertEqual(result.stderr.splitlines()[:3], [
+            diagnostic,
+            "ERROR: Не удалось восстановить Xray после временной пробы",
+            "Проба: 1",
+        ])
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_routing_commands_persist_direct_first(self):
         for argv in (

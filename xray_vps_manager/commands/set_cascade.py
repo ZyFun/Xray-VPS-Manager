@@ -6,7 +6,7 @@ import traceback
 
 from xray_vps_manager.core.errors import ManagerError
 from xray_vps_manager.core.terminal import print_table
-from xray_vps_manager.routing import cascade
+from xray_vps_manager.routing import cascade, route_test
 from xray_vps_manager.runner import command_entry, error_exit, fail as die
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes
@@ -209,7 +209,7 @@ def cmd_test(args, choose=False):
         tag = None
     try:
         cascade.test(tag, progress=print, report_error=report_error)
-    except cascade.ProbeFailed as error:
+    except route_test.ProbeFailed as error:
         raise SystemExit(error.exit_code) from None
 
 

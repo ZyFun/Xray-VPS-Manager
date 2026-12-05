@@ -23,6 +23,7 @@ from xray_vps_manager.core.access_log_files import (
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.core.locks import activity_lock, manager_lock, traffic_lock
 from xray_vps_manager.core.time import manager_timezone
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 
@@ -33,6 +34,16 @@ XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
 )
 RAW_LOG_TIME_RE = re.compile(r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def read_access_log_lines_since(offset: int) -> list[str]:
+    """Прочитать текущий access.log с байтового смещения временной пробы."""
+    try:
+        with paths().access_log.open("rb") as handle:
+            handle.seek(offset)
+            return handle.read().decode("utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
 
 
 def _rotate_time_parts(value: str) -> tuple[int, int]:

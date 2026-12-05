@@ -34,6 +34,7 @@ from xray_vps_manager.core import paths as core_paths
 from xray_vps_manager.core.server_env import ORDERED_ENV_KEYS, write_server_env
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
+from xray_vps_manager.runner import run_command
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import config as xray_config
@@ -186,6 +187,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
             route = "direct" if host == "example.com" else next(
                 rule["outboundTag"] for rule in json.loads(config_path.read_text())["routing"]["rules"]
                 if str(rule.get("outboundTag", "")).startswith("geoip-warning-"))
+            box.paths.access_log.parent.mkdir(parents=True, exist_ok=True)
             with box.paths.access_log.open("a") as log:
                 log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
             return box.processes.ok("200")
@@ -511,7 +513,7 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         with mock.patch.object(sqlite_bypass, "active_route_for_region", side_effect=active_route), \
             redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as raised:
-                self.run_interactive(lambda: set_bypass.cmd_add([]), ["nl", "1", "", "y"])
+                self.run_interactive(lambda: run_command("bypass", argv=["add"]), ["nl", "1", "", "y"])
 
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("GeoIP region RU is already enabled on bypass-de. Use --replace to replace it.", stderr.getvalue())
@@ -534,7 +536,7 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
             redirect_stdout(StringIO()), \
             redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as raised:
-                set_bypass.cmd_target(["ru"])
+                run_command("bypass", argv=["target", "ru"])
 
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("GeoIP bypass route bypass-ru was changed by another operation. Run the command again.", stderr.getvalue())
@@ -560,14 +562,19 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
                         set_bypass.cmd_region(["ru", "US", "--test-target", "ya.ru"])
                     real_acquire_flock(fd, timeout)
 
-                with routing_patches(self.root), \
-                    mock.patch.object(core_locks, "acquire_flock", side_effect=change_region_then_acquire), \
-                    mock.patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False)), \
-                    mock.patch.object(set_bypass, "test_bypass") as test_bypass, \
-                    redirect_stdout(StringIO()):
-                    set_bypass.cmd_test(args)
-
-                test_bypass.assert_called_once_with("bypass-ru", "US", expected_target)
+                with routing_patches(self.root) as box, \
+                        mock.patch.object(core_locks, "acquire_flock", side_effect=change_region_then_acquire):
+                    result = box.run_cli("bypass", "test", *args)
+                    split_urls = [call[-1] for call in box.processes.calls
+                                  if call[0] == "curl" and "socks5h://127.0.0.1:18109" in call]
+                    self.assertEqual(result.exit_code, 0, result.stderr + result.stdout)
+                    self.assertEqual(changed, ["US"])
+                    if expected_target:
+                        self.assertEqual(split_urls, [expected_target, "https://example.com/"])
+                        self.assertIn(f"{expected_target} should use geoip-warning-US;", result.stdout)
+                    else:
+                        self.assertEqual(split_urls, [])
+                        self.assertIn("expected bypass test target is not configured", result.stdout)
 
     def test_cascade_list_keeps_client_added_after_snapshot(self) -> None:
         """B2.2: показ каскадов по снимку не затрагивает клиента, добавленного после чтения."""
@@ -730,9 +737,9 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
     def test_routing_writes_happen_under_lock(self) -> None:
         checks = {
             "routing/cascade.py": ({"apply_config", "apply_route_config", "probe_config", "save_db"}, ("_restore_route_records",)),
-            "commands/set_bypass.py": (
-                {"apply_config", "save_route", "write_server_env_values", "test_bypass", "set_enabled", "delete_route"},
-                ("save_route",),
+            "routing/bypass.py": (
+                {"apply_route", "apply_config", "write_env", "_probe", "upsert_route", "set_enabled", "delete_route"},
+                ("_restore_records",),
             ),
             "commands/warp.py": (
                 {

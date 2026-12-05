@@ -11,11 +11,11 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.routing import blocklist, cascade
+from xray_vps_manager.routing import blocklist, bypass, cascade
 from xray_vps_manager.clients import repository, service as client
 from xray_vps_manager.commands import (
     backup, menu_activity_actions, menu_reality_actions, menu_xray_actions,
-    set_bypass, update, warp,
+    update, warp,
 )
 from xray_vps_manager.telegram import setup
 from xray_vps_manager.commands.client_output import client_change_errors
@@ -27,7 +27,7 @@ def apply_legacy_client_snapshot(config, db):
         return client.apply_config_and_save_db(config, db).backup
 
 
-MIGRATED = (client, menu_reality_actions, menu_xray_actions, blocklist, setup, warp, cascade, set_bypass, menu_activity_actions)
+MIGRATED = (client, menu_reality_actions, menu_xray_actions, blocklist, setup, warp, cascade, bypass, menu_activity_actions)
 
 
 @contextmanager
@@ -88,7 +88,7 @@ WRITERS = (
     (menu_reality_actions, SystemExit, 2),
     (warp, ApplyConfigError, 2),
     (cascade, ApplyConfigError, 2),
-    (set_bypass, ApplyConfigError, 2),
+    (bypass, ApplyConfigError, 2),
     (menu_activity_actions, SystemExit, 2),
     (menu_xray_actions, SystemExit, 2),
 )
@@ -113,10 +113,6 @@ class ApplyCharacterizationTests(unittest.TestCase):
         candidate = json.loads(original)
         candidate["log"]["loglevel"] = "debug"
         candidate["inbounds"][1]["port"] = 8443
-        before = json.loads(original)
-        before["log"]["loglevel"] = "none"
-        before["inbounds"][1]["port"] = 2443
-        expected_before = deepcopy(before)
         expected_candidate = deepcopy(candidate)
         if module is client:
             expected_candidate["routing"]["balancers"] = []
@@ -154,8 +150,9 @@ class ApplyCharacterizationTests(unittest.TestCase):
                                  if line.startswith("Backup: ")))
             if module is cascade:
                 return cascade.apply_route_config(candidate).backup
-            if module is set_bypass:
-                return module.apply_config(candidate, before)
+            if module is bypass:
+                record = {"tag": "bypass-test", "name": "test", "regionCode": "RU"}
+                return bypass.apply_route(candidate, record, box.env()).backup
             return module.apply_config(candidate)
 
         with running_xray(box) as connect, redirect_stderr(StringIO()):
