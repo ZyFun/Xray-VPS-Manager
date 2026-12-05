@@ -1,0 +1,103 @@
+$ xray-warp status
+exit: 0
+stdout:
+wgcf             : not installed
+account          : not created
+profile          : not created
+profile endpoint : -
+config endpoint  : -
+outbound         : not configured
+route            : disabled (catch-all: default direct)
+stderr:
+
+$ xray-warp create
+exit: 0
+stdout:
+Downloading latest wgcf release from GitHub...
+Installed wgcf: <ROOT>/usr/local/bin/wgcf (wgcf_linux_amd64)
+Registering a new WARP account...
+Fixture account registered.
+Generating WireGuard profile...
+Fixture profile generated.
+Testing WARP endpoint from profile: profile.example:2408
+OK profile.example:2408 -> ip=192.0.2.20 warp=on
+WARP outbound configured but not enabled.
+WARP endpoint: profile.example:2408
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+stderr:
+
+$ xray-warp status
+exit: 0
+stdout:
+wgcf             : <ROOT>/usr/local/bin/wgcf
+account          : <ROOT>/usr/local/etc/xray/warp/wgcf-account.toml
+profile          : <ROOT>/usr/local/etc/xray/warp/wgcf-profile.conf
+profile endpoint : profile.example:2408
+config endpoint  : profile.example:2408
+outbound         : configured
+route            : disabled (catch-all: default direct)
+stderr:
+
+$ xray-warp test
+exit: 0
+stdout:
+Temporary SOCKS inbound: 127.0.0.1:10809
+OK Cloudflare trace -> ip=192.0.2.20 warp=on
+OK IPv4 https://checkip.amazonaws.com -> 192.0.2.20
+OK IPv4 https://icanhazip.com -> 192.0.2.20
+Test finished. Original config restored.
+stderr:
+
+$ xray-warp enable
+exit: 0
+stdout:
+Testing WARP endpoint from profile: profile.example:2408
+OK profile.example:2408 -> ip=192.0.2.20 warp=on
+WARP is enabled for Xray outbound traffic.
+All managed catch-all tcp/udp traffic now goes through tag: warp-out
+WARP endpoint: profile.example:2408
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+stderr:
+
+$ xray-warp status
+exit: 0
+stdout:
+wgcf             : <ROOT>/usr/local/bin/wgcf
+account          : <ROOT>/usr/local/etc/xray/warp/wgcf-account.toml
+profile          : <ROOT>/usr/local/etc/xray/warp/wgcf-profile.conf
+profile endpoint : profile.example:2408
+config endpoint  : profile.example:2408
+outbound         : configured
+route            : enabled
+stderr:
+
+$ xray-warp verify-disabled
+exit: 1
+stdout:
+Verifying normal Xray route without forcing warp-out...
+stderr:
+ERROR: Normal Xray route still uses WARP: ip=192.0.2.20 warp=on
+
+$ xray-warp disable
+exit: 0
+stdout:
+WARP route is disabled.
+Catch-all traffic restored to default direct outbound.
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+Verifying normal Xray route without forcing warp-out...
+OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off
+stderr:
+
+$ xray-warp verify-disabled
+exit: 0
+stdout:
+Verifying normal Xray route without forcing warp-out...
+OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off
+stderr:
+
+$ xray-warp remove
+exit: 0
+stdout:
+WARP outbound removed from Xray config. Local wgcf profile files were kept.
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+stderr:

@@ -1,0 +1,31 @@
+$ xray-set-bypass add edge --region DE
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: DE / Германия
+Upstream: Example
+Route: geoip:de -> geoip-warning-DE -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+stderr:
+
+$ xray-set-bypass target edge https://target.example/
+exit: 0
+stdout:
+GeoIP bypass test target updated: bypass-edge
+Test target: https://target.example/
+stderr:
+
+$ xray-set-bypass test edge
+exit: 1
+stdout:
+Temporary SOCKS inbound: 127.0.0.1:10809
+Temporary route-test SOCKS inbound: 127.0.0.1:18109
+Testing forced outbound through Xray bypass: bypass-edge
+OK forced https://ifconfig.me/ip -> 192.0.2.30
+OK forced https://icanhazip.com -> 192.0.2.30
+OK forced https://checkip.amazonaws.com -> 192.0.2.30
+Testing route split through normal Xray rules: https://target.example/ should use geoip-warning-DE; https://example.com/ should not.
+OK route TARGET https://target.example/ -> geoip-warning-DE; HTTP 200
+FAIL route FOREIGN https://example.com/ -> no access.log route; 200
+stderr:
+ERROR: GeoIP bypass test failed.

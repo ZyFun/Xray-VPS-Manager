@@ -1,0 +1,27 @@
+[
+  {
+    "chat_id": "101",
+    "text": "Xray VPS Manager: GeoIP bypass включён\nRegion: RU / Россия\nOutbound: bypass-edge\nRoute: geoip:ru -> geoip-warning-RU -> bypass-edge",
+    "disable_web_page_preview": true
+  },
+  {
+    "chat_id": "101",
+    "text": "Xray VPS Manager: GeoIP bypass изменён\nRegion: DE / Германия\nOutbound: bypass-edge\nRoute: geoip:de -> geoip-warning-DE -> bypass-edge",
+    "disable_web_page_preview": true
+  },
+  {
+    "chat_id": "101",
+    "text": "Xray VPS Manager: GeoIP bypass отключён\nRegion: DE / Германия\nOutbound: bypass-edge\nRoute: geoip:de -> geoip-warning-DE -> bypass-edge",
+    "disable_web_page_preview": true
+  },
+  {
+    "chat_id": "101",
+    "text": "Xray VPS Manager: GeoIP bypass включён\nRegion: DE / Германия\nOutbound: bypass-edge\nRoute: geoip:de -> geoip-warning-DE -> bypass-edge",
+    "disable_web_page_preview": true
+  },
+  {
+    "chat_id": "101",
+    "text": "Xray VPS Manager: GeoIP bypass удалён\nRegion: DE / Германия\nOutbound: bypass-edge",
+    "disable_web_page_preview": true
+  }
+]
