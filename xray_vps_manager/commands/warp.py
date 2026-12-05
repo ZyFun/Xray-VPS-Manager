@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from xray_vps_manager.routing.route_test import probe_config
+from xray_vps_manager.routing.route_test import add_forced_inbound, curl_probe, probe_config, wait_for_tcp
 from xray_vps_manager.routing.cascade import apply_route_config, load_route_db
 from xray_vps_manager.clients import routes as client_route_service
 from xray_vps_manager.core.http import http_json as _http_json
@@ -26,12 +26,11 @@ from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.routing import warp as warp_routing
 from xray_vps_manager.xray import client_routes
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray.socks import SOCKS_HOST as TEST_SOCKS_HOST
 from xray_vps_manager.xray.warp import (
-    SOCKS_HOST as TEST_SOCKS_HOST,
     TEST_SOCKS_PORT,
     VERIFY_INBOUND_TAG,
     VERIFY_SOCKS_PORT,
-    add_socks_inbound,
     disabled_probe_config,
     remove_endpoint_probe_artifacts,
 )
@@ -618,17 +617,6 @@ def cmd_remove():
     unpin_api_host()
 
 
-def wait_for_tcp(host, port, timeout=8.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError:
-            time.sleep(0.2)
-    return False
-
-
 def remove_inbound_routes(config, tag):
     rules = routing_rules(config)
     kept = []
@@ -656,20 +644,6 @@ def remove_temporary_warp_test_config(config):
             remove_inbound_routes(config, tag)
             changed = True
     return changed
-
-
-def add_test_inbound(config):
-    add_socks_inbound(config, TEST_INBOUND_TAG, TEST_SOCKS_PORT)
-    remove_inbound_routes(config, TEST_INBOUND_TAG)
-    rules = routing_rules(config)
-    rules.insert(
-        0,
-        {
-            "type": "field",
-            "inboundTag": [TEST_INBOUND_TAG],
-            "outboundTag": WARP_OUTBOUND_TAG,
-        },
-    )
 
 
 def probe_warp_disabled():
@@ -712,12 +686,12 @@ def test_warp():
     config = json.loads(original_text)
     test_config = copy.deepcopy(config)
     upsert_warp_outbound(test_config, replace=False, keep_order=True)
-    add_test_inbound(test_config)
+    add_forced_inbound(test_config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, WARP_OUTBOUND_TAG)
 
     with probe_config(test_config):
         proxy = f"socks5h://{TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}"
         print(f"Temporary SOCKS inbound: {TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}")
-        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT):
+        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT, timeout=8.0, interval=0.2, clock=time.time):
             die("Temporary SOCKS inbound did not become ready.")
         time.sleep(0.5)
 
@@ -728,21 +702,7 @@ def test_warp():
         ]
         ok = False
         for label, url in tests:
-            result = run_capture(
-                [
-                    "curl",
-                    "-4",
-                    "--proxy",
-                    proxy,
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    "20",
-                    "-sS",
-                    url,
-                ],
-                timeout=25,
-            )
+            result = curl_probe(proxy, url)
             output = result.stdout.strip()
             error = result.stderr.strip()
             if result.returncode == 0 and output:

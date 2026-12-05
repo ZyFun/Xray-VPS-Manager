@@ -19,8 +19,12 @@ from xray_vps_manager.commands import (
     menu_timezone_actions,
     menu_traffic_actions,
     menu_xray_actions,
+    set_cascade,
 )
+from xray_vps_manager.commands.menu_io import exec_with_scripted_input, keep_scripted_input
 from xray_vps_manager.core import clock
+from xray_vps_manager.core.errors import StateError
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.terminal import red, table_border, table_row
 
 from xray_vps_manager import __version__
@@ -28,6 +32,10 @@ from xray_vps_manager.runner import command_entry, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
 MENU_UPDATED = "2026-12-05 14:39 UTC"
+
+
+class RestartMenu(Exception):
+    """Завершить все уровни меню перед запуском установленной версии."""
 
 
 def die(message):
@@ -565,6 +573,24 @@ def call(command):
     subprocess.run(command, check=False)
 
 
+def _package_identity(path):
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        return None
+    return metadata.st_dev, metadata.st_ino
+
+
+def run_manager_change(command):
+    package = paths().lib_dir / "xray_vps_manager"
+    previous = _package_identity(package)
+    # Откат может заменить пакет и вернуть ошибку на последующей проверке.
+    call(command)
+    installed = _package_identity(package)
+    if installed is not None and installed != previous:
+        raise RestartMenu
+
+
 def confirm(message):
     answer = input(f"{message} [y/N]: ").strip().lower()
     return answer in ("y", "yes")
@@ -581,7 +607,7 @@ def execute_action(title, func):
             print()
             print(red("Отменено"))
         raise
-    except EOFError:
+    except (EOFError, RestartMenu):
         raise
     except SystemExit as exc:
         # menu.die() уже напечатал ERROR и вышел с кодом 1; None и 0 — штатное завершение.
@@ -675,13 +701,13 @@ def reality_menu_handlers():
 
 def cascade_menu_handlers():
     return {
-        "1": ("Показать каскады", lambda: menu_xray_actions.show_cascades(call)),
-        "2": ("Добавить/заменить каскад", lambda: menu_xray_actions.add_or_replace_cascade(call)),
-        "3": ("Выбрать активный каскад", lambda: menu_xray_actions.select_cascade(call)),
-        "4": ("Проверить активный каскад", lambda: menu_xray_actions.test_cascade(call)),
-        "5": ("Проверить выбранный каскад", lambda: menu_xray_actions.test_selected_cascade(call)),
-        "6": ("Удалить каскад", lambda: menu_xray_actions.remove_cascade(call)),
-        "7": ("Отключить каскадный маршрут", lambda: menu_xray_actions.disable_cascade(call)),
+        "1": ("Показать каскады", lambda: set_cascade.run_menu_action(set_cascade.cmd_status)),
+        "2": ("Добавить/заменить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_add, [])),
+        "3": ("Выбрать активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_use, [])),
+        "4": ("Проверить активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [])),
+        "5": ("Проверить выбранный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [], choose=True)),
+        "6": ("Удалить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_remove, [])),
+        "7": ("Отключить каскадный маршрут", lambda: set_cascade.run_menu_action(set_cascade.cmd_disable)),
     }
 
 
@@ -851,10 +877,10 @@ def geo_assets_menu_handlers():
 def manager_update_menu_handlers():
     return {
         "1": ("Проверить обновление менеджера", lambda: menu_xray_actions.check_manager_update(call)),
-        "2": ("Обновить менеджер до latest release", lambda: menu_xray_actions.update_manager(call)),
-        "3": ("Обновить менеджер до конкретного тега", lambda: menu_xray_actions.update_manager_tag(call)),
+        "2": ("Обновить менеджер до latest release", lambda: menu_xray_actions.update_manager(run_manager_change)),
+        "3": ("Обновить менеджер до конкретного тега", lambda: menu_xray_actions.update_manager_tag(run_manager_change)),
         "4": ("Показать бэкапы менеджера", lambda: menu_xray_actions.show_manager_update_backups(call)),
-        "5": ("Откатить менеджер к предыдущей версии", lambda: menu_xray_actions.rollback_manager(call, confirm)),
+        "5": ("Откатить менеджер к предыдущей версии", lambda: menu_xray_actions.rollback_manager(run_manager_change, confirm)),
     }
 
 
@@ -1299,6 +1325,7 @@ def usage():
 
 
 @command_entry('menu')
+@keep_scripted_input()
 def menu():
     handlers = main_menu_handlers()
     try:
@@ -1320,6 +1347,12 @@ def menu():
                 handler()
             else:
                 print("Неизвестный пункт меню.")
+    except RestartMenu:
+        executable = str(paths().sbin_dir / "xray-menu")
+        try:
+            exec_with_scripted_input(executable, [executable, *sys.argv[1:]])
+        except OSError as error:
+            raise StateError(f"Не удалось запустить меню установленной версии: {error}") from error
     except EOFError:
         print()
         print("Ввод закрыт, выход из меню.")

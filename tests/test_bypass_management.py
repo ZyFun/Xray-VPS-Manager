@@ -2,7 +2,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import ExitStack
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
@@ -128,7 +128,7 @@ class BypassManagementTests(unittest.TestCase):
             }
         ]
 
-        with mock.patch.object(set_bypass.sys, "stderr", io.StringIO()):
+        with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 set_bypass.add_test_inbounds(config, "bypass-ru")
 
@@ -138,26 +138,22 @@ class BypassManagementTests(unittest.TestCase):
         self.assertEqual(set_bypass.route_outbound_from_access_line(line), "geoip-warning-RU")
 
     def test_route_split_uses_configured_target_for_region(self) -> None:
-        calls = []
+        with Sandbox() as box, redirect_stdout(io.StringIO()):
+            def fake_curl(argv, **_kwargs):
+                url = argv[-1]
+                destinations = {
+                    "https://bank.kz/": ("bank.kz", "geoip-warning-KZ"),
+                    "https://example.com/": ("example.com", "cascade-main"),
+                }
+                host, outbound = destinations[url]
+                with box.paths.access_log.open("a") as log:
+                    log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n")
+                return box.processes.ok("200")
 
-        def curl_probe(_proxy: str, url: str, *, capture_body: bool = False):
-            calls.append(url)
-            return SimpleNamespace(returncode=0, stdout="200", stderr="")
-
-        def log_line(_offset: int, host: str, port: int, timeout: float = 2.0) -> str:
-            if host == "bank.kz" and port == 443:
-                return "from tcp:127.0.0.1:35454 accepted tcp:bank.kz:443 [bypass-route-test-socks -> geoip-warning-KZ]"
-            if host == "example.com" and port == 443:
-                return "from tcp:127.0.0.1:35454 accepted tcp:example.com:443 [bypass-route-test-socks -> cascade-main]"
-            return ""
-
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(set_bypass, "curl_probe", side_effect=curl_probe))
-            stack.enter_context(mock.patch.object(set_bypass, "access_log_offset", return_value=0))
-            stack.enter_context(mock.patch.object(set_bypass, "access_log_line_for_host", side_effect=log_line))
-
+            box.processes.script_program("curl", fake_curl)
             self.assertTrue(set_bypass.test_route_split("KZ", "https://bank.kz/"))
 
+        calls = [argv[-1] for argv in box.processes.calls if argv[0] == "curl"]
         self.assertIn("https://bank.kz/", calls)
         self.assertIn(set_bypass.DEFAULT_FOREIGN_ROUTE_TEST_URL, calls)
         self.assertNotIn("https://ya.ru/", calls)

@@ -5,26 +5,12 @@ from copy import deepcopy
 import re
 
 from xray_vps_manager.core.errors import ConflictError
+from xray_vps_manager.xray import socks
 from xray_vps_manager.xray.config import inbound_port_ranges
 
-SOCKS_HOST = "127.0.0.1"
 TEST_SOCKS_PORT = 10809
 VERIFY_SOCKS_PORT = 10819
 VERIFY_INBOUND_TAG = "warp-verify-disabled-socks"
-
-
-def _socks_inbound(tag: str, port: int, udp: bool) -> dict:
-    return {
-        "tag": tag, "listen": SOCKS_HOST, "port": port, "protocol": "socks",
-        "settings": {"auth": "noauth", "udp": udp},
-        "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
-    }
-
-
-def add_socks_inbound(config: dict, tag: str, port: int, *, udp: bool = True) -> None:
-    inbounds = [item for item in config.get("inbounds", []) if item.get("tag") != tag]
-    inbounds.append(_socks_inbound(tag, port, udp))
-    config["inbounds"] = inbounds
 
 
 def outbound_at_endpoint(outbound: dict, endpoint: str) -> dict:
@@ -36,7 +22,7 @@ def outbound_at_endpoint(outbound: dict, endpoint: str) -> dict:
 def disabled_probe_config(config: dict) -> dict:
     """Добавить SOCKS для обычного маршрута без специального правила для него."""
     probe = deepcopy(config)
-    add_socks_inbound(probe, VERIFY_INBOUND_TAG, VERIFY_SOCKS_PORT)
+    socks.add_inbound(probe, VERIFY_INBOUND_TAG, VERIFY_SOCKS_PORT)
     routing = probe.setdefault("routing", {})
     routing["rules"] = [
         rule for rule in routing.get("rules", [])
@@ -81,7 +67,7 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
     inbounds = config.get("inbounds", [])
     outbounds = config.get("outbounds", [])
     rules = config.get("routing", {}).get("rules", [])
-    socks = {item.get("tag"): item for item in inbounds}
+    inbounds_by_tag = {item.get("tag"): item for item in inbounds}
     wireguard = {item.get("tag") for item in outbounds if item.get("protocol") == "wireguard"}
     selectors = _balancer_selectors(config)
     referenced_tags = _referenced_outbound_tags(config)
@@ -99,8 +85,8 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
         if outbound_tag in referenced_tags or outbound_tag.startswith(selectors):
             continue
         inbound_tag = f"{outbound_tag}-socks"
-        inbound = socks.get(inbound_tag)
-        if not inbound or inbound != _socks_inbound(inbound_tag, inbound.get("port"), False):
+        inbound = inbounds_by_tag.get(inbound_tag)
+        if not inbound or inbound != socks.inbound(inbound_tag, inbound.get("port"), udp=False):
             continue
         if rule != _endpoint_rule(inbound_tag, outbound_tag):
             continue
@@ -145,7 +131,7 @@ def endpoint_probe_config(config: dict, outbound: dict, endpoints: list[str], po
         candidate = outbound_at_endpoint(outbound, endpoint)
         candidate["tag"] = outbound_tag
         outbounds.append(candidate)
-        add_socks_inbound(probe, inbound_tag, port, udp=False)
+        socks.add_inbound(probe, inbound_tag, port, udp=False)
         rules.append(_endpoint_rule(inbound_tag, outbound_tag))
     probe.setdefault("routing", {}).setdefault("rules", [])[0:0] = rules
     return probe

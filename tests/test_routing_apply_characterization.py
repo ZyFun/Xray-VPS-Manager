@@ -82,6 +82,27 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertNotIn(b"warp-test-", data)
         self.assertNotIn(b"warp-verify-disabled-socks", data)
 
+    def test_warp_test_waits_eight_seconds_and_restores_config(self):
+        original = self.path.read_bytes()
+        with (
+            mock.patch("xray_vps_manager.core.process.tcp_endpoint_open", return_value=True),
+            mock.patch("socket.create_connection", side_effect=OSError("unavailable")) as connect,
+            mock.patch("time.time", side_effect=(100.0, 100.0, 107.999, 108.0)) as wall_clock,
+            mock.patch("time.sleep") as pause,
+        ):
+            result = self.box.run_cli("warp", "test")
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.stderr, "ERROR: Temporary SOCKS inbound did not become ready.\n")
+        self.assertEqual(wall_clock.call_count, 4)
+        self.assertEqual(connect.call_args_list, [mock.call(("127.0.0.1", 10809), timeout=0.5)] * 2)
+        self.assertEqual(pause.call_args_list, [mock.call(0.2)] * 2)
+        self.assertFalse(any(argv[0] == "curl" for argv in self.box.processes.calls))
+        temporary, restored = self.restarts
+        self.assert_probe(temporary, "warp-test-socks", 10809, "warp-out")
+        self.assertEqual(restored, original)
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_warp_enable_and_disable(self):
         """XR-REV-019 d исправлен: проба и чистый итог, без отдельного рестарта для возврата."""
         original = self.path.read_bytes().rstrip() + b"\n\n"
