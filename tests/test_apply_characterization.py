@@ -11,11 +11,11 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.routing import blocklist
+from xray_vps_manager.routing import blocklist, cascade
 from xray_vps_manager.clients import repository, service as client
 from xray_vps_manager.commands import (
     backup, menu_activity_actions, menu_reality_actions, menu_xray_actions,
-    set_bypass, set_cascade, update, warp,
+    set_bypass, update, warp,
 )
 from xray_vps_manager.telegram import setup
 from xray_vps_manager.commands.client_output import client_change_errors
@@ -27,7 +27,7 @@ def apply_legacy_client_snapshot(config, db):
         return client.apply_config_and_save_db(config, db).backup
 
 
-MIGRATED = (client, menu_reality_actions, menu_xray_actions, blocklist, setup, warp, set_cascade, set_bypass, menu_activity_actions)
+MIGRATED = (client, menu_reality_actions, menu_xray_actions, blocklist, setup, warp, cascade, set_bypass, menu_activity_actions)
 
 
 @contextmanager
@@ -87,7 +87,7 @@ WRITERS = (
     (setup, ApplyConfigError, 2),
     (menu_reality_actions, SystemExit, 2),
     (warp, ApplyConfigError, 2),
-    (set_cascade, ApplyConfigError, 2),
+    (cascade, ApplyConfigError, 2),
     (set_bypass, ApplyConfigError, 2),
     (menu_activity_actions, SystemExit, 2),
     (menu_xray_actions, SystemExit, 2),
@@ -139,7 +139,6 @@ class ApplyCharacterizationTests(unittest.TestCase):
                 payment_at_command.append(repository.load_db()["clients"]["alice"]["paymentType"])
 
         journal = CommandJournal(box, failure, attempts, observe)
-        restore_dict = module in (set_cascade, set_bypass)
 
         def apply():
             if module is client:
@@ -153,7 +152,9 @@ class ApplyCharacterizationTests(unittest.TestCase):
                     menu_reality_actions.update_port()
                 return Path(next(line.removeprefix("Backup: ") for line in stdout.getvalue().splitlines()
                                  if line.startswith("Backup: ")))
-            if restore_dict:
+            if module is cascade:
+                return cascade.apply_route_config(candidate).backup
+            if module is set_bypass:
                 return module.apply_config(candidate, before)
             return module.apply_config(candidate)
 

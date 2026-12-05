@@ -36,7 +36,6 @@
   ["commands/menu_security_actions.py", "sshd_binary", "/usr/local/sbin/sshd", 1],
   ["commands/menu_security_actions.py", "sshd_binary", "/usr/sbin/sshd", 1],
   ["commands/menu_status.py", "current_xray_version", "/usr/local/bin/xray", 1],
-  ["commands/set_bypass.py", "curl_probe", "/dev/null", 1],
   ["commands/set_bypass.py", "normalize_test_target", "/", 1],
   ["commands/test.py", "caddy_endpoint_request", "/", 3],
   ["commands/test.py", "caddy_endpoint_request", "/:$&+,;=@", 1],

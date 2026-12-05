@@ -22,6 +22,7 @@ from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_routing_apply_characterization import curl, TRACE
 from tests import test_routing_manager_lock as routing_lock_tests
+from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.clients import routes as client_route_service
 from xray_vps_manager.clients import credentials as client_credentials
 from xray_vps_manager.clients import repository as client_repository
@@ -60,7 +61,7 @@ def base_config() -> dict:
 
 def add_cascade(config: dict, name: str) -> None:
     tag = cascade_config.cascade_tag(name)
-    set_cascade.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
+    cascade_routing.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
 
 
 def client_entry(digit: str, name: str) -> dict:
@@ -135,7 +136,7 @@ def clients_on_cascades() -> tuple:
     db = client_db("alice", "bob")
     add_cascade(config, "de")
     add_cascade(config, "nl")
-    set_cascade.set_active_cascade(config, "cascade-nl")
+    cascade_routing.set_active_cascade(config, "cascade-nl")
     client_route_service.ensure_all_client_route_config(config, db)
     db["clients"]["alice"]["selectedCascadeTag"] = "cascade-de"
     client_route_service.ensure_all_client_route_config(config, db)
@@ -252,7 +253,7 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
 
     def test_client_db_write_after_cascade_disable_keeps_default_direct(self) -> None:
         config, db = clients_on_cascades()
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
 
         changed = client_route_service.ensure_all_client_route_config(config, db)
 
@@ -263,11 +264,11 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
 
     def test_cascade_use_restores_client_routes_after_disable(self) -> None:
         config, db = clients_on_cascades()
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
         client_route_service.ensure_all_client_route_config(config, db)
 
         # Изменения config.json и client-DB из `xray-set-cascade use de`.
-        set_cascade.set_active_cascade(config, "cascade-de")
+        cascade_routing.set_active_cascade(config, "cascade-de")
         client_route_service.ensure_all_client_route_config(config, db)
 
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})

@@ -19,6 +19,7 @@ from unittest import mock
 from tests import test_client_manager_lock as client_lock_tests
 from tests.support.sandbox import Sandbox
 from tests.test_restart_verification import FakeClock, FakeSocket
+from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.core import systemd
 
 WORKER_POPEN = subprocess.Popen
@@ -48,11 +49,6 @@ HOLDER = "pid=4242 cmd=xray-client add since=2026-10-11T10:00:00Z"
 LOCK_MESSAGE = f"Другая операция менеджера ещё выполняется: {HOLDER}"
 LOCK_HINT = "Дождись её завершения и повтори команду."
 LOCK_ERROR_LINES = [f"ERROR: {LOCK_MESSAGE}", LOCK_HINT]
-LOCK_TIMEOUTS = {
-    set_cascade: {"MANAGER_LOCK_TIMEOUT": 0.2},
-    set_bypass: {"MANAGER_LOCK_TIMEOUT": 0.2},
-    warp: {"MANAGER_LOCK_TIMEOUT": 0.2},
-}
 # ExecStop вызывает финальный замер трафика, пока сценарий держит manager.lock.
 EXEC_STOP_TIMEOUT = 20
 
@@ -84,7 +80,7 @@ def make_routing_sandbox(root: Path) -> None:
     config = json.loads((root / "config.json").read_text())
     for name in ("main", "backup"):
         tag = cascade_config.cascade_tag(name)
-        set_cascade.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
+        cascade_routing.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
     env_values = {"SERVER_ADDR": "vpn.example.com"}
     bypass_config.upsert_bypass_outbound(config, outbound_links.parse_vless_outbound(VLESS_LINK, "bypass-ru")[0])
     bypass_config.ensure_geoip_domain_strategy(config, env_values)
@@ -203,7 +199,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
             return real_save_connection(*args)
 
         enter(mock.patch.object(client_repository, "save_connection", side_effect=save_connection))
-        yield
+        yield box
 
 
 def stored_config(root: Path) -> dict:
@@ -598,49 +594,43 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
 
 
 class RoutingBusyLockTests(RoutingLockTestCase):
-    def run_main(self, module, args: list) -> tuple:
-        stderr = StringIO()
-        with routing_patches(self.root), \
-            mock.patch.multiple(module, **LOCK_TIMEOUTS[module]), \
-            mock.patch("os.geteuid", return_value=0), \
-            mock.patch.object(sys, "argv", [module.__name__, *args]), \
-            mock.patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False, readline=lambda: VLESS_LINK + "\n")), \
-            client_lock_tests.foreign_lock_holder(self.lock_path, HOLDER), \
-            redirect_stdout(StringIO()), \
-            redirect_stderr(stderr):
+    def run_main(self, command, args: list) -> tuple:
+        acquire = core_locks.acquire_flock
+        with routing_patches(self.root) as box, \
+            mock.patch.object(core_locks, "acquire_flock", side_effect=lambda fd, _timeout: acquire(fd, 0.2)), \
+            client_lock_tests.foreign_lock_holder(self.lock_path, HOLDER):
             started = time.monotonic()
-            with self.assertRaises(SystemExit) as raised:
-                module.main()
+            result = box.run_cli(command, *args, stdin=VLESS_LINK + "\n")
             elapsed = time.monotonic() - started
-        return raised.exception.code, stderr.getvalue().splitlines(), elapsed
+        return result.exit_code, result.stderr.splitlines(), elapsed
 
     def test_busy_lock_stops_routing_writers_with_clear_error(self) -> None:
         commands = [
-            (set_cascade, ["add", "extra", "--country", "Германия"]),
-            (set_cascade, ["use", "backup"]),
-            (set_cascade, ["country", "main", "Германия"]),
-            (set_cascade, ["remove", "backup"]),
-            (set_cascade, ["--disable"]),
-            (set_cascade, ["test", "main"]),
-            (set_bypass, ["add", "nl", "--region", "NL"]),
-            (set_bypass, ["enable", "ru"]),
-            (set_bypass, ["region", "ru", "US"]),
-            (set_bypass, ["target", "ru", "ya.ru"]),
-            (set_bypass, ["disable", "ru"]),
-            (set_bypass, ["remove", "ru"]),
-            (set_bypass, ["test", "ru"]),
-            (warp, ["create"]),
-            (warp, ["enable"]),
-            (warp, ["disable"]),
-            (warp, ["verify-disabled"]),
-            (warp, ["remove"]),
-            (warp, ["test"]),
+            ("cascade", ["add", "extra", "--country", "Германия"]),
+            ("cascade", ["use", "backup"]),
+            ("cascade", ["country", "main", "Германия"]),
+            ("cascade", ["remove", "backup"]),
+            ("cascade", ["--disable"]),
+            ("cascade", ["test", "main"]),
+            ("bypass", ["add", "nl", "--region", "NL"]),
+            ("bypass", ["enable", "ru"]),
+            ("bypass", ["region", "ru", "US"]),
+            ("bypass", ["target", "ru", "ya.ru"]),
+            ("bypass", ["disable", "ru"]),
+            ("bypass", ["remove", "ru"]),
+            ("bypass", ["test", "ru"]),
+            ("warp", ["create"]),
+            ("warp", ["enable"]),
+            ("warp", ["disable"]),
+            ("warp", ["verify-disabled"]),
+            ("warp", ["remove"]),
+            ("warp", ["test"]),
         ]
         before = self.snapshot()
 
-        for module, args in commands:
-            with self.subTest(f"{module.__name__.rsplit('.', 1)[-1]} {' '.join(args)}"):
-                code, stderr_lines, elapsed = self.run_main(module, args)
+        for command, args in commands:
+            with self.subTest(f"{command} {' '.join(args)}"):
+                code, stderr_lines, elapsed = self.run_main(command, args)
 
                 self.assertLess(elapsed, 5)
                 self.assertEqual(code, 1)
@@ -683,7 +673,7 @@ class RoutingBusyLockTests(RoutingLockTestCase):
             client_lock_tests.foreign_lock_holder(self.lock_path, HOLDER), \
             mock.patch.object(fcntl, "flock", side_effect=AssertionError("Чтение попыталось взять flock")) as lock, \
             redirect_stderr(stderr):
-            rows = set_cascade.cascade_rows(set_cascade.load_config())
+            rows = set_cascade.cascade_rows(cascade_routing.load_config())
 
         lock.assert_not_called()
         save_db.assert_not_called()
@@ -739,12 +729,12 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
 
     def test_routing_writes_happen_under_lock(self) -> None:
         checks = {
-            "set_cascade.py": ({"apply_config", "save_client_db_optional", "test_cascade"}, ()),
-            "set_bypass.py": (
+            "routing/cascade.py": ({"apply_config", "apply_route_config", "probe_config", "save_db"}, ("_restore_route_records",)),
+            "commands/set_bypass.py": (
                 {"apply_config", "save_route", "write_server_env_values", "test_bypass", "set_enabled", "delete_route"},
                 ("save_route",),
             ),
-            "warp.py": (
+            "commands/warp.py": (
                 {
                     "apply_config",
                     "save_client_db_optional",
@@ -759,7 +749,7 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
         }
         for name, (calls, skip_functions) in checks.items():
             with self.subTest(name):
-                self.assertEqual(unlocked_calls(PACKAGE_DIR / "commands" / name, calls, skip_functions), [])
+                self.assertEqual(unlocked_calls(PACKAGE_DIR / name, calls, skip_functions), [])
 
 
 if __name__ == "__main__":

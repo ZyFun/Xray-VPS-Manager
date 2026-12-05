@@ -10,7 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from xray_vps_manager.commands import backup, menu_reality_actions, set_cascade, update, warp
+from xray_vps_manager.routing import cascade as cascade_routing
+from xray_vps_manager.commands import backup, menu_reality_actions, update, warp
 from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError
 from xray_vps_manager.xray import config as xray_config
@@ -524,7 +525,7 @@ class ApplyConfigRollbackTests(unittest.TestCase):
         with self.rollback_sandbox(systemctl, FakeClock()):
             original = self.config_path.read_bytes()
             with self.assertRaises(ApplyConfigError) as caught:
-                set_cascade.apply_config(valid_config_with_port(2443), config_with_port(9443))
+                cascade_routing.apply_route_config(valid_config_with_port(2443))
             self.assertTrue(caught.exception.restored)
             self.assertIn("ActiveState=failed", caught.exception.detail)
             self.assertEqual(self.config_path.read_bytes(), original)

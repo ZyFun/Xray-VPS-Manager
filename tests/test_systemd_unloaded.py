@@ -7,12 +7,12 @@ import subprocess
 import unittest
 from unittest import mock
 
+from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.core import process, systemd
 from tests.test_restart_verification import FakeClock, FakeSocket, completed, config_with_port, show_output
 from tests.support.sandbox import Sandbox
 from tests.test_restart_verification import valid_config_with_port
 from xray_vps_manager.core.errors import ApplyConfigError
-from xray_vps_manager.commands import set_cascade
 
 
 class UnloadedSystemctl:
@@ -222,7 +222,7 @@ class UnloadedRestartTests(unittest.TestCase):
             box.processes.script({(str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".json.tmp"))):
                                   box.processes.ok()})
             with self.assertRaises(ApplyConfigError) as caught:
-                set_cascade.apply_config(valid_config_with_port(2443), before)
+                cascade_routing.apply_route_config(valid_config_with_port(2443))
             self.assertEqual(json.loads(box.paths.config.read_text()), before)
             self.assertTrue(caught.exception.restored)
         self.assertEqual([cmd[1] for cmd in ctl.commands].count("restart"), 3)

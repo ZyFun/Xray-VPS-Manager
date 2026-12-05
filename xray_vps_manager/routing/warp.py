@@ -11,10 +11,12 @@ import time
 from xray_vps_manager.core import process
 from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, ManagerError
 from xray_vps_manager.routing.cascade import apply_route_config
+from xray_vps_manager.routing.route_test import curl_probe
 from xray_vps_manager.xray.apply import ApplyResult, apply_config_after_probe
 from xray_vps_manager.xray.config import ensure_api_rule_first
+from xray_vps_manager.xray.socks import SOCKS_HOST
 from xray_vps_manager.xray.warp import (
-    SOCKS_HOST, VERIFY_SOCKS_PORT, disabled_probe_config, endpoint_probe_config, endpoint_probe_ports,
+    VERIFY_SOCKS_PORT, disabled_probe_config, endpoint_probe_config, endpoint_probe_ports,
     outbound_at_endpoint, remove_endpoint_probe_artifacts,
 )
 
@@ -44,11 +46,7 @@ def ipv4_endpoint_candidates(value: str) -> list[str]:
 
 def _trace(port: int) -> tuple[str, str]:
     try:
-        result = process.run(
-            ["curl", "-4", "--proxy", f"socks5h://{SOCKS_HOST}:{port}", "--connect-timeout", "8",
-             "--max-time", "20", "-sS", "https://www.cloudflare.com/cdn-cgi/trace"],
-            timeout=25,
-        )
+        result = curl_probe(f"socks5h://{SOCKS_HOST}:{port}", "https://www.cloudflare.com/cdn-cgi/trace")
     except (TimeoutExpired, OSError) as error:
         return "", str(error)
     output = result.stdout.strip()

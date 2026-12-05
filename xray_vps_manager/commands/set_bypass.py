@@ -4,7 +4,6 @@ from __future__ import annotations
 from xray_vps_manager.routing import bypass as bypass_routing
 import copy
 import json
-import socket
 import subprocess
 import sys
 import time
@@ -13,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from xray_vps_manager.activity.constants import ACCESS_LOG_PATH
-from xray_vps_manager.routing.route_test import probe_config
+from xray_vps_manager.routing.route_test import add_forced_inbound, curl_probe, probe_config, wait_for_tcp
 from xray_vps_manager.routing.cascade import apply_route_config
 from xray_vps_manager.activity import parser as activity_parser
 from xray_vps_manager.core.errors import ManagerError
@@ -26,13 +25,13 @@ from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.telegram import bypass_notifications
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import config as xray_config
-from xray_vps_manager.xray import outbound_links
+from xray_vps_manager.xray import outbound_links, socks
+from xray_vps_manager.xray.socks import SOCKS_HOST as TEST_SOCKS_HOST
 
 from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 TEST_INBOUND_TAG = "bypass-test-socks"
 ROUTE_TEST_INBOUND_TAG = "bypass-route-test-socks"
-TEST_SOCKS_HOST = "127.0.0.1"
 TEST_SOCKS_PORT = 10809
 ROUTE_TEST_SOCKS_PORT = 18109
 FORCED_TEST_URLS = [
@@ -62,6 +61,10 @@ def die(message: str) -> None:
     _fail(message)
 
 
+def report_error(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
 def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -79,17 +82,6 @@ def write_server_env_values(values: dict[str, str]) -> None:
 
 def run(command: list[str]) -> None:
     subprocess.run(command, check=True)
-
-
-def run_capture(command: list[str], timeout: int = 20):
-    return subprocess.run(
-        command,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
 
 
 def apply_config(config, before=None, *, db=None, deletions=None):
@@ -748,21 +740,6 @@ def cmd_remove(args: list[str]) -> None:
     notify_config_event("removed", record)
 
 
-def wait_for_tcp(host: str, port: int, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    last_error = None
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError as exc:
-            last_error = exc
-            time.sleep(0.25)
-    if last_error:
-        print(f"ERROR: {host}:{port} did not open in time: {last_error}", file=sys.stderr)
-    return False
-
-
 def test_inbound_tags() -> set[str]:
     return {TEST_INBOUND_TAG, ROUTE_TEST_INBOUND_TAG}
 
@@ -796,40 +773,11 @@ def ensure_test_ports_available(config: dict) -> None:
         die(f"Temporary SOCKS port conflict: {', '.join(conflicts)}")
 
 
-def socks_test_inbound(tag: str, port: int) -> dict:
-    return {
-        "tag": tag,
-        "listen": TEST_SOCKS_HOST,
-        "port": port,
-        "protocol": "socks",
-        "settings": {
-            "auth": "noauth",
-            "udp": True,
-        },
-        "sniffing": {
-            "enabled": True,
-            "destOverride": ["http", "tls"],
-        },
-    }
-
-
 def add_test_inbounds(config: dict, outbound_tag: str) -> None:
     remove_test_artifacts(config)
     ensure_test_ports_available(config)
-    config.setdefault("inbounds", []).extend(
-        [
-            socks_test_inbound(TEST_INBOUND_TAG, TEST_SOCKS_PORT),
-            socks_test_inbound(ROUTE_TEST_INBOUND_TAG, ROUTE_TEST_SOCKS_PORT),
-        ]
-    )
-    bypass_config.routing_rules(config).insert(
-        0,
-        {
-            "type": "field",
-            "inboundTag": [TEST_INBOUND_TAG],
-            "outboundTag": outbound_tag,
-        },
-    )
+    add_forced_inbound(config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, outbound_tag)
+    socks.add_inbound(config, ROUTE_TEST_INBOUND_TAG, ROUTE_TEST_SOCKS_PORT)
 
 
 def access_log_offset() -> int:
@@ -889,34 +837,12 @@ def active_region_for_tag(config: dict, routes: dict[str, dict], tag: str) -> st
     return ""
 
 
-def curl_probe(proxy: str, url: str, *, capture_body: bool = False):
-    command = [
-        "curl",
-        "-4",
-        "--proxy",
-        proxy,
-        "--noproxy",
-        "",
-        "--connect-timeout",
-        "8",
-        "--max-time",
-        "20",
-        "-k",
-        "-sS",
-    ]
-    if capture_body:
-        command.append(url)
-    else:
-        command.extend(["-o", "/dev/null", "-w", "%{http_code}", url])
-    return run_capture(command, timeout=25)
-
-
 def test_forced_bypass_outbound(tag: str) -> bool:
     proxy = f"socks5h://{TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}"
     print(f"Testing forced outbound through Xray bypass: {tag}")
     ok = False
     for url in FORCED_TEST_URLS:
-        result = curl_probe(proxy, url, capture_body=True)
+        result = curl_probe(proxy, url, bypass=True)
         output = result.stdout.strip()
         error = result.stderr.strip()
         if result.returncode == 0 and output:
@@ -945,7 +871,7 @@ def test_route_split(region: str, target_url: str) -> bool:
     results = []
     for label, url in (("TARGET", target_url), ("FOREIGN", DEFAULT_FOREIGN_ROUTE_TEST_URL)):
         offset = access_log_offset()
-        result = curl_probe(proxy, url)
+        result = curl_probe(proxy, url, bypass=True, capture_body=False)
         status = result.stdout.strip()
         error = result.stderr.strip()
         detail = status if result.returncode == 0 else error or status or f"curl exited with {result.returncode}"
@@ -981,10 +907,10 @@ def test_bypass(tag: str, region: str = "", test_target: str = "") -> None:
     add_test_inbounds(test_config, tag)
     with probe_config(test_config):
         print(f"Temporary SOCKS inbound: {TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}")
-        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT):
+        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT, report_error=report_error):
             die("Temporary SOCKS inbound did not become ready.")
         print(f"Temporary route-test SOCKS inbound: {TEST_SOCKS_HOST}:{ROUTE_TEST_SOCKS_PORT}")
-        if not wait_for_tcp(TEST_SOCKS_HOST, ROUTE_TEST_SOCKS_PORT):
+        if not wait_for_tcp(TEST_SOCKS_HOST, ROUTE_TEST_SOCKS_PORT, report_error=report_error):
             die("Temporary route-test SOCKS inbound did not become ready.")
         time.sleep(0.5)
         forced_ok = test_forced_bypass_outbound(tag)
