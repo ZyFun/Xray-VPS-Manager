@@ -544,6 +544,8 @@ state:
 -["alice", "trojan-tls", "00000000-0000-4000-8000-000000000002", "trojan", "none", "ws", 1, "2026-10-06T12:00:00Z", "{\"password\":\"X1fH-ZM9TBrKrmGsNmjQ8mT3OA94HhblZa_QFPiyCEs\",\"level\":0,\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=trojan-tls\",\"id\":\"00000000-0000-4000-8000-000000000002\",\"protocol\":\"trojan\"}", "{}", "{}"]
 @@ -7 +5,0 @@
 -["trojan-tls", "Renamed Trojan", 443, "trojan.example", "", "safari", "", "", "2026-10-06T12:00:00Z", "{\"protocol\":\"trojan\",\"security\":\"tls\",\"transport\":\"ws\",\"publicPort\":443,\"localPort\":18101,\"publicHost\":\"trojan.example\",\"caddy\":true,\"wsPath\":\"/updated\",\"tlsMinVersion\":\"tls1.2\",\"tlsMaxVersion\":\"tls1.2\"}"]
+@@ -15 +12,0 @@
+-["alice", "trojan-tls", "alice|created=2026-10-06T12:00:00Z|connection=trojan-tls", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -4,0 +5 @@

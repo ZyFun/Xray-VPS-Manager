@@ -162,8 +162,6 @@ def _retire_traffic(conn, before, mutation, owner):
         return False
     if mutation.apply:
         require_available_traffic_handoff(conn, owner)
-        if name in sqlite_traffic.get_pending_access(conn).get("legacy", {}):
-            raise ConflictError("Traffic sync is resolving legacy counters. Retry the operation after log catch-up.")
     stored = credentials.normalize_entry_credentials(entry)
     if mutation.deletions.clients:
         tags = stored.keys()
@@ -171,6 +169,11 @@ def _retire_traffic(conn, before, mutation, owner):
     else:
         tags = [tag for _, tag in mutation.deletions.credentials if tag in stored]
         target = mutation.result.target_connection_tag
+    if not sqlite_traffic.prepare_legacy_retirement(
+        conn, sqlite_traffic.get_pending_access(conn), name, None if mutation.deletions.clients else tags, entry,
+        check_samples=mutation.apply,
+    ):
+        raise ConflictError("Traffic sync is resolving legacy counters. Retry the operation after log catch-up.")
     retired = {tag: credentials.credential_email(name, entry, stored[tag]) for tag in tags}
     if not mutation.apply:
         if target and retired:
@@ -179,7 +182,7 @@ def _retire_traffic(conn, before, mutation, owner):
     return client_traffic_handoff.start(conn, owner=owner, name=name, retired=retired, target=target)
 
 
-def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, before_write=None):
+def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, initializes_traffic=False, before_write=None):
     parser_guard = activity_lock(purpose=purpose) if removes_client else nullcontext()
     with manager_lock(purpose=purpose), parser_guard, ExitStack() as undo_resources:
         config = load_working_config()
@@ -189,6 +192,7 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, bef
         applied = None
         owner = current_manager_operation() if retires_traffic else ""
         handoff_started = False
+        reserved_legacy = False
         settling = False
         reactivation = None
         safe_config_installed = False
@@ -198,17 +202,19 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, bef
             applied = result
 
         def settle_traffic_and_db(*, restore=False):
-            guard = traffic_lock(purpose=purpose) if handoff_started else nullcontext()
+            guard = traffic_lock(purpose=purpose) if handoff_started or initializes_traffic else nullcontext()
             with guard, database.report_errors(), database.write_session() as conn:
                 if restore:
                     undo.restore(conn)
+                    if reserved_legacy:
+                        sqlite_traffic.discard_unused_candidates(conn, mutation.result.name)
                 if handoff_started:
                     client_traffic_handoff.finish(conn, owner=owner, restore_credentials=restore)
                 if reactivation is not None and (not restore or reactivation.pending != reactivation.previous):
                     client_policy_recovery.save(conn, reactivation.previous if restore else {})
 
         try:
-            writer_guard = traffic_lock(purpose=purpose) if retires_traffic else nullcontext()
+            writer_guard = traffic_lock(purpose=purpose) if retires_traffic or initializes_traffic else nullcontext()
             try:
                 with writer_guard, database.report_errors(), database.write_session() as conn:
                     with database.report_errors(message="SQLite clients cannot be read"):
@@ -232,6 +238,19 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, bef
                         conn, db, previous, undo_resources=undo_resources, deletions=mutation.deletions,
                         prepare_undo=mutation.apply or reactivation is not None,
                     )
+                    if initializes_traffic:
+                        result = mutation.result
+                        old = previous["clients"].get(result.name)
+                        if old and not retires_traffic:
+                            reserved_legacy = sqlite_traffic.preserve_legacy_candidates(
+                                conn, result.name, {
+                                    tag: credentials.credential_email(result.name, old, item)
+                                    for tag, item in credentials.normalize_entry_credentials(old).items()
+                                },
+                            )
+                        tag = result.target_connection_tag if retires_traffic else result.connection_tag
+                        email = result.entry["credentials"][tag]["client"]["email"]
+                        sqlite_traffic.initialize_credential_counters(conn, result.name, tag, email)
                     if reactivation is not None and reactivation.pending != reactivation.previous:
                         client_policy_recovery.save(conn, reactivation.pending)
                     committed = repository.load_db_from_sqlite(conn)
@@ -302,13 +321,16 @@ def add_client(name, access_days=None, *, connection_tag=None, protocol="", paym
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
 
-    def mutate(config, db, _conn):
+    def mutate(config, db, conn):
         if expected_existing is not None and crud.client_exists(config, db, name) != expected_existing:
             raise ConflictError(f"Client {name} was added or removed by another operation. Run the command again.")
         tag = crud.prepare_add_client(config, db, name, connection_tag, protocol=protocol)
+        if any(item.get("legacy_waiting") and item["name"] == name
+               for item in client_traffic_handoff.entries_for_operation(client_traffic_handoff.load(conn))):
+            raise ConflictError("Traffic sync is recovering legacy counters. Retry the operation after log catch-up.")
         return _Mutation(crud.add_client(config, db, name, access_days, tag, payment_type))
 
-    return _change("add", mutate)
+    return _change("add", mutate, initializes_traffic=True)
 
 
 def remove_client(name):
@@ -360,7 +382,7 @@ def move_client(name, target_connection_identifier):
         deletions = repository.Deletions(credentials=((name, result.source_connection_tag),))
         return _Mutation(result, deletions, apply=result.config_changed)
 
-    return _change("move-connection", mutate, retires_traffic=True)
+    return _change("move-connection", mutate, retires_traffic=True, initializes_traffic=True)
 
 
 def _update_access(purpose, name, update_entry, limit_status):

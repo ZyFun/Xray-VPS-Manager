@@ -160,24 +160,6 @@ def _merge_totals(entry, delta):
             entry[key] = delta[key]
 
 
-def _legacy_baseline(conn, name, delta):
-    entry = dict(delta["legacy_baseline"])
-    history = traffic.history_for_client(conn, name)
-    # История клиента после ExecStop включает дельты всех его ключей.
-    # Возвращаем исходные бакеты, затем откат добавит только дельты этого ключа.
-    for day, recorded in delta.get("aggregate_history_changes", {}).items():
-        hours = history.get(day, {})
-        for hour, (incoming, outgoing) in recorded.items():
-            if hour in hours:
-                bucket = hours[hour]
-                bucket["incoming"] -= incoming
-                bucket["outgoing"] -= outgoing
-                if not bucket["incoming"] and not bucket["outgoing"]:
-                    del hours[hour]
-    entry["history"] = history
-    return entry
-
-
 def _restore(conn, handoff):
     name = handoff["name"]
     credentials = handoff["credentials"]
@@ -201,7 +183,7 @@ def _restore(conn, handoff):
             entry = traffic.get_credential_traffic_totals(conn, name, tag)
             seeded = not entry and delta.get("seeded")
             if seeded and "legacy_baseline" in delta:
-                entry = _legacy_baseline(conn, name, delta)
+                entry = traffic.legacy_baseline(delta, traffic.history_for_client(conn, name))
             elif seeded:
                 entry = traffic.get_traffic_entry(conn, name)
                 copy_move_history = not removed  # Дельта оставшегося клиента уже записана в общий итог.

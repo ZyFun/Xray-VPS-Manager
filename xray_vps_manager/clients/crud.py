@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 from typing import Callable
+from uuid import uuid4
 
 from xray_vps_manager.clients import access
 from xray_vps_manager.clients import credentials as client_credentials
@@ -180,9 +181,13 @@ def prepare_add_client(
         credentials = client_credentials.normalize_entry_credentials(entry)
         if selected_tag in credentials:
             raise ValueError(f"Client already has credential for connection: {selected_tag}")
-        _inbound, active_item = client_credentials.active_item_for_connection(config, name, selected_tag)
-        if active_item is not None:
-            raise ValueError(f"Client already has active credential for connection: {selected_tag}")
+        for tag, _, item in client_credentials.active_items_for_client(config, name):
+            if tag == selected_tag:
+                raise ValueError(f"Client already has active credential for connection: {selected_tag}")
+            if tag not in credentials:
+                raise StateError(f"Active credential missing from SQLite: {name} ({tag}). Run xray-client repair first.")
+            if item["email"] != client_credentials.credential_email(name, entry, credentials[tag]):
+                raise StateError(f"Credential email differs between config.json and SQLite: {name} ({tag}).")
     return selected_tag
 
 
@@ -588,7 +593,11 @@ def move_client_to_connection(
             )
         apply_client_transport(moved_client, target_transport)
     credential_id = stored_uuid or moved_uuid or str(entry.get("id") or "")
-    moved_client["email"] = email_for_client(name, moved_created, connection_tag=target_tag)
+    target_email = email_for_client(name, moved_created, connection_tag=target_tag)
+    if target_email in (moved_client.get("email"), client_credentials.credential_email(name, entry, credential)):
+        # Восстановленный ключ мог уже пользоваться целевым именем в Stats API.
+        target_email += f"|move={uuid4().hex}"
+    moved_client["email"] = target_email
     if enabled:
         set_clients(source_inbound, [
             item for item in clients(source_inbound) if client_name(item) != name

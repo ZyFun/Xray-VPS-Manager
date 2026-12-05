@@ -91,7 +91,7 @@ def _retire_connection_traffic(conn, config, previous, result, owner):
 
     retained = emails(result.detached_client_names)
     removed = emails(result.removed_client_names)
-    legacy_owners = _connection_removal_legacy_owners(conn, previous, retained, removed)
+    legacy_owners = _connection_removal_legacy_owners(conn, previous, retained, removed, result.tag)
     prefer_retired_without_events = set()
     if retained:
         active_names = set()
@@ -116,10 +116,12 @@ def _retire_connection_traffic(conn, config, previous, result, owner):
     )
 
 
-def _connection_removal_legacy_owners(conn, previous, retained, removed):
-    pending = sqlite_traffic.get_pending_access(conn).get("legacy", {})
-    if pending.keys() & (retained.keys() | removed.keys()):
-        raise ConflictError("Traffic sync is resolving legacy counters. Retry connection removal after log catch-up.")
+def _connection_removal_legacy_owners(conn, previous, retained, removed, tag):
+    pending = sqlite_traffic.get_pending_access(conn)
+    for name in retained.keys() | removed.keys():
+        retired_tags = (tag,) if name in retained else None
+        if not sqlite_traffic.prepare_legacy_retirement(conn, pending, name, retired_tags, previous["clients"][name]):
+            raise ConflictError("Traffic sync is resolving legacy counters. Retry connection removal after log catch-up.")
     candidates = {}
     for name in retained:
         if sqlite_traffic.has_credential_traffic_totals(conn, name) or not sqlite_traffic.get_traffic_totals(conn, name):

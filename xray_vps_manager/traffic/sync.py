@@ -4,6 +4,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, tzinfo
 from pathlib import Path
@@ -20,7 +21,7 @@ from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.locks import DEFAULT_TIMEOUT, traffic_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db.repositories.client_traffic_handoff import DB_FIELD, entries_for_operation
-from xray_vps_manager.db.repositories.traffic import access_owner, matches_access_owner, online_observations
+from xray_vps_manager.db.repositories.traffic import access_owner, legacy_baseline, matches_access_owner, online_observations
 from xray_vps_manager.traffic import consistency as traffic_consistency
 from xray_vps_manager.traffic import history as traffic_history
 from xray_vps_manager.traffic import repository as traffic_repository
@@ -88,7 +89,7 @@ def managed_inbounds(config):
     ]
 
 
-def known_credentials(db_path: Path, *, client_owners: dict | None = None):
+def known_credentials(db_path: Path, *, client_owners: dict | None = None, client_entries: dict | None = None):
     credentials = {}
     try:
         config = xray_config.load_config(paths().config)
@@ -111,8 +112,9 @@ def known_credentials(db_path: Path, *, client_owners: dict | None = None):
                 continue
             credentials[(split_email(email)[0], tag)] = email
 
-    db = client_repository.load_db_sql(db_path=db_path)
-    for name, entry in client_repository.db_clients(db).items():
+    if client_entries is None:
+        client_entries = client_repository.db_clients(client_repository.load_db_sql(db_path=db_path))
+    for name, entry in client_entries.items():
         if client_owners is not None:
             client_owners[name] = access_owner(name, entry)
         entry_credentials = client_credentials.sorted_credentials(entry)
@@ -305,7 +307,7 @@ def sync_access_log(
         else:
             name, connection_tag = match_key
             if legacy_event is not None:
-                legacy_event(name, batch, position)
+                legacy_event(match_key, batch, position)
             if claim_legacy_seed is not None:
                 claim_legacy_seed(match_key)
             if retired and match_key in retired:
@@ -483,10 +485,15 @@ def sync_retired_credentials(retired, runtime, bucket_time, stamp, access_seen, 
     return changed
 
 
-def record_legacy_aggregate_history(retired, history_changes):
-    legacy = {name: entry for (name, _), entry in retired.items() if "legacy_baseline" in entry}
+def record_legacy_aggregate_history(legacy, history_changes):
     if not legacy:
         return
+    cutoff = history_changes.cutoff.isoformat()
+    for seed in legacy.values():
+        recorded = seed.get("aggregate_history_changes", {})
+        for day in tuple(recorded):
+            if day < cutoff:
+                del recorded[day]
     for (name, day, hour), (incoming, outgoing) in history_changes.clients.items():
         if name in legacy:
             history = legacy[name].setdefault("aggregate_history_changes", {})
@@ -514,7 +521,8 @@ def resolve_held_aliases(aliases, access, window, stamp):
 
 def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> bool:
     client_owners = {}
-    credentials = known_credentials(db_path, client_owners=client_owners)
+    client_entries = client_repository.db_clients(client_repository.load_db_sql(db_path=db_path))
+    credentials = known_credentials(db_path, client_owners=client_owners, client_entries=client_entries)
     db = None
     runtime = {}
     if not credentials:
@@ -553,6 +561,10 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     for key in retired:
         credentials.pop(key, None)
     new_credential = next(((client["name"], client["target"]) for client in retiring_clients if client.get("target")), None)
+    if new_credential in credentials and any(entry["email"] == credentials[new_credential] for entry in retired.values()):
+        # У восстановленного подключения имя счётчика может совпасть с целевым.
+        # До окончания переноса его замер принадлежит старому процессу Xray.
+        del credentials[new_credential]
     skip_aggregate_seed = {
         client["name"] for client in retiring_clients
         if client.get("retired_baseline") or (
@@ -573,6 +585,15 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     entries = db.setdefault("clients", {})
     credential_entries = db.setdefault("credentials", {})
     pending_access = db.get("pendingAccess", {})
+    before_add = pending_access.get("legacyBeforeAdd", {})
+    skip_aggregate_seed.update(before_add)
+    # Прежний владелец наследует исправленную историю по времени старого замера.
+    # Держим восстановленные байты отдельно от прироста новых ключей.
+    old_history_changes = traffic_history.HistoryChanges(history_cutoff)
+    repaired = traffic_consistency.repair_retained_history_gaps(
+        {"clients": {name: entries[name] for name in before_add if name in entries}},
+        client_entries, history_cutoff, bucket_time, old_history_changes,
+    )
     legacy_samples = pending_access.get("legacy", {})
     legacy_horizons = pending_access.get("legacyHorizons", {})
     online_samples = {
@@ -606,17 +627,31 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     unresolved_legacy = {
         name for name, count in credential_counts.items() if count > 1 and name in entries and not credential_entries.get(name)
     } - pending_legacy_seed.keys()
+    unresolved_legacy.update(before_add)
+
+    def eligible_for_legacy(name, tag):
+        return name not in before_add or tag in before_add[name]["candidates"]
+
     default_credentials = {}
     for (name, tag), email in credentials.items():
-        if name in unresolved_legacy or name in pending_legacy_seed:
+        if (name in unresolved_legacy or name in pending_legacy_seed) and eligible_for_legacy(name, tag):
             default_credentials.setdefault(name, (tag, email))
     # Отключение меняет порядок credentials в конфиге, пока журнал дочитывается.
     for name, (tag, email) in pending_access.get("legacyDefaults", {}).items():
-        if name in default_credentials and credentials.get((name, tag)) == email:
+        if name in default_credentials and credentials.get((name, tag)) == email and eligible_for_legacy(name, tag):
             default_credentials[name] = (tag, email)
 
     def claim_legacy_seed(key):
-        name, _ = key
+        name, tag = key
+        if name in before_add and eligible_for_legacy(name, tag):
+            # Общий итог уже включает первые байты новых ключей. Старому
+            # владельцу достаются только его прежние счётчики и бакеты.
+            seed = before_add.pop(name)
+            unresolved_legacy.discard(name)
+            entry = legacy_baseline(seed, deepcopy(entries[name].get("history", {})))
+            entry["email"] = credentials[key]
+            credential_entries.setdefault(name, {})[tag] = entry
+
         if name not in pending_legacy_seed:
             return
         del pending_legacy_seed[name]
@@ -640,7 +675,10 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
             claim_legacy_seed((name, tag))
             ensure_credential_entry(db, name, tag, email)
 
-    def seed_legacy_before_later_event(name, batch, position):
+    def seed_legacy_before_later_event(key, batch, position):
+        name, tag = key
+        if not eligible_for_legacy(name, tag):
+            return
         # Учитываем для выбора legacy-владельца только журнал до границы
         # первого сохранённого замера. Остальные события уточняют онлайн.
         if name in legacy_horizons and position > batch.previous_order(legacy_horizons[name]):
@@ -665,6 +703,10 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
                 claim_legacy_seed(key)
                 ensure_credential_entry(db, *key, available[key])
 
+    for name, seed in tuple(before_add.items()):
+        if len(seed["candidates"]) == 1:
+            claim_default_legacy(name)
+
     if not orphan_handoff and any(client.get("legacy_waiting") for client in retiring_clients):
         # При компенсации во время рестарта сохраняем следующий замер, пока
         # исходные credentials ещё не восстановлены в SQLite.
@@ -686,11 +728,13 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     reached_legacy = {name for name, horizon in legacy_horizons.items() if access.reached(horizon, previous=True)}
     if not access.more:
         reached_legacy.update(legacy_samples)
+        reached_legacy.update(before_add)
     for name in reached_legacy:
         claim_default_legacy(name)
     if access.more:
         waiting_handoff = pending_legacy_seed.keys()
         deferred = (unresolved_legacy - reached_legacy - {name for name, _ in access_seen}) | waiting_handoff
+        deferred.update(before_add)
     else:
         waiting_handoff = set()
         deferred = set()
@@ -706,7 +750,7 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     cutoff_text = history_cutoff.isoformat()
 
     for (name, connection_tag), email in credentials.items():
-        if name in deferred:
+        if name in deferred and eligible_for_legacy(name, connection_tag):
             stage_legacy_sample(next_legacy.setdefault(name, {}), connection_tag, runtime, email,
                                 bucket_time, stamp, cutoff_text, window, access)
             continue
@@ -736,18 +780,20 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         if traffic_changed:
             credential_entry["updated"] = stamp
             entry["updated"] = stamp
-        entry["last"] = {
-            "uplink": sum(
-                int(item.get("last", {}).get("uplink", 0) or 0)
-                for item in db.get("credentials", {}).get(name, {}).values()
-                if isinstance(item, dict)
-            ),
-            "downlink": sum(
-                int(item.get("last", {}).get("downlink", 0) or 0)
-                for item in db.get("credentials", {}).get(name, {}).values()
-                if isinstance(item, dict)
-            ),
-        }
+        # До выбора владельца оставляем прежнюю общую базу.
+        if name not in before_add:
+            entry["last"] = {
+                "uplink": sum(
+                    int(item.get("last", {}).get("uplink", 0) or 0)
+                    for item in db.get("credentials", {}).get(name, {}).values()
+                    if isinstance(item, dict)
+                ),
+                "downlink": sum(
+                    int(item.get("last", {}).get("downlink", 0) or 0)
+                    for item in db.get("credentials", {}).get(name, {}).values()
+                    if isinstance(item, dict)
+                ),
+            }
         normalize_future_last_online(credential_entry, stamp)
         normalize_future_last_online(entry, stamp)
 
@@ -822,23 +868,19 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         resolve_online(owner, aggregate, aggregate, email, access, online_samples[email], next_online,
                        sampled="", window=window, stamp=stamp)
     prune_history(db, bucket_time)
-    try:
-        client_db = client_repository.load_db_sql(db_path=db_path)
-    except Exception as exc:
-        progress(f"Traffic history repair skipped: {exc}")
-    else:
-        repaired = traffic_consistency.repair_retained_history_gaps(
-            db,
-            client_repository.db_clients(client_db),
-            history_cutoff,
-            bucket_time,
-            history_changes,
-        )
-        if repaired:
-            progress(f"Repaired retained traffic history gaps for clients: {', '.join(gap.name for gap in repaired)}")
-    record_legacy_aggregate_history(retired, history_changes)
+    record_legacy_aggregate_history(before_add, history_changes)
+    for bucket, amounts in old_history_changes.clients.items():
+        traffic_history.add_bucket_delta(history_changes.clients, bucket, *amounts)
+    repaired.extend(traffic_consistency.repair_retained_history_gaps(
+        db, client_entries, history_cutoff, bucket_time, history_changes,
+    ))
+    if repaired:
+        progress(f"Repaired retained traffic history gaps for clients: {', '.join(gap.name for gap in repaired)}")
+    legacy = {name: entry for (name, _), entry in retired.items() if "legacy_baseline" in entry}
+    record_legacy_aggregate_history(legacy, history_changes)
     db["updated"] = stamp
-    if new_credential is not None:
+    if new_credential is not None and new_credential not in previous_totals:
+        # Незавершённый перенос из прежней версии ещё не создал базу целевого ключа.
         name, tag = new_credential
         db["credentials"].get(name, {}).pop(tag, None)
     totals = traffic_repository.TrafficTotals.from_snapshot(db)
@@ -848,7 +890,8 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         progress("Traffic sync skipped: Xray stop deadline exceeded.")
         return False
     next_pending = {key: value for key, value in (
-        ("legacy", next_legacy), ("online", next_online), ("retiredAccess", next_retired_access),
+        ("legacyBeforeAdd", before_add), ("legacy", next_legacy),
+        ("online", next_online), ("retiredAccess", next_retired_access),
     ) if value}
     if access.more:
         next_watermark = access.batch.horizon if access.batch else watermark

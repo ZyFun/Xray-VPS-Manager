@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -30,6 +31,43 @@ class ClientCommandReadTests(unittest.TestCase):
         result = box.run_cli("client", *args)
         self.assertEqual(result.exit_code, code, result.stderr)
         return result
+
+    def test_list_uses_live_stats_for_a_new_key_when_presync_fails(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            self.run_client(box, "add", "bob", "0")
+            email = repository.load_db()["clients"]["bob"]["client"]["email"]
+            counter = f"user>>>{email}>>>traffic>>>downlink"
+            query = (box.paths.xray_bin, "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+            sync = box.paths.sbin_dir / "xray-traffic-sync"
+            sync.parent.mkdir(parents=True, exist_ok=True)
+            sync.touch()
+            failed = box.processes.result(1, stderr="unavailable")
+            box.processes.script({(sync, "--quiet"): failed})
+
+            def rows(response):
+                box.processes.script({query: response})
+                output = self.run_client(box, "list").stdout
+                return [line for line in output.splitlines() if line.startswith("| bob ")]
+
+            def sample(value):
+                return box.processes.ok(json.dumps({"stat": [{"name": counter, "value": str(value)}]}))
+
+            tables = ("traffic_totals", "credential_traffic_totals", "traffic_history", "credential_traffic_history")
+            before = box.db_rows(*tables)
+            for response in (sample(2097152), box.processes.ok(f'name: "{counter}" value: 2097152')):
+                client, key = rows(response)
+                self.assertIn("2.00MB", client)
+                self.assertIn("2.00MB", key)
+            _, key = rows(failed)
+            self.assertIn("0.00KB", key)
+            self.assertEqual(box.db_rows(*tables), before)
+
+            box.processes.script({query: sample(2097152)})
+            self.assertEqual(box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+            client, key = rows(sample(1024))
+            self.assertIn("2.00MB", client)
+            self.assertIn("2.00MB", key)
 
     def add_trojan(self, box, *options):
         script_processes(box)
@@ -159,10 +197,8 @@ class ClientCommandReadTests(unittest.TestCase):
             self.add_trojan(box, "--no-caddy")
             self.run_client(box, "add", "alice", "--connection", "trojan-tls")
             with database.write_session() as conn:
-                conn.executemany(
-                    "INSERT INTO credential_traffic_totals(client_name,connection_tag)"
-                    " VALUES ('alice',?)",
-                    [("vless-reality",), ("trojan-tls",)],
+                conn.execute(
+                    "INSERT INTO credential_traffic_totals(client_name,connection_tag) VALUES ('alice','vless-reality')"
                 )
                 conn.execute("INSERT INTO traffic_totals(client_name) VALUES ('alice')")
                 conn.executemany(

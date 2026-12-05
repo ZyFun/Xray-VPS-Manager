@@ -137,6 +137,8 @@ state:
 +["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-07T00:00:00+03:00", 1, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
 @@ -4,0 +6 @@
 +["bob", "vless-reality", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
+@@ -12,0 +15 @@
++["bob", "vless-reality", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -1,0 +2 @@
