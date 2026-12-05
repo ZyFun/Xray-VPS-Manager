@@ -7,9 +7,10 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
+from tests.test_traffic_sync_history import statsquery_output
 from xray_vps_manager import runner
 from xray_vps_manager.db import database, schema
-from xray_vps_manager.db.repositories import clients, connections, settings
+from xray_vps_manager.db.repositories import clients, connections, settings, traffic
 
 
 def install_environment(protocol, transport, client_name="first"):
@@ -265,6 +266,7 @@ class SQLiteCommandTests(unittest.TestCase):
                         with database.session() as conn:
                             self.assertEqual(connections.list_connections(conn), {})
                             self.assertEqual(clients.list_clients(conn), {})
+                            self.assertEqual(traffic.credential_traffic_keys(conn), set())
                             self.assertNotIn("jsonImport.completed", settings.list_metadata(conn))
                     result = box.run_cli("sqlite", "init", "--from-install")
                 self.assertEqual((result.exit_code, result.stderr), (0, ""))
@@ -275,6 +277,15 @@ class SQLiteCommandTests(unittest.TestCase):
                 expected = {inbound["tag"] for inbound in config["inbounds"] if inbound["tag"] != "api"}
                 self.assertEqual(set(stored), expected)
                 self.assertEqual(set(credentials), expected)
+                command = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+                counters = {item["client"]["email"]: (101, 303) for item in credentials.values()}
+                box.processes.script({command: box.processes.ok(statsquery_output(counters))})
+                synced = box.run_cli("traffic-sync", "--quiet")
+                self.assertEqual((synced.exit_code, synced.stderr), (0, ""))
+                with database.session() as conn:
+                    self.assertEqual(traffic.get_traffic_totals(conn, name)["outgoing"], 303 * len(credentials))
+                    for tag in expected:
+                        self.assertEqual(traffic.get_credential_traffic_totals(conn, name, tag)["incoming"], 101)
                 for inbound in box.config()["inbounds"]:
                     tag = inbound["tag"]
                     if tag not in expected:

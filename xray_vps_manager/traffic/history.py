@@ -9,8 +9,8 @@ from datetime import date, datetime
 from typing import Callable
 
 from xray_vps_manager.core.clock import iter_dates
+from xray_vps_manager.db.traffic_snapshot import HISTORY_RETENTION_MONTHS, traffic_bucket_totals
 
-HISTORY_RETENTION_MONTHS = 6
 TrafficFormatter = Callable[[int], str]
 
 
@@ -98,12 +98,6 @@ def month_bounds(month_key: str, today: date | None = None) -> tuple[date, date]
     if today and start <= today <= end:
         end = today
     return start, end
-
-
-def traffic_bucket_totals(bucket: dict | None) -> tuple[int, int]:
-    if not isinstance(bucket, dict):
-        return 0, 0
-    return int(bucket.get("incoming", 0) or 0), int(bucket.get("outgoing", 0) or 0)
 
 
 def history_for_entry(entry: dict | None) -> dict:

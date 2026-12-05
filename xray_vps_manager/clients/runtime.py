@@ -43,7 +43,14 @@ def credential_traffic_for(
 ) -> tuple[int | None, int | None]:
     entry = credential_traffic_entry(traffic_db, row["name"], row["connection"])
     if entry:
-        return int(entry.get("incoming", 0)), int(entry.get("outgoing", 0))
+        saved = int(entry.get("incoming", 0)), int(entry.get("outgoing", 0))
+        initial_base = (
+            saved == (0, 0) and not entry.get("updated")
+            and entry.get("last") == {"uplink": 0, "downlink": 0}
+            and entry.get("email") == row["email"]
+        )
+        if not initial_base or stats is None:
+            return saved
     return runtime_traffic_for(stats, row["email"])
 
 

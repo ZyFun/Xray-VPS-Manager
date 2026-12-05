@@ -1,10 +1,12 @@
 """VIREI-130: порядок записи и компенсация клиентских операций через CLI."""
 
 from contextlib import closing, contextmanager
+from datetime import timedelta
 import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -16,8 +18,10 @@ from urllib.parse import parse_qs, urlsplit
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_client_characterization import ALICE_KEY, TABLES, add_reality, script_processes, write_config
+from tests.test_traffic_sync_history import statsquery_output
 from tests.test_client_manager_lock import XRAY_STOP_TIMEOUT_QUERY, lock_is_free
 from xray_vps_manager.clients import connections_service, credentials, repository, service
+from xray_vps_manager.commands import backup
 from xray_vps_manager.core import clock
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_policy_recovery, client_traffic_handoff
@@ -25,7 +29,8 @@ from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.telegram import subscriptions
-from xray_vps_manager.traffic import sync as traffic_sync
+from xray_vps_manager.traffic import limits as traffic_limits, sync as traffic_sync
+from xray_vps_manager.xray.email import email_metadata
 
 
 RELATED_TABLES = (
@@ -91,7 +96,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
         with database.write_session() as conn:
             conn.execute(
                 "INSERT INTO credential_traffic_totals(client_name,connection_tag,incoming_bytes) "
-                "VALUES ('alice',?,123)",
+                "VALUES ('alice',?,123) ON CONFLICT(client_name, connection_tag) DO UPDATE SET incoming_bytes=123",
                 (tag,),
             )
             conn.execute(
@@ -551,6 +556,290 @@ class ClientServiceCompensationTests(unittest.TestCase):
             ):
                 conn.execute(statement)
 
+    def sync_counters(self, counters, *options):
+        self.processes.script({self.stats_command: self.processes.ok(statsquery_output(counters))})
+        result = self.box.run_cli("traffic-sync", "--quiet", *options)
+        self.assertEqual((result.exit_code, result.stderr), (0, ""))
+
+    def test_first_samples_of_new_client_and_second_credential_reach_limits_once(self):
+        add_reality(self.cli)
+        self.cli("add", "bob", "0", "--connection", "vless-reality")
+        self.cli("add", "alice", "--connection", "vless-reality-2")
+        clients = repository.load_db()["clients"]
+        keys = {"alice": "vless-reality-2", "bob": "vless-reality"}
+        emails = {name: clients[name]["credentials"][tag]["client"]["email"] for name, tag in keys.items()}
+        service.set_limit("bob", "monthly", 150)
+        service.set_limit("alice", "daily", 150)
+
+        def check_sample(runtime, totals, *options):
+            self.sync_counters(dict.fromkeys(emails.values(), runtime), *options)
+            with database.session() as conn:
+                for name, tag in keys.items():
+                    client = sqlite_traffic.get_traffic_entry(conn, name)
+                    key = sqlite_traffic.get_credential_traffic_entry(conn, name, tag)
+                    for entry in (client, key):
+                        self.assertEqual((entry["incoming"], entry["outgoing"]), totals)
+                        self.assertEqual(entry["history"], {"2026-10-06": {
+                            "15": {"incoming": totals[0], "outgoing": totals[1]},
+                        }})
+                    limit = traffic_limits.traffic_limit_status(repository.get_client(conn, name), client)
+                    self.assertEqual((limit["usedBytes"], limit["exceeded"]), (sum(totals), True))
+
+        check_sample((60, 100), (60, 100))
+        check_sample((60, 100), (60, 100))
+        check_sample((80, 130), (80, 130), "--exec-stop")
+        check_sample((3, 7), (83, 137))
+        check_sample((3, 7), (83, 137))
+
+    def test_restore_database_with_running_xray_preserves_missing_and_known_baselines(self):
+        email = self.seed_active_traffic()
+        self.cli("add", "bob", "0")
+        bob, = self.query("SELECT email FROM clients WHERE name='bob'")[0]
+        with database.write_session() as conn:
+            # Старый архив: исходящий счётчик alice неизвестен, у bob нет строки итогов вообще.
+            conn.execute("UPDATE credential_traffic_totals SET last_runtime_downlink=NULL WHERE client_name='alice'")
+            conn.execute("DELETE FROM credential_traffic_totals WHERE client_name='bob'")
+        archive = self.box.root / "restore"
+        for member, source, required in backup.BACKUP_FILES:
+            if required:
+                target = archive / member
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(database.backup_database(source) if member == backup.MANAGER_DB_ARCNAME else source, target)
+
+        counters = {email: (115, 70), bob: (20, 90)}
+        self.sync_counters(counters)
+        traffic_tables = ("traffic_totals", "traffic_history", "credential_traffic_totals", "credential_traffic_history")
+        before = self.box.db_rows(*traffic_tables)
+        self.assertIn(str(self.box.paths.manager_db), backup.apply_restore(archive))
+        self.sync_counters(counters)
+        self.sync_counters(counters)
+        self.assertEqual(self.box.db_rows(*traffic_tables), before)
+        self.assertEqual(self.query(
+            "SELECT client_name,incoming_bytes,outgoing_bytes,last_runtime_uplink,last_runtime_downlink "
+            "FROM credential_traffic_totals ORDER BY client_name"
+        ), [("alice", 115, 0, 115, 70), ("bob", 0, 0, 20, 90)])
+
+    def test_add_with_primary_credential_only_in_legacy_client_fields(self):
+        add_reality(self.cli)
+        primary = self.seed_active_traffic()
+        with database.write_session() as conn:
+            conn.execute("DELETE FROM client_credentials WHERE client_name='alice'")
+        self.cli("add", "alice", "--connection", "vless-reality-2")
+        old = repository.load_db()["clients"]["alice"]["credentials"]
+        secondary = old["vless-reality-2"]["client"]["email"]
+        self.sync_counters({primary: (120, 0), secondary: (20, 5)})
+        self.assertEqual(self.query("PRAGMA foreign_key_check"), [])
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes,outgoing_bytes FROM credential_traffic_totals ORDER BY connection_tag"
+        ), [("vless-reality", 120, 0), ("vless-reality-2", 20, 5)])
+
+    def prepare_legacy_pair(self, *, missing_history=False):
+        add_reality(self.cli)
+        add_reality(self.cli, "Third", "8444")
+        self.cli("add", "alice", "--connection", "vless-reality-2")
+        primary = self.seed_active_traffic()
+        with database.write_session() as conn:
+            conn.execute("DELETE FROM credential_traffic_totals WHERE client_name='alice'")
+            conn.execute("DELETE FROM credential_traffic_history WHERE client_name='alice'")
+            if missing_history:
+                conn.execute("DELETE FROM traffic_history WHERE client_name='alice'")
+        items = repository.load_db()["clients"]["alice"]["credentials"]
+        return primary, items["vless-reality-2"]["client"]["email"]
+
+    def write_legacy_event(self, email, filler_lines=0):
+        event = f"2026/10/06 12:00:00 from tcp:192.0.2.1:5000 accepted tcp:example.com:443 [in -> out] email: {email}\n"
+        self.box.paths.access_log.write_bytes((b"x" * 63 + b"\n") * filler_lines + event.encode())
+
+    def test_legacy_owner_follows_first_event_after_add(self):
+        first, second = self.prepare_legacy_pair()
+        self.cli("add", "alice", "--connection", "vless-reality-3")
+        self.write_legacy_event(second)
+        self.sync_counters({first: (25, 0), second: (135, 0)}, "--exec-stop")
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_traffic_totals(conn, "alice")["incoming"], 135)
+            self.assertEqual(sqlite_traffic.get_credential_traffic_totals(conn, "alice", "vless-reality-2")["incoming"], 135)
+
+    def test_add_requires_repair_before_recording_incomplete_legacy_candidates(self):
+        first, second = self.prepare_legacy_pair()
+        with database.write_session() as conn:
+            conn.execute("DELETE FROM client_credentials WHERE client_name='alice' AND connection_tag='vless-reality-2'")
+        before = self.box.db_rows(*TABLES, "manager_metadata")
+        config = self.box.paths.config.read_bytes()
+        result = self.box.run_cli("client", "add", "alice", "--connection", "vless-reality-3")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("xray-client repair", result.stderr)
+        self.assertEqual(self.box.db_rows(*TABLES, "manager_metadata"), before)
+        self.assertEqual(self.box.paths.config.read_bytes(), config)
+
+        repair = self.box.run_cli("client", "repair", stdin="yes\n")
+        self.assertEqual(repair.exit_code, 0, repair.stderr)
+        self.cli("add", "alice", "--connection", "vless-reality-3")
+        self.write_legacy_event(second)
+        for _ in range(2):
+            self.sync_counters({first: (0, 0), second: (250, 0)})
+            self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(250,)])
+            self.assertEqual(self.query(
+                "SELECT incoming_bytes FROM credential_traffic_totals WHERE client_name='alice' AND connection_tag='vless-reality-2'"
+            ), [(250,)])
+
+    def test_add_rejects_a_conflicting_email_on_an_existing_connection(self):
+        self.prepare_legacy_pair()
+        config = json.loads(self.box.paths.config.read_text())
+        target = next(item for item in config["inbounds"] if item["tag"] == "vless-reality-2")
+        target["settings"]["clients"][0]["email"] = "alice|created=other"
+        self.box.paths.config.write_text(json.dumps(config))
+        before = self.box.db_rows(*TABLES, "manager_metadata")
+        result = self.box.run_cli("client", "add", "alice", "--connection", "vless-reality-3")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("email", result.stderr)
+        self.assertNotIn("alice|created=other", result.stderr)
+        self.assertEqual(self.box.db_rows(*TABLES, "manager_metadata"), before)
+
+    def test_remove_new_connection_before_first_sync_keeps_legacy_owner(self):
+        first, second = self.prepare_legacy_pair()
+        self.cli("add", "alice", "--connection", "vless-reality-3")
+        items = repository.load_db()["clients"]["alice"]["credentials"]
+        new = items["vless-reality-3"]["client"]["email"]
+        self.write_legacy_event(second)
+
+        def stop(*args, **kwargs):
+            self.sync_counters({first: (25, 0), second: (135, 0), new: (10, 3)}, "--exec-stop")
+            return self.processes.ok()
+
+        self.processes.script({STOP: stop})
+        self.cli("remove-connection", "vless-reality-3")
+        self.assertEqual(self.query("SELECT incoming_bytes,outgoing_bytes FROM traffic_totals"), [(145, 3)])
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes FROM credential_traffic_totals ORDER BY connection_tag"
+        ), [("vless-reality", 0), ("vless-reality-2", 135)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+    def test_rejected_add_leaves_legacy_owner_undecided(self):
+        first, second = self.prepare_legacy_pair()
+        before = self.box.db_rows(*TABLES, "manager_metadata")
+        self.processes.script({self.candidate_test: self.processes.result(1, stderr="fixture rejection")})
+        result = self.box.run_cli("client", "add", "alice", "--connection", "vless-reality-3")
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(self.box.db_rows(*TABLES, "manager_metadata"), before)
+        self.write_legacy_event(second)
+        self.sync_counters({first: (25, 0), second: (135, 0)})
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_credential_traffic_totals(conn, "alice", "vless-reality-2")["incoming"], 135)
+
+    def test_add_failure_keeps_first_sample_recorded_during_apply(self):
+        first, second = self.prepare_legacy_pair()
+        self.write_legacy_event(second)
+
+        def reject(*args, **kwargs):
+            self.assertTrue(lock_is_free(self.box.paths.traffic_lock))
+            self.sync_counters({first: (25, 0), second: (135, 0)}, "--exec-stop")
+            return self.processes.result(1, stderr="fixture rejection")
+
+        self.processes.script({self.candidate_test: reject})
+        result = self.box.run_cli("client", "add", "alice", "--connection", "vless-reality-3")
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes FROM credential_traffic_totals ORDER BY connection_tag"
+        ), [("vless-reality", 0), ("vless-reality-2", 135)])
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals"), [(135,)])
+        self.assertEqual(self.query("PRAGMA foreign_key_check"), [])
+
+    def test_legacy_owner_inherits_repaired_history_while_new_bytes_are_counted(self):
+        first, second = self.prepare_legacy_pair(missing_history=True)
+        self.cli("add", "alice", "--connection", "vless-reality-3")
+        items = repository.load_db()["clients"]["alice"]["credentials"]
+        new = items["vless-reality-3"]["client"]["email"]
+        self.write_legacy_event(second, filler_lines=8)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            for _ in range(5):
+                self.sync_counters({first: (25, 0), second: (135, 0), new: (10, 5)})
+        with database.session() as conn:
+            for tag, amounts in (("vless-reality-2", (135, 0)), ("vless-reality-3", (10, 5))):
+                entry = sqlite_traffic.get_credential_traffic_entry(conn, "alice", tag)
+                self.assertEqual((entry["incoming"], entry["outgoing"]), amounts)
+                self.assertEqual(entry["history"], {"2026-10-06": {"15": {"incoming": amounts[0], "outgoing": amounts[1]}}})
+
+    def prepare_previous_days_missing_history(self):
+        add_reality(self.cli)
+        old = self.seed_active_traffic()
+        with database.write_session() as conn:
+            conn.execute("DELETE FROM credential_traffic_totals WHERE client_name='alice'")
+            conn.execute("DELETE FROM credential_traffic_history WHERE client_name='alice'")
+            conn.execute("DELETE FROM traffic_history WHERE client_name='alice'")
+            conn.execute("UPDATE traffic_totals SET updated_at='2026-10-05T12:00:00Z' WHERE client_name='alice'")
+            conn.execute("UPDATE clients SET created_at='2026-10-01T12:00:00Z' WHERE name='alice'")
+        self.cli("add", "alice", "--connection", "vless-reality-2")
+        service.set_limit("alice", "daily", 100)
+        return old
+
+    def test_previous_days_missing_history_reaches_the_owner_before_new_traffic(self):
+        old = self.prepare_previous_days_missing_history()
+        self.write_legacy_event(old, filler_lines=12)
+        expected = {"2026-10-05": {"15": {"incoming": 100, "outgoing": 0}},
+                    "2026-10-06": {"15": {"incoming": 35, "outgoing": 0}}}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            for _ in range(5):
+                self.sync_counters({old: (135, 0)})
+                with database.session() as conn:
+                    client = sqlite_traffic.get_traffic_entry(conn, "alice")
+                    key = sqlite_traffic.get_credential_traffic_entry(conn, "alice", "vless-reality")
+                    self.assertEqual(client["history"], expected)
+                    self.assertEqual(key["history"], expected)
+                    limit = traffic_limits.traffic_limit_status(repository.get_client(conn, "alice"), client)
+                    self.assertEqual((limit["usedBytes"], limit["exceeded"]), (35, False))
+
+    def test_removing_old_connection_before_first_sync_repairs_yesterdays_history(self):
+        old = self.prepare_previous_days_missing_history()
+        new = repository.load_db()["clients"]["alice"]["credentials"]["vless-reality-2"]["client"]["email"]
+        counters = {old: (135, 0), new: (10, 0)}
+
+        def stop(*_args, **_kwargs):
+            self.sync_counters(counters, "--exec-stop")
+            return self.processes.ok()
+
+        self.processes.script({STOP: stop})
+        self.cli("remove-connection", "vless-reality")
+        for _ in range(2):
+            self.sync_counters({new: (10, 0)})
+            with database.session() as conn:
+                aggregate = sqlite_traffic.get_traffic_entry(conn, "alice")
+                self.assertEqual(aggregate["history"], {
+                    "2026-10-05": {"15": {"incoming": 100, "outgoing": 0}},
+                    "2026-10-06": {"15": {"incoming": 45, "outgoing": 0}},
+                })
+                limit = traffic_limits.traffic_limit_status(repository.get_client(conn, "alice"), aggregate)
+                self.assertEqual((limit["usedBytes"], limit["exceeded"]), (45, False))
+                key = sqlite_traffic.get_credential_traffic_entry(conn, "alice", "vless-reality-2")
+                self.assertEqual(key["incoming"], 10)
+
+    def test_add_while_legacy_sample_waits_keeps_owner_bucket_and_new_bytes(self):
+        primary, secondary = self.prepare_legacy_pair()
+        self.write_legacy_event(secondary, filler_lines=16)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.sync_counters({primary: (25, 0), secondary: (135, 0)})
+            with database.session() as conn:
+                self.assertIn("alice", sqlite_traffic.get_pending_access(conn)["legacy"])
+            self.cli("add", "alice", "--connection", "vless-reality-3")
+            new = repository.load_db()["clients"]["alice"]["credentials"]["vless-reality-3"]["client"]["email"]
+            with clock.frozen(self.box.now + timedelta(hours=1)):
+                counters = {primary: (2, 0), secondary: (5, 0), new: (41, 23)}
+                self.sync_counters(counters)
+                self.assertEqual(self.query(
+                    "SELECT incoming_bytes,outgoing_bytes FROM traffic_totals WHERE client_name='alice'"
+                ), [(141, 23)])
+                self.assertEqual(self.query(
+                    "SELECT incoming_bytes,outgoing_bytes FROM credential_traffic_totals WHERE connection_tag='vless-reality-3'"
+                ), [(41, 23)])
+                for _ in range(6):
+                    self.sync_counters(counters)
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes,outgoing_bytes FROM credential_traffic_totals ORDER BY connection_tag"
+        ), [("vless-reality", 2, 0), ("vless-reality-2", 140, 0), ("vless-reality-3", 41, 23)])
+        self.assertEqual(self.query(
+            "SELECT bucket_hour,incoming_bytes,outgoing_bytes FROM traffic_history ORDER BY bucket_hour"
+        ), [(15, 135, 0), (16, 48, 23)])
+
     def test_add_commits_before_check_and_releases_sqlite_before_restart(self):
         path = self.box.paths.config
         config = self.box.config()
@@ -775,9 +1064,70 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertEqual(saved_before_apply_finishes, [(175,)])
         self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_history"), [(175,)])
         self.assertEqual(self.query("SELECT connection_tag FROM client_credentials"), [("vless-reality-2",)])
-        self.assertEqual(self.query("SELECT * FROM credential_traffic_totals"), [])
+        self.assertEqual(self.query("SELECT connection_tag,incoming_bytes,last_runtime_uplink FROM credential_traffic_totals"),
+                         [("vless-reality-2", 0, 0)])
         self.assertEqual(self.query("SELECT * FROM credential_traffic_history"), [])
         self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
+        self.assert_first_traffic_after_move(175)
+
+    def assert_first_traffic_after_move(self, old_bytes):
+        email = repository.load_db_sql()["clients"]["alice"]["client"]["email"]
+        for value in (225, 225, 235):
+            self.sync_counters({email: (value, 0)})
+            self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals"), [(old_bytes + value,)])
+            self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_history"), [(old_bytes + value,)])
+            self.assertEqual(self.query("SELECT incoming_bytes FROM credential_traffic_totals"), [(value,)])
+            self.assertEqual(self.query("SELECT incoming_bytes FROM credential_traffic_history"), [(value,)])
+
+    def test_target_counts_from_zero_when_move_execstop_misses_the_last_sample(self):
+        add_reality(self.cli)
+        self.seed_active_traffic()
+
+        def missed_sample(*_args, **_kwargs):
+            result = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+            self.assertEqual(result.exit_code, 1)
+            return self.processes.ok()
+
+        self.processes.script({STOP: missed_sample, self.stats_command: self.processes.result(1, stderr="offline")})
+        self.cli("move-connection", "alice", "Second")
+        self.assert_first_traffic_after_move(100)
+
+    def test_move_of_restored_key_counts_shared_stats_email_once(self):
+        add_reality(self.cli)
+        with database.write_session() as conn:
+            entry = repository.get_client(conn, "alice")
+            tag = "vless-reality-2"
+            email = f"alice|created={entry['created']}|connection={tag}"
+            entry["credentials"]["vless-reality"]["client"]["email"] = email
+            repository.save_client(conn, "alice", entry)
+        config = self.box.config()
+        source = next(inbound for inbound in config["inbounds"] if inbound["tag"] == "vless-reality")
+        source["settings"]["clients"][0]["email"] = email
+        write_config(self.box, config)
+        self.seed_active_traffic()
+        self.script_execstop(email, 175)
+        observations = []
+
+        def verify_start(*_args, **_kwargs):
+            if not observations:
+                target = next(inbound for inbound in self.box.config()["inbounds"] if inbound["tag"] == tag)
+                new_email = target["settings"]["clients"][0]["email"]
+                self.sync_counters({new_email: (25, 0)})
+                observations.extend(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"))
+            return self.processes.ok("ActiveState=active\nSubState=running\nNRestarts=0\n")
+
+        self.processes.script({"systemctl show --property=ActiveState,SubState,NRestarts xray": verify_start})
+        self.cli("move-connection", "alice", "Second")
+        self.assertEqual(observations, [(200,)])
+        new_email = repository.load_db_sql()["clients"]["alice"]["client"]["email"]
+        self.sync_counters({new_email: (25, 0)})
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(200,)])
+        self.assertEqual(self.query("SELECT incoming_bytes,last_runtime_uplink FROM credential_traffic_totals"),
+                         [(25, 25)])
+        self.assertNotEqual(new_email, email)
+        name, metadata = email_metadata(new_email)
+        self.assertEqual((name, metadata["created"], metadata["connection"]), ("alice", entry["created"], tag))
+        self.assert_first_traffic_after_move(175)
 
     def test_move_preserves_deferred_stats_online_of_old_credential(self):
         self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
@@ -1199,7 +1549,8 @@ class ClientServiceCompensationTests(unittest.TestCase):
             )
             conn.execute(
                 "INSERT INTO credential_traffic_totals(client_name,connection_tag,email,incoming_bytes,last_runtime_uplink) "
-                "VALUES ('bob','vless-reality',?,20,20)", (bob,),
+                "VALUES ('bob','vless-reality',?,20,20) ON CONFLICT(client_name, connection_tag) DO UPDATE SET "
+                "incoming_bytes=20, last_runtime_uplink=20", (bob,),
             )
         stats = {"stat": [
             {"name": f"user>>>{alice}>>>traffic>>>uplink", "value": 175},
@@ -1223,15 +1574,15 @@ class ClientServiceCompensationTests(unittest.TestCase):
 
         self.cli("remove-connection", "vless-reality")
 
-        self.assertEqual(self.query("SELECT client_name,incoming_bytes FROM traffic_totals"), [("alice", 175)])
-        self.assertEqual(self.query("SELECT SUM(incoming_bytes) FROM traffic_history WHERE client_name='alice'"), [(175,)])
+        self.assertEqual(self.query("SELECT client_name,incoming_bytes FROM traffic_totals"), [("alice", 205)])
+        self.assertEqual(self.query("SELECT SUM(incoming_bytes) FROM traffic_history WHERE client_name='alice'"), [(205,)])
         self.assertEqual(self.query(
             "SELECT client_name FROM credential_traffic_totals WHERE connection_tag='vless-reality'"
         ), [])
         self.assertEqual(self.query(
             "SELECT incoming_bytes,last_runtime_uplink FROM credential_traffic_totals "
             "WHERE connection_tag='vless-reality-2'"
-        ), [(0, 30)])
+        ), [(30, 30)])
         self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
 
     def test_remove_connection_restart_failure_restores_old_credentials_with_execstop_delta(self):
@@ -1245,7 +1596,8 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertIn("Restored backup:", result.stderr)
         self.assertEqual(self.box.paths.config.read_bytes(), original)
         expected = [("alice", 175), ("bob", 55)]
-        self.assertEqual(self.query("SELECT client_name,incoming_bytes FROM traffic_totals ORDER BY client_name"), expected)
+        self.assertEqual(self.query("SELECT client_name,incoming_bytes FROM traffic_totals ORDER BY client_name"),
+                         [("alice", 205), ("bob", 55)])
         self.assertEqual(self.query(
             "SELECT client_name,incoming_bytes FROM credential_traffic_totals "
             "WHERE connection_tag='vless-reality' ORDER BY client_name"
@@ -1633,7 +1985,8 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertNotIn(self.candidate_test, self.processes.calls[offset:])
         self.assertEqual(self.box.paths.config.read_bytes(), original)
         self.assert_move_ids("vless-reality-3", enabled=0)
-        self.assertEqual(self.query("SELECT * FROM credential_traffic_totals"), [])
+        self.assertEqual(self.query("SELECT connection_tag,incoming_bytes,last_runtime_uplink FROM credential_traffic_totals"),
+                         [("vless-reality-3", 0, 0)])
         self.assertEqual(self.query("SELECT * FROM credential_traffic_history"), [])
 
     def test_enable_checks_traffic_written_by_presync(self):

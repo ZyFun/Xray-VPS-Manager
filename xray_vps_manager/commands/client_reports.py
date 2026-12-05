@@ -1,7 +1,6 @@
 """Чтение и вывод списка клиентов, ключей, лимитов и отчётов трафика."""
 
 from datetime import timedelta
-import re
 from subprocess import TimeoutExpired
 import sys
 
@@ -17,15 +16,14 @@ from xray_vps_manager.commands.client_arguments import parse_date_value, parse_m
 from xray_vps_manager.commands.client_output import (
     access_key_for_client_id, connection_display_name, ensure_connections, format_traffic, validate_name,
 )
-from xray_vps_manager.core.paths import paths
-from xray_vps_manager.core.process import run_capture
+from xray_vps_manager.core.errors import ExternalCommandError
 from xray_vps_manager.core.terminal import print_table
 from xray_vps_manager.runner import fail
 from xray_vps_manager.traffic import limits as traffic_limits
 from xray_vps_manager.traffic import reports as traffic_reports
 from xray_vps_manager.traffic import repository as traffic_repository
+from xray_vps_manager.traffic.stats import query_runtime_stats
 
-STATS_SERVER = "127.0.0.1:10085"
 GREEN = "\033[92m"
 RED = "\033[31m"
 YELLOW = "\033[93m"
@@ -50,27 +48,9 @@ def color_label(value, text):
 
 def query_user_stats():
     try:
-        result = run_capture(
-            [
-                str(paths().xray_bin),
-                "api",
-                "statsquery",
-                f"--server={STATS_SERVER}",
-                "-pattern",
-                "user>>>",
-            ],
-            timeout=4,
-        )
-    except (FileNotFoundError, TimeoutExpired):
+        return query_runtime_stats(timeout=4)
+    except (OSError, TimeoutExpired, ExternalCommandError, ValueError, TypeError, AttributeError):
         return None
-
-    if result.returncode != 0:
-        return None
-
-    stats = {}
-    for name, value in re.findall(r'name:\s*"([^"]+)".*?value:\s*([0-9]+)', result.stdout, re.S):
-        stats[name] = int(value)
-    return stats
 
 
 def print_client_table(rows):

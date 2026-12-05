@@ -1668,6 +1668,7 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
         )
 
     def test_new_entries_are_written_whole_once(self) -> None:
+        """B5.2: новый ключ считает с нуля, старый наследует общую базу и историю клиента."""
         # erin — запись до учёта по credentials: итоги и история есть только у клиента, и первая
         # credential копирует их целиком вместе с базой счётчиков (copy_entry_state).
         erin_email = "erin|created=2026-05-01T10:00:00Z"
@@ -1683,6 +1684,7 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
                     name,
                     client_record(uuid, created, {"vless-reality": credential("vless-reality", uuid, email, created)}),
                 )
+            sqlite_traffic.initialize_credential_counters(connection, "frank", "vless-reality", frank_email)
             sqlite_traffic.upsert_traffic_entry(
                 connection,
                 "erin",
@@ -1714,20 +1716,19 @@ class TrafficSyncHistoryWriteTests(unittest.TestCase):
         )
         credential_totals = {row[:2]: row[3:7] for row in self.sandbox.rows("credential_traffic_totals")}
         self.assertEqual(credential_totals[("erin", "vless-reality")], (750, 860, 150, 260))
-        # Новый клиент без базы счётчиков: первый прогон только запоминает счётчики Xray.
-        self.assertEqual(credential_totals[("frank", "vless-reality")], (0, 0, 1000, 2000))
-        self.assertEqual([row for row in self.sandbox.rows("traffic_history") if row[0] == "frank"], [])
+        self.assertEqual(credential_totals[("frank", "vless-reality")], (1000, 2000, 1000, 2000))
+        self.assertIn(("frank", "2026-10-21", 1, 1000, 2000), self.sandbox.rows("traffic_history"))
 
         counters[frank_email] = (1010, 2030)
         self.sandbox.run(RUN2, counters)
 
         self.assertEqual(
             [row for row in self.sandbox.rows("traffic_history") if row[0] == "frank"],
-            [("frank", "2026-10-21", 1, 10, 30)],
+            [("frank", "2026-10-21", 1, 1010, 2030)],
         )
         self.assertEqual(
             [row for row in self.sandbox.rows("credential_traffic_history") if row[0] == "frank"],
-            [("frank", "vless-reality", "2026-10-21", 1, 10, 30)],
+            [("frank", "vless-reality", "2026-10-21", 1, 1010, 2030)],
         )
         self.assertEqual([row for row in self.sandbox.rows("traffic_history") if row[0] == "erin"], erin_history)
 
