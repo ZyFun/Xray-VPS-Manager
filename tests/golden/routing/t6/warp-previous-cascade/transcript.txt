@@ -1,0 +1,44 @@
+$ xray-set-cascade add north
+exit: 0
+stdout:
+Cascade configured: north (cascade-north)
+Country: not specified
+Upstream: Cascade
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+Active cascade: north (cascade-north)
+All non-private outbound traffic now goes through tag: cascade-north
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-set-cascade add west
+exit: 0
+stdout:
+Cascade configured: west (cascade-west)
+Country: not specified
+Upstream: Example
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+Current catch-all route: cascade-north
+New cascade was not activated. To switch: xray-set-cascade use west
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-warp enable
+exit: 0
+stdout:
+Testing WARP endpoint from profile: profile.example:2408
+OK profile.example:2408 -> ip=192.0.2.20 warp=on
+WARP is enabled for Xray outbound traffic.
+All managed catch-all tcp/udp traffic now goes through tag: warp-out
+WARP endpoint: profile.example:2408
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+stderr:
+
+$ xray-warp disable
+exit: 0
+stdout:
+WARP route is disabled.
+Catch-all traffic restored to cascade-north.
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+Verifying normal Xray route without forcing warp-out...
+OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off
+stderr:

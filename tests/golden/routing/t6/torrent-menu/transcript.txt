@@ -1,0 +1,66 @@
+$ xray-set-cascade add north
+exit: 0
+stdout:
+Cascade configured: north (cascade-north)
+Country: not specified
+Upstream: Cascade
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+Active cascade: north (cascade-north)
+All non-private outbound traffic now goes through tag: cascade-north
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-menu 3 3 1
+exit: 0
+stdout:
+=============== Показать доступ к торрентам ================
+
+Торренты: запрещены
+
+============================================================
+stderr:
+
+$ xray-menu 3 3 3
+exit: 0
+stdout:
+==================== Разрешить торренты ====================
+
+Торренты: разрешены
+Рекомендуемое состояние для сервера: запрещены.
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+
+============================================================
+stderr:
+
+$ xray-menu 3 3 1
+exit: 0
+stdout:
+=============== Показать доступ к торрентам ================
+
+Торренты: разрешены
+Рекомендуемое состояние для сервера: запрещены.
+
+============================================================
+stderr:
+
+$ xray-menu 3 3 2
+exit: 0
+stdout:
+==================== Запретить торренты ====================
+
+Торренты: запрещены
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+
+============================================================
+stderr:
+
+$ xray-menu 3 3 2
+exit: 0
+stdout:
+==================== Запретить торренты ====================
+
+Торренты: запрещены
+Изменения не требуются.
+
+============================================================
+stderr:
