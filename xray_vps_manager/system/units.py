@@ -21,6 +21,7 @@ _ONESHOT_UNITS = frozenset({
 })
 
 _SERVER_PATHS = Paths.default()
+_TRAFFIC_ARCHIVE_PASS = f"ExecStartPost=-{_SERVER_PATHS.sbin_dir / 'xray-traffic-sync'} --quiet --archive-catch-up\n"
 _TEXTS = {
     'xray.service': f"""[Unit]
 Description=Xray Service
@@ -58,7 +59,7 @@ ExecStart=-/usr/local/sbin/xray-client enforce-limits --quiet
 ExecStart=-/usr/local/sbin/xray-client expire-due --quiet
 ExecStart=-/usr/local/sbin/xray-telegram notify-expiry --quiet
 ExecStart=-/usr/local/sbin/xray-telegram notify-daily-summary --quiet
-""",
+""" + _TRAFFIC_ARCHIVE_PASS * 3,
     'xray-telegram-poller.service': """[Unit]
 Description=Poll Telegram user messages for Xray VPS Manager
 After=network-online.target xray.service

@@ -6,6 +6,7 @@ import gzip
 import re
 import shutil
 import subprocess
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -15,13 +16,18 @@ from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, ERROR_LOG_PATH
 from xray_vps_manager.core import systemd
+from xray_vps_manager.core.access_log_files import (
+    compact_traffic_archives, next_traffic_archive_stamp, prepare_traffic_archive_removal, retain_traffic_archive,
+    seal_traffic_archives,
+)
 from xray_vps_manager.core.errors import LockTimeout
-from xray_vps_manager.core.locks import activity_lock, manager_lock
+from xray_vps_manager.core.locks import activity_lock, manager_lock, traffic_lock
 from xray_vps_manager.core.time import manager_timezone
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 
 RAW_LOG_ROTATION_STATE_KEY = "xrayRawLogRotation.state"
+MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES = 64 * 1024 * 1024
 ERROR_LOG_OFFSET_NAME = "xray-error-log"
 XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
@@ -222,12 +228,21 @@ def _compress(path: Path) -> Path:
 
 
 def rotate_file(path: Path, stamp: str) -> Path | None:
-    _ensure_log_file(path)
-    if not path.exists() or path.stat().st_size == 0:
-        return None
-    rotated = path.with_name(f"{path.name}.{stamp}")
-    path.rename(rotated)
-    _ensure_log_file(path)
+    access = path == ACCESS_LOG_PATH
+    guard = traffic_lock(purpose="rotate-access-log") if access else nullcontext()
+    with guard:
+        _ensure_log_file(path)
+        if path.stat().st_size == 0:
+            return None
+        rotated = path.with_name(f"{path.name}.{stamp}")
+        retained = retain_traffic_archive(path, stamp) if access else None
+        try:
+            path.rename(rotated)
+        except OSError:
+            if retained is not None:
+                retained.unlink()
+            raise
+        _ensure_log_file(path)
     return _compress(rotated)
 
 
@@ -303,13 +318,19 @@ def prune_rotated_logs(path: Path, retention_days: int, now: datetime | None = N
     current = now or datetime.now(timezone.utc)
     cutoff = current.timestamp() - max(1, int(retention_days)) * 86400
     removed = 0
-    for item in _rotated_files(path):
-        try:
-            if item.is_file() and item.stat().st_mtime < cutoff:
+    access = path == ACCESS_LOG_PATH
+    guard = traffic_lock(purpose="prune-access-archives") if access else nullcontext()
+    with guard:
+        for item in _rotated_files(path):
+            try:
+                if not item.is_file() or item.stat().st_mtime >= cutoff:
+                    continue
+                if access and not prepare_traffic_archive_removal(path, item, cutoff):
+                    continue
                 item.unlink()
                 removed += 1
-        except OSError:
-            continue
+            except OSError:
+                continue
     return removed
 
 
@@ -381,16 +402,24 @@ def rotate_raw_logs(
                     "WARN: rotating anyway; unread log lines stay only in the rotated archives "
                     "(backfill restores detailed events from them, but not counters or alerts)."
                 )
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+            stamp = next_traffic_archive_stamp(ACCESS_LOG_PATH, datetime.now(timezone.utc))
             rotated = []
             for path in (ACCESS_LOG_PATH, ERROR_LOG_PATH):
                 result = rotate_file(path, stamp)
                 if result:
                     rotated.append(result)
-            removed_access = prune_rotated_logs(ACCESS_LOG_PATH, settings.xray_access_log_retention_days())
-            removed_error = prune_rotated_logs(ERROR_LOG_PATH, settings.xray_error_log_retention_days())
             restart = restart_xray()
             restart_ok = restart.returncode == 0
+            with traffic_lock(purpose=purpose):
+                seal_traffic_archives(ACCESS_LOG_PATH, include_latest=restart_ok)
+            removed_access = prune_rotated_logs(ACCESS_LOG_PATH, settings.xray_access_log_retention_days())
+            removed_error = prune_rotated_logs(ERROR_LOG_PATH, settings.xray_error_log_retention_days())
+            compact_problem = None
+            try:
+                compact_traffic_archives(ACCESS_LOG_PATH, MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES)
+            except OSError as exc:
+                compact_problem = str(exc)
+                record_rotation_error("access log compaction failed", raw_line=compact_problem)
             state.update(
                 {
                     "lastRunDate": local_date,
@@ -406,6 +435,8 @@ def rotate_raw_logs(
                 raw = (restart.stdout or "") + (restart.stderr or "")
                 state["lastError"] = raw.strip() or "systemctl try-restart xray.service failed"
                 record_rotation_error("systemctl try-restart xray.service failed", raw_line=state["lastError"])
+            elif compact_problem:
+                state["lastError"] = compact_problem
             else:
                 state.pop("lastError", None)
             _save_state(state)
@@ -420,12 +451,14 @@ def rotate_raw_logs(
     emit(f"Rotated raw logs: {len(rotated)} files.")
     emit(f"Pruned access archives: {removed_access}")
     emit(f"Pruned error archives: {removed_error}")
+    if compact_problem:
+        emit(f"ERROR: access log compaction failed: {compact_problem}")
     if restart_ok:
         emit("Xray try-restart completed.")
         if pre_sync_failed:
             emit("ERROR: raw logs were rotated, but pre-sync failed (see the pre-sync error above).")
             return 1
-        return 0
+        return int(bool(compact_problem))
     emit("ERROR: Xray try-restart failed. Details were written to xray_error_events.")
     return 1
 
