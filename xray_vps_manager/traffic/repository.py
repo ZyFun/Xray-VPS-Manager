@@ -30,15 +30,21 @@ def load_traffic_db_for_read(
     *,
     db_path: str | Path | None = None,
     include_client_handoff: bool = False,
+    include_pending_access: bool = False,
 ) -> dict[str, Any]:
     try:
         with database.session(database.database_path(db_path), read_snapshot=True) as connection:
             db = load_traffic_db_from_sqlite(connection)
+            if include_pending_access:
+                db["pendingAccess"] = sqlite_traffic.get_pending_access(connection)
             if include_client_handoff:
                 handoff = client_traffic_handoff.load(connection)
                 owner = current_manager_operation() if handoff else ""
                 if owner and handoff.get("owner") == owner:
                     db[client_traffic_handoff.DB_FIELD] = handoff
+                elif client_traffic_handoff.awaiting_legacy_access(handoff):
+                    db[client_traffic_handoff.DB_FIELD] = handoff
+                    db["orphanHandoff"] = True
             return db
     except SQLiteReadUnavailable:
         raise
@@ -112,9 +118,10 @@ def save_totals(
     db_path: Path,
     access_log: dict[str, Any] | None,
     handoff: dict[str, Any] | None,
+    pending_access: dict | None = None,
 ) -> None:
     """Записать изменившиеся итоги, дельты истории и позицию журнала за один прогон."""
-    _write_traffic(totals, db_path, history_changes, access_log, handoff)
+    _write_traffic(totals, db_path, history_changes, access_log, handoff, pending_access)
 
 
 def ensure_entry(entries: dict, name: str, email: str) -> dict:
@@ -196,6 +203,7 @@ def _write_traffic(
     history_changes: HistoryChanges | None,
     access_log: dict[str, Any] | None,
     handoff: dict[str, Any] | None,
+    pending_access: dict | None = None,
 ) -> None:
     client_candidates = set(totals.clients)
     credential_candidates = set(totals.credentials)
@@ -256,6 +264,8 @@ def _write_traffic(
         sqlite_traffic.upsert_access_log_state(connection, access_log)
         if handoff is not None:
             client_traffic_handoff.save(connection, handoff)
+        if pending_access is not None:
+            sqlite_traffic.save_pending_access(connection, pending_access)
 
 
 def remove_traffic_clients_from_sqlite_for_write(

@@ -1,6 +1,7 @@
 """VIREI-130: порядок записи и компенсация клиентских операций через CLI."""
 
 from contextlib import closing, contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,15 @@ from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_client_characterization import ALICE_KEY, TABLES, add_reality, script_processes, write_config
 from tests.test_client_manager_lock import XRAY_STOP_TIMEOUT_QUERY, lock_is_free
-from xray_vps_manager.clients import credentials, repository, service
+from xray_vps_manager.clients import connections_service, credentials, repository, service
+from xray_vps_manager.core import clock
 from xray_vps_manager.db import database
-from xray_vps_manager.db.repositories import client_policy_recovery
+from xray_vps_manager.db.repositories import client_policy_recovery, client_traffic_handoff
+from xray_vps_manager.db.repositories import clients as sqlite_clients
+from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.telegram import subscriptions
+from xray_vps_manager.traffic import sync as traffic_sync
 
 
 RELATED_TABLES = (
@@ -774,6 +779,228 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT * FROM credential_traffic_history"), [])
         self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
 
+    def test_move_preserves_deferred_stats_online_of_old_credential(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        email = self.seed_active_traffic()
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        path.write_bytes(filler * (2 * 1024 * 1024 // len(filler) + 1))
+        self.script_execstop(email, 175)
+
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        self.assertEqual(self.query("SELECT incoming_bytes,last_online_at FROM traffic_totals"), [(175, None)])
+        self.cli("move-connection", "alice", "Second")
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        self.assertEqual(self.query("SELECT incoming_bytes,last_online_at,last_online_source FROM traffic_totals"),
+                         [(175, "2026-10-06T12:00:00Z", "traffic")])
+
+    def test_move_preserves_unread_old_access_event_without_final_stats_delta(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        old_email = self.seed_active_traffic()
+        self.script_execstop(old_email, 100)
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        original_time = "2026/10/06 11:59:50"
+        accepted = f"{original_time} accepted tcp:example.com:443 email: {old_email}\n".encode()
+        path.write_bytes(filler * (3 * 1024 * 1024 // len(filler)) + accepted)
+
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        self.cli("move-connection", "alice", "Second")
+        with path.open("ab") as log:
+            log.write(accepted.replace(b"11:59:50", b"12:00:00"))
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        for _ in range(3):
+            self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        expected = clock.xray_access_time_to_iso(original_time)
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+        self.assertEqual(self.query("SELECT incoming_bytes,last_accepted_at,last_online_at FROM traffic_totals"),
+                         [(100, expected, expected)])
+        self.assertEqual(self.query("SELECT connection_tag,last_accepted_at FROM credential_traffic_totals"),
+                         [("vless-reality-2", None)])
+
+    def test_disabled_move_captures_old_access_until_move_without_restarting_xray(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        email = self.seed_active_traffic()
+        self.script_execstop(email, 100)
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        event = f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {email}\n".encode()
+        path.write_bytes(filler * 12 + event)
+        before = path.stat()
+
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.cli("disable", "alice")
+            offset, = self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'")[0]
+            self.assertLess(offset, before.st_size)
+            with mock.patch.object(repository, "write_client_change", side_effect=ValueError("fixture write failure")):
+                failed = self.box.run_cli("client", "move-connection", "alice", "Second")
+                self.assertIn("fixture write failure", failed.stderr)
+            with database.session() as conn:
+                self.assertNotIn(email, sqlite_traffic.get_pending_access(conn).get("retiredAccess", {}))
+
+            calls = len(self.processes.calls)
+            self.cli("move-connection", "alice", "Second")
+            self.assertNotIn(RESTART, self.processes.calls[calls:])
+            with database.write_session() as conn:
+                pending = sqlite_traffic.get_pending_access(conn)
+                alias = pending["retiredAccess"][email]
+                self.assertEqual(alias["until"], [before.st_ino, before.st_size])
+                # Сохранённая граница старого формата распознаётся по дате клиента.
+                self.assertEqual(alias.pop("clientId"), ALICE_KEY)
+                sqlite_traffic.save_pending_access(conn, pending)
+            with path.open("ab") as log:
+                log.write(event.replace(b"11:59:50", b"12:00:00"))
+            self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+            for _ in range(5):
+                self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        seen = clock.xray_access_time_to_iso("2026/10/06 11:59:50")
+        self.assertEqual(self.query("SELECT incoming_bytes,last_accepted_at,last_online_at FROM traffic_totals"),
+                         [(100, seen, seen)])
+        self.assertEqual(self.query("SELECT connection_tag,last_accepted_at FROM credential_traffic_totals"),
+                         [("vless-reality-2", None)])
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+    def test_truncation_checks_disabled_move_boundary_when_no_watermark_was_saved(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        old_email = self.seed_active_traffic()
+        self.script_execstop(old_email, 100)
+        path = self.box.paths.access_log
+        chunk = b"x" * 63 + b"\n"
+        path.write_bytes(chunk)
+        self.cli("disable", "alice")
+        with path.open("ab") as log:
+            log.write(chunk * 10)
+        self.cli("move-connection", "alice", "Second")
+        before = path.stat()
+        with database.session() as conn:
+            pending = sqlite_traffic.get_pending_access(conn)
+            cursor = sqlite_traffic.get_access_log_state(conn)["offset"]
+        self.assertNotIn("watermark", pending)
+        self.assertEqual(pending["retiredAccess"][old_email]["until"], [before.st_ino, before.st_size])
+        new_email, = self.query("SELECT email FROM clients WHERE name='alice'")[0]
+        fresh = f"2026/10/06 11:59:45 accepted tcp:example.com:443 email: {new_email}\n".encode()
+        later = f"2026/10/06 11:59:59 accepted tcp:example.com:443 email: {old_email}\n".encode()
+        path.write_bytes(fresh + later)
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+        self.assertLess(cursor, path.stat().st_size)
+        self.assertLess(path.stat().st_size, before.st_size)
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        seen = clock.xray_access_time_to_iso("2026/10/06 11:59:45")
+        self.assertEqual(self.query("SELECT last_accepted_at,last_online_at FROM traffic_totals"), [(seen, seen)])
+        self.assertEqual(self.query("SELECT last_accepted_at FROM credential_traffic_totals"), [(seen,)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_access_log_state(conn)["offset"], path.stat().st_size)
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+    def test_disabled_move_creates_client_online_from_old_event_without_inheriting_it_in_new_key(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        previous_email, = self.query("SELECT email FROM clients WHERE name='alice'")[0]
+        path = self.box.paths.access_log
+        seen_time = "2026/10/06 11:59:50"
+        path.write_text(f"{seen_time} accepted tcp:example.com:443 email: {previous_email}\n")
+
+        def stop(_argv, **_kwargs):
+            result = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+            self.assertEqual(result.exit_code, 1, result.stderr)
+            return self.processes.ok()
+
+        self.processes.script({STOP: stop, self.stats_command: self.processes.result(1, stderr="Stats API unavailable")})
+        self.cli("disable", "alice")
+        self.cli("move-connection", "alice", "Second")
+        with database.session() as conn:
+            self.assertIn(previous_email, sqlite_traffic.get_pending_access(conn)["retiredAccess"])
+            self.assertEqual(sqlite_traffic.get_traffic_totals(conn, "alice"), {})
+
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        seen = clock.xray_access_time_to_iso(seen_time)
+        self.assertEqual(self.query("SELECT incoming_bytes,last_accepted_at,last_online_at FROM traffic_totals"),
+                         [(0, seen, seen)])
+        sql = "SELECT connection_tag,last_accepted_at,last_online_at FROM credential_traffic_totals"
+        self.assertEqual(self.query(sql), [("vless-reality-2", None, None)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_access_log_state(conn)["offset"], path.stat().st_size)
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+        new_email, = self.query("SELECT email FROM clients WHERE name='alice'")[0]
+        new_time = "2026/10/06 11:59:55"
+        with path.open("a") as log:
+            log.write(f"{new_time} accepted tcp:example.com:443 email: {new_email}\n")
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        latest = clock.xray_access_time_to_iso(new_time)
+        self.assertEqual(self.query(sql), [("vless-reality-2", latest, latest)])
+
+    def test_disabled_move_matches_a_repaired_client_by_uuid_with_no_creation_time(self):
+        self._check_repaired_client_move(active=False, replace_client=False)
+
+    def test_active_move_matches_a_repaired_client_by_uuid_with_no_creation_time(self):
+        self._check_repaired_client_move(active=True, replace_client=False)
+
+    def test_retired_email_is_ignored_for_a_different_client_uuid(self):
+        self._check_repaired_client_move(active=False, replace_client=True)
+
+    def test_repaired_client_retired_uuid_survives_remove_rollback(self):
+        self._check_repaired_client_move(active=True, replace_client=False, rollback=True)
+
+    def _check_repaired_client_move(self, *, active: bool, replace_client: bool, rollback: bool = False) -> None:
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        config = self.box.config()
+        inbound = next(item for item in config["inbounds"] if item.get("tag") == "vless-reality")
+        original, = inbound["settings"]["clients"]
+        original["email"] = "alice"
+        self.box.paths.config.write_text(json.dumps(config))
+        with database.write_session() as conn:
+            self.assertTrue(sqlite_clients.delete_client(conn, "alice"))
+        repair = self.box.run_cli("client", "repair", stdin="yes\n")
+        self.assertEqual(repair.exit_code, 0, repair.stderr)
+        client_id, created, previous_email = self.query("SELECT uuid,created_at,email FROM clients")[0]
+        self.assertFalse(created)
+        self.script_execstop(previous_email, 0)
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        seen_time = "2026/10/06 11:59:50"
+        accepted = f"{seen_time} accepted tcp:example.com:443 email: {previous_email}\n".encode()
+        path.write_bytes(filler * (1024 * 1024 // len(filler) + 1) + accepted)
+        if not active:
+            self.cli("disable", "alice")
+        self.cli("move-connection", "alice", "Second")
+        with database.write_session() as conn:
+            pending = sqlite_traffic.get_pending_access(conn)
+            self.assertLess(sqlite_traffic.get_access_log_state(conn)["offset"], path.stat().st_size)
+            if replace_client:
+                conn.execute("UPDATE clients SET uuid=? WHERE name='alice'", (SECONDARY_CREDENTIAL,))
+        if rollback:
+            email, = self.query("SELECT email FROM clients WHERE name='alice'")[0]
+            self.script_execstop(email, 0, activity_locked=True)
+            failure = self.processes.result(1, stderr="fixture restart failure")
+            self.processes.script({RESTART: [failure, failure, self.processes.ok()]})
+            result = self.box.run_cli("client", "remove", "alice")
+            self.assertEqual(result.exit_code, 1, result.stderr)
+
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        seen = None if replace_client else clock.xray_access_time_to_iso(seen_time)
+        self.assertEqual(self.query("SELECT last_accepted_at,last_online_at FROM traffic_totals"), [(seen, seen)])
+        alias = pending["retiredAccess"][previous_email]
+        self.assertEqual(alias["clientId"], client_id)
+        self.assertEqual(alias["until"], [path.stat().st_ino, path.stat().st_size])
+        self.assertEqual(self.query("SELECT last_accepted_at FROM credential_traffic_totals"), [(None,)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_access_log_state(conn)["offset"], path.stat().st_size)
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
     def test_failed_or_cancelled_remove_restores_execstop_delta_once(self):
         self.cli("add", "bob", "0")
         email = self.seed_active_traffic()
@@ -809,6 +1036,153 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT client_name,incoming_bytes FROM traffic_totals"), [("bob", 456)])
         self.assertEqual(self.query("SELECT * FROM traffic_history WHERE client_name='alice'"), [])
         self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
+
+    def test_remove_rollback_resolves_execstop_online_after_reading_the_log(self):
+        self.cli("add", "bob", "0")
+        email = self.seed_active_traffic()
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        event = f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {email}\n".encode()
+        path.write_bytes(filler * 12 + event)
+        self.script_execstop(email, 175, activity_locked=True)
+        failure = self.processes.result(1, stderr="fixture restart failure")
+        self.processes.script({RESTART: [failure, failure, self.processes.ok()]})
+        totals_sql = (
+            "SELECT incoming_bytes,last_online_at,last_online_source,last_accepted_at FROM {} "
+            "WHERE client_name='alice'"
+        )
+        tables = ("traffic_totals", "credential_traffic_totals")
+
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 170):
+            result = self.box.run_cli("client", "remove", "alice")
+            self.assertEqual(result.exit_code, 1, result.stderr)
+            for table in tables:
+                self.assertEqual(self.query(totals_sql.format(table)), [(175, None, None, None)])
+            with database.session() as conn:
+                self.assertEqual(client_traffic_handoff.load(conn), {})
+                observation, = sqlite_traffic.get_pending_access(conn)["online"][email]["observations"]
+                self.assertEqual(observation["stamp"], "2026-10-06T12:00:00Z")
+                self.assertEqual(observation["until"], [path.stat().st_ino, path.stat().st_size])
+            for _ in range(8):
+                self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        event_time = clock.xray_access_time_to_iso("2026/10/06 11:59:50")
+        for table in tables:
+            self.assertEqual(self.query(totals_sql.format(table)), [(175, event_time, "access-log", event_time)])
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+    def test_remove_success_discards_pending_online_from_before_and_during_execstop(self):
+        self.cli("add", "bob", "0")
+        email = self.seed_active_traffic()
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        path.write_bytes(filler * 16)
+        handoff_states = []
+
+        def record_pending():
+            with database.session() as conn:
+                handoff = client_traffic_handoff.load(conn)
+                stored = handoff["credentials"]["vless-reality"].get("pending_online")
+                handoff_states.append(stored)
+
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 170):
+            self.script_execstop(email, 130)
+            self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+            with database.session() as conn:
+                first, = sqlite_traffic.get_pending_access(conn)["online"][email]["observations"]
+            with path.open("ab") as log:
+                log.write(filler * 8)
+            self.script_execstop(email, 175, activity_locked=True, after_sync=record_pending)
+            self.cli("remove", "alice")
+
+        stored, = handoff_states
+        self.assertEqual(stored["observations"][0], first)
+        self.assertEqual(stored["observations"][-1]["until"], [path.stat().st_ino, path.stat().st_size])
+        with database.session() as conn:
+            self.assertEqual(client_traffic_handoff.load(conn), {})
+            self.assertNotIn(email, sqlite_traffic.get_pending_access(conn).get("online", {}))
+
+    def test_remove_rollback_uses_execstop_sample_time_when_no_access_event_exists(self):
+        self.cli("add", "bob", "0")
+        email = self.seed_active_traffic()
+        self.box.paths.access_log.write_bytes(b"unmatched\n" * 12)
+        self.script_execstop(email, 175, activity_locked=True)
+        failure = self.processes.result(1, stderr="fixture restart failure")
+        self.processes.script({RESTART: [failure, failure, self.processes.ok()]})
+
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 30):
+            result = self.box.run_cli("client", "remove", "alice")
+            self.assertEqual(result.exit_code, 1, result.stderr)
+            self.assertEqual(self.query("SELECT last_online_at FROM traffic_totals WHERE client_name='alice'"), [(None,)])
+            for _ in range(4):
+                self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        self.assertEqual(self.query(
+            "SELECT incoming_bytes,last_online_at,last_online_source,last_accepted_at FROM traffic_totals "
+            "WHERE client_name='alice'"
+        ), [(175, "2026-10-06T12:00:00Z", "traffic", None)])
+
+    def test_remove_after_move_rollback_restores_unread_alias(self):
+        self._check_remove_after_move(restore=True, event_in_execstop=False)
+
+    def test_remove_after_move_rollback_restores_access_seen_during_execstop(self):
+        self._check_remove_after_move(restore=True, event_in_execstop=True)
+
+    def test_remove_after_move_success_discards_old_alias(self):
+        self._check_remove_after_move(restore=False, event_in_execstop=False)
+
+    def _check_remove_after_move(self, *, restore: bool, event_in_execstop: bool) -> None:
+        self.cli("add", "bob", "0")
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        previous_email = self.seed_active_traffic()
+        self.script_execstop(previous_email, 100)
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        accepted = f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {previous_email}\n".encode()
+        path.write_bytes(filler * (5 if event_in_execstop else 32) + accepted)
+        expected_time = clock.xray_access_time_to_iso("2026/10/06 11:59:50")
+        totals_sql = "SELECT incoming_bytes,last_accepted_at,last_online_at FROM traffic_totals WHERE client_name='alice'"
+
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.cli("move-connection", "alice", "Second")
+            with database.session() as conn:
+                alias = sqlite_traffic.get_pending_access(conn)["retiredAccess"][previous_email]
+            self.assertEqual(alias["until"], [path.stat().st_ino, path.stat().st_size])
+            new_email, = self.query("SELECT email FROM clients WHERE name='alice'")[0]
+            self.script_execstop(new_email, 0, activity_locked=True)
+            if restore:
+                failure = self.processes.result(1, stderr="fixture restart failure")
+                self.processes.script({RESTART: [failure, failure, self.processes.ok()]})
+            result = self.box.run_cli("client", "remove", "alice")
+            self.assertEqual(result.exit_code, 1 if restore else 0, result.stderr)
+            with database.session() as conn:
+                self.assertEqual(client_traffic_handoff.load(conn), {})
+                remaining = sqlite_traffic.get_pending_access(conn).get("retiredAccess", {}).get(previous_email)
+            if not restore:
+                self.assertIsNone(remaining)
+                self.assertEqual(self.query(totals_sql), [])
+                return
+            if event_in_execstop:
+                self.assertIsNone(remaining)
+                self.assertEqual(self.query(totals_sql), [(100, expected_time, expected_time)])
+            else:
+                self.assertEqual(remaining, alias)
+                self.assertEqual(self.query(totals_sql), [(100, None, None)])
+            self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+            for _ in range(12):
+                self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        self.assertEqual(self.query(totals_sql), [(100, expected_time, expected_time)])
+        self.assertEqual(self.query(
+            "SELECT connection_tag,last_accepted_at FROM credential_traffic_totals WHERE client_name='alice'"
+        ), [("vless-reality-2", None)])
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+        with database.session() as conn:
+            self.assertNotIn(previous_email, sqlite_traffic.get_pending_access(conn).get("retiredAccess", {}))
 
     def configure_connection_delete_execstop(self):
         add_reality(self.cli)
@@ -930,6 +1304,195 @@ class ClientServiceCompensationTests(unittest.TestCase):
             "SELECT connection_tag,incoming_bytes,last_runtime_uplink FROM credential_traffic_totals "
             "WHERE client_name='alice'"
         ), [("vless-reality-2", 130, 30)])
+
+    def test_remove_connection_keeps_legacy_counters_when_first_event_is_beyond_read_limit(self):
+        self.seed_connection_removal_access_log(retired_first=True)
+        path = self.box.paths.access_log
+        accepted = path.read_bytes()
+        filler = b"2026/10/06 11:59:45 from 192.0.2.10:4567 accepted tcp:example.com:443 email: other\n"
+        path.write_bytes(filler * (1024 * 1024 // len(filler) + 1) + accepted)
+        original = self.box.paths.config.read_bytes()
+
+        result = self.box.run_cli("client", "remove-connection", "vless-reality")
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Retry connection removal after log catch-up", result.stderr)
+        self.assertEqual(self.box.paths.config.read_bytes(), original)
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(100,)])
+        for _ in range(2):
+            sync = self.box.run_cli("traffic-sync", "--quiet")
+            self.assertEqual(sync.exit_code, 0, sync.stderr)
+
+        self.cli("remove-connection", "vless-reality")
+
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes,last_runtime_uplink FROM credential_traffic_totals "
+            "WHERE client_name='alice'"
+        ), [("vless-reality-2", 0, 30)])
+
+    def test_unreadable_log_reports_the_cause_and_preserves_legacy_counters_for_retry(self):
+        primary, alternate = self.seed_connection_removal_access_log(retired_first=True)
+        path = self.box.paths.access_log
+        denied = PermissionError(errno.EACCES, "Permission denied", path)
+
+        with mock.patch.object(traffic_sync, "read_traffic_batch", side_effect=denied):
+            for options in ((), ("--quiet",), ("--quiet", "--exec-stop")):
+                with self.subTest(options=options):
+                    result = self.box.run_cli("traffic-sync", *options)
+                    self.assertEqual((result.exit_code, result.stdout), (1, ""))
+                    self.assertIn("Permission denied", result.stderr)
+                    self.assertIn(str(path), result.stderr)
+            with database.session() as conn:
+                samples = sqlite_traffic.get_pending_access(conn)["legacy"]["alice"]
+                self.assertEqual(sqlite_traffic.get_access_log_state(conn), {})
+            self.assertEqual({sample["email"]: sample["last"]["uplink"] for sample in samples.values()},
+                             {primary: 175, alternate: 30})
+            removal = self.box.run_cli("client", "remove-connection", "vless-reality")
+            self.assertIn("Retry connection removal after log catch-up", removal.stderr)
+
+        result = self.box.run_cli("traffic-sync", "--quiet")
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+        self.cli("remove-connection", "vless-reality")
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+
+    def test_unreadable_log_saves_runtime_delta_with_the_previous_offset(self):
+        email = self.seed_active_traffic()
+        path = self.box.paths.access_log
+        path.write_bytes(b"unmatched\n")
+        self.script_execstop(email, 100)
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        with database.session() as conn:
+            before = sqlite_traffic.get_access_log_state(conn)
+        with path.open("ab") as log:
+            log.write(f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {email}\n".encode())
+        self.script_execstop(email, 175)
+
+        with mock.patch.object(traffic_sync, "read_traffic_batch", side_effect=OSError("fixture read failure")):
+            result = self.box.run_cli("traffic-sync", "--quiet")
+        self.assertEqual((result.exit_code, result.stdout), (1, ""))
+        self.assertIn(str(path), result.stderr)
+        self.assertIn("fixture read failure", result.stderr)
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_access_log_state(conn), before)
+        self.assertEqual(self.query("SELECT incoming_bytes,last_online_at FROM traffic_totals"), [(175, None)])
+
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        event_time = clock.xray_access_time_to_iso("2026/10/06 11:59:50")
+        self.assertEqual(self.query("SELECT incoming_bytes,last_online_at FROM traffic_totals"), [(175, event_time)])
+        self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
+                         [(path.stat().st_size,)])
+
+    def test_connection_removal_uses_first_access_written_during_execstop(self):
+        self.seed_connection_removal_access_log(retired_first=True)
+        path = self.box.paths.access_log
+        accepted = path.read_bytes()
+        path.write_bytes(b"")
+
+        def stop(*_args, **_kwargs):
+            path.write_bytes(accepted)
+            sync = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+            self.assertEqual(sync.exit_code, 0, sync.stderr)
+            return self.processes.ok()
+
+        self.processes.script({STOP: stop})
+        self.cli("remove-connection", "vless-reality")
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+
+    def test_legacy_traffic_keeps_original_default_when_connection_is_disabled_during_catch_up(self):
+        primary, alternate = self.seed_connection_removal_with_aggregate_only(disable_alternate=False)
+        stats = {"stat": [
+            {"name": f"user>>>{email}>>>traffic>>>uplink", "value": value}
+            for email, value in ((primary, 175), (alternate, 30))
+        ]}
+        self.processes.script({STOP: self.processes.ok(), self.stats_command: self.processes.ok(json.dumps(stats))})
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        self.box.paths.access_log.write_bytes(filler * (1024 * 1024 // len(filler) + 1))
+
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(100,)])
+        self.cli("disable", "alice", "--connection", "vless-reality")
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+        self.assertEqual(self.query(
+            "SELECT connection_tag,incoming_bytes FROM credential_traffic_totals "
+            "WHERE client_name='alice' ORDER BY connection_tag"
+        ), [("vless-reality", 175), ("vless-reality-2", 0)])
+
+    def script_connection_removal_backlog_in_execstop(self, *, include_retired_access=True):
+        path = self.box.paths.access_log
+        if include_retired_access:
+            _, alternate = self.seed_connection_removal_access_log(retired_first=True)
+            accepted = path.read_bytes()
+        else:
+            _, alternate = self.seed_connection_removal_with_aggregate_only(disable_alternate=True)
+            accepted = b""
+        path.write_bytes(b"")
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+
+        def stop(*_args, **_kwargs):
+            path.write_bytes(filler * (1024 * 1024 // len(filler) + 1) + accepted)
+            sync = self.box.run_cli("traffic-sync", "--quiet", "--exec-stop")
+            self.assertEqual(sync.exit_code, 0, sync.stderr)
+            return self.processes.ok()
+
+        self.processes.script({STOP: [stop, self.processes.ok()]})
+        return alternate
+
+    def test_connection_removal_rolls_back_if_a_new_backlog_hides_legacy_owner(self):
+        self.script_connection_removal_backlog_in_execstop()
+        original = self.box.paths.config.read_bytes()
+        result = self.box.run_cli("client", "remove-connection", "vless-reality")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Retry connection removal after log catch-up", result.stderr)
+        self.assertEqual(self.box.paths.config.read_bytes(), original)
+        self.assertEqual(len(self.query("SELECT connection_tag FROM client_credentials WHERE client_name='alice'")), 2)
+
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        for _ in range(2):
+            sync = self.box.run_cli("traffic-sync", "--quiet")
+            self.assertEqual(sync.exit_code, 0, sync.stderr)
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+
+    def test_regular_sync_recovers_final_legacy_sample_after_interrupted_removal(self):
+        self.script_connection_removal_backlog_in_execstop()
+        with mock.patch.object(connections_service, "compensate", side_effect=SystemExit(77)):
+            result = self.box.run_cli("client", "remove-connection", "vless-reality")
+        self.assertEqual(result.exit_code, 77, result.stderr)
+        self.assertEqual(self.query("SELECT connection_tag FROM client_credentials WHERE client_name='alice'"),
+                         [("vless-reality-2",)])
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(100,)])
+
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        for _ in range(2):
+            sync = self.box.run_cli("traffic-sync", "--quiet")
+            self.assertEqual(sync.exit_code, 0, sync.stderr)
+
+        self.assertEqual(self.query("SELECT incoming_bytes FROM traffic_totals WHERE client_name='alice'"), [(175,)])
+        self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
+
+    def test_stale_handoff_uses_original_horizon_despite_later_access_and_unread_data(self):
+        alternate = self.script_connection_removal_backlog_in_execstop(include_retired_access=False)
+        with mock.patch.object(connections_service, "compensate", side_effect=SystemExit(77)):
+            result = self.box.run_cli("client", "remove-connection", "vless-reality")
+        self.assertEqual(result.exit_code, 77, result.stderr)
+        self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+        self.cli("enable", "alice")
+        path = self.box.paths.access_log
+        filler = b"2026/10/06 11:59:45 accepted tcp:example.com:443 email: other\n"
+        with path.open("ab") as log:
+            log.write(f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {alternate}\n".encode())
+            log.write(filler * (2 * 1024 * 1024 // len(filler) + 1))
+
+        self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        self.assertEqual(self.query("SELECT incoming_bytes,last_online_at,last_online_source FROM traffic_totals"),
+                         [(175, "2026-10-06T12:00:00Z", "traffic")])
+        offset, = self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'")[0]
+        self.assertLess(offset, path.stat().st_size)
+        self.assertEqual(self.query("SELECT key FROM manager_metadata WHERE key='clients.trafficHandoff'"), [])
 
     def test_remove_connection_rollback_restores_legacy_baseline_chosen_by_access_log(self):
         self.seed_connection_removal_access_log(retired_first=True)

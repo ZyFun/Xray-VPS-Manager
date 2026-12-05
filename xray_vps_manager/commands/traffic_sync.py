@@ -8,13 +8,14 @@ from xray_vps_manager.traffic.sync import run
 
 
 def usage():
-    print("Usage: xray-traffic-sync [--quiet] [--exec-stop]")
+    print("Usage: xray-traffic-sync [--quiet] [--exec-stop | --archive-catch-up]")
 
 
 @command_entry("traffic-sync")
 def main():
     progress = (lambda message: None) if "--quiet" in sys.argv else print
-    sys.exit(0 if run(progress, exec_stop="--exec-stop" in sys.argv) else 1)
+    synced = run(progress, exec_stop="--exec-stop" in sys.argv, archive_catch_up="--archive-catch-up" in sys.argv)
+    sys.exit(0 if synced else 1)
 
 
 if __name__ == "__main__":

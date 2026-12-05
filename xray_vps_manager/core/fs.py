@@ -7,16 +7,80 @@ import pwd
 import re
 import shutil
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, Iterable, Optional
 
 
-def read_from_offset(path: Path, offset: int) -> tuple[bytes, int]:
-    """Прочитать файл с указанной позиции и вернуть данные с новым смещением."""
-    with path.open("rb") as source:
-        source.seek(offset)
-        return source.read(), source.tell()
+@dataclass(frozen=True)
+class LineBatch:
+    data: bytes
+    inode: int
+    start: int
+    offset: int
+    more: bool
+    truncated: bool = False
+    partial_through: int | None = None
+
+
+def read_line_batch(
+    path: Path, *, inode: int | None, offset: int, limit: int, sealed: bool = False,
+    previous_extent: tuple[int, int] | None = None,
+) -> LineBatch:
+    """Вернуть полные строки LF и позицию чтения в открытом файле."""
+    with path.open("rb", buffering=0) as source:
+        stat_info = os.fstat(source.fileno())
+        same_inode = inode == stat_info.st_ino
+        known_size = offset if same_inode else 0
+        if previous_extent is not None and previous_extent[0] == stat_info.st_ino:
+            known_size = max(known_size, previous_extent[1])
+        truncated = stat_info.st_size < known_size
+        if not same_inode or truncated or offset < 0:
+            offset = 0
+        starts_at_line = True
+        if offset:
+            source.seek(offset - 1)
+            previous = source.read(1)
+            if not previous:
+                # Файл обрезали между fstat и чтением. Следующий прогон сверит позицию заново.
+                return LineBatch(b"", stat_info.st_ino, offset, offset, True)
+            starts_at_line = previous == b"\n"
+        budget = limit - bool(offset)
+        data = source.read(budget)
+        end_of_file = os.fstat(source.fileno()).st_size
+
+    return complete_line_batch(
+        data, inode=stat_info.st_ino, offset=offset, budget=budget, end_of_file=end_of_file,
+        starts_at_line=starts_at_line, sealed=sealed, truncated=truncated,
+    )
+
+
+def complete_line_batch(
+    data: bytes, *, inode: int, offset: int, budget: int, end_of_file: int,
+    starts_at_line: bool, sealed: bool, truncated: bool = False,
+) -> LineBatch:
+    # После пропуска слишком длинной строки продолжаем отбрасывать её до LF.
+    start = 0
+    if not starts_at_line:
+        newline = data.find(b"\n")
+        start = len(data) if newline == -1 else newline + 1
+    end = data.rfind(b"\n", start) + 1
+    consumed = end or start
+    if not consumed and len(data) == budget:
+        # Целая порция без LF: иначе эта строка заблокирует чтение следующих.
+        consumed = len(data)
+    if sealed and offset + len(data) >= end_of_file:
+        # Закрытый архив больше не дополнит последнюю незавершённую запись.
+        consumed = len(data)
+    read_end = offset + len(data)
+    file_end = max(end_of_file, read_end)
+    cursor = offset + consumed
+    # Курсор остаётся перед частичной строкой, но все доступные полные строки
+    # уже прочитаны, если буфер дошёл до фактического конца файла.
+    partial_through = file_end if not sealed and read_end == file_end and cursor < file_end else None
+    return LineBatch(data[start:end] if end else b"", inode, offset + start, cursor,
+                     cursor < file_end, truncated, partial_through)
 
 
 def replace_directory(source: Path, destination: Path, prepare: Optional[Callable[[Path], None]] = None) -> None:

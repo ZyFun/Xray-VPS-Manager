@@ -12,3 +12,6 @@ ExecStart=-/usr/local/sbin/xray-client enforce-limits --quiet
 ExecStart=-/usr/local/sbin/xray-client expire-due --quiet
 ExecStart=-/usr/local/sbin/xray-telegram notify-expiry --quiet
 ExecStart=-/usr/local/sbin/xray-telegram notify-daily-summary --quiet
+ExecStartPost=-/usr/local/sbin/xray-traffic-sync --quiet --archive-catch-up
+ExecStartPost=-/usr/local/sbin/xray-traffic-sync --quiet --archive-catch-up
+ExecStartPost=-/usr/local/sbin/xray-traffic-sync --quiet --archive-catch-up

@@ -6,9 +6,45 @@ import sqlite3
 from typing import Any
 
 from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import settings
 from xray_vps_manager.db.repositories.base import decode_json, encode_json
 
 TRAFFIC_ACCESS_LOG_OFFSET = "traffic-access-log"
+_PENDING_ACCESS_KEY = "traffic.pendingAccessLog"
+
+
+def get_pending_access(connection: sqlite3.Connection) -> dict:
+    return decode_json(settings.get_metadata(connection, _PENDING_ACCESS_KEY))
+
+
+def save_pending_access(connection: sqlite3.Connection, pending: dict) -> None:
+    if pending:
+        settings.set_metadata(connection, _PENDING_ACCESS_KEY, encode_json(pending))
+    else:
+        settings.delete_metadata(connection, _PENDING_ACCESS_KEY)
+
+
+def online_observations(pending: dict | None):
+    if not pending:
+        return ()
+    return pending.get("observations", (pending,))
+
+
+def access_owner(name: str, client: dict) -> dict:
+    owner = {"identity": [name, client.get("created", "")]}
+    if client_id := client.get("id"):
+        owner["clientId"] = client_id
+    return owner
+
+
+def matches_access_owner(stored: dict, current: dict | None) -> bool:
+    if not current or stored["identity"][0] != current["identity"][0]:
+        return False
+    if client_id := stored.get("clientId"):
+        return client_id == current.get("clientId")
+    # Совместимость с ожидающими отметками, записанными без UUID.
+    created = stored["identity"][1]
+    return bool(created) and created == current["identity"][1]
 
 
 def upsert_traffic_entry(connection: sqlite3.Connection, name: str, entry: dict[str, Any]) -> None:

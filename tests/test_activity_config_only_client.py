@@ -65,7 +65,7 @@ class ConfigOnlyClientTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(target, name, value))
         stack.enter_context(paths.use(replace(
             paths.paths(), manager_db=self.db_path, manager_lock=self.root / "manager.lock",
-            activity_lock=self.root / "activity.lock",
+            activity_lock=self.root / "activity.lock", traffic_lock=self.root / "traffic.lock",
         )))
         stack.enter_context(mock.patch.object(activity_repository, "ensure_dirs"))
         stack.enter_context(

@@ -1,19 +1,25 @@
 """Характеризация трафика T5 и регрессии записи истории дельтами (VIREI-247)."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import gzip
 import json
+import os
 from pathlib import Path
 import sqlite3
+import tracemalloc
 import unittest
 from unittest import mock
 
-from xray_vps_manager.core import clock
+from xray_vps_manager.core import access_log_files, clock, indexed_gzip
 from tests.support.sandbox import Sandbox
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
+from xray_vps_manager.traffic import sync as traffic_sync
+from xray_vps_manager.activity import raw_logs
+from xray_vps_manager.xray import accesslog
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "traffic_sync"
 MANAGER_TIMEZONE = "Europe/Moscow"
@@ -432,6 +438,10 @@ class TrafficT5Tests(unittest.TestCase):
         self.box = self.sandbox.box
         seed_golden(self.sandbox)
 
+    def access_log_state(self) -> dict:
+        with closing(self.sandbox.open()) as connection:
+            return sqlite_traffic.get_access_log_state(connection)
+
     def test_last_online_tracks_access_log_per_credential(self) -> None:
         access_log = self.box.paths.access_log
         access_log.write_bytes((FIXTURES / "access-prefix.log").read_bytes())
@@ -466,17 +476,14 @@ class TrafficT5Tests(unittest.TestCase):
         seen = ("2026-10-20T22:21:20Z", "access-log", "2026-10-20T22:21:20Z")
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], seen)
         self.assertEqual(self.sandbox.rows("credential_traffic_totals")[1][7:10], seen)
-        with closing(self.sandbox.open()) as connection:
-            self.assertEqual(
-                connection.execute("SELECT offset FROM file_offsets WHERE name = 'traffic-access-log'").fetchone()[0],
-                len(payload),
-            )
+        self.assertEqual(self.access_log_state()["offset"], payload.rfind(b"\n") + 1)
 
-    def test_reads_unprocessed_access_log_tail_in_one_call(self) -> None:
-        """Текущее поведение, баг XR-REV-039"""
+    def test_reads_unprocessed_access_log_tail_in_bounded_runs(self) -> None:
+        """XR-REV-039 исправлен: чтение ограничено, граница неполной строки переносится на следующий прогон."""
         access_log = self.box.paths.access_log
         prefix = (FIXTURES / "access-prefix.log").read_bytes()
         tail = (FIXTURES / "access-tail.log").read_bytes()
+        first_line, second_line = tail.splitlines(keepends=True)
         access_log.write_bytes(prefix)
         self.sandbox.run(RUN1, "statsquery-run1.json")
         with access_log.open("ab") as log:
@@ -492,26 +499,843 @@ class TrafficT5Tests(unittest.TestCase):
             watched = mock.MagicMock(wraps=handle)
             watched.__enter__.return_value = watched
             watched.__exit__.side_effect = handle.__exit__
-            watched.__iter__.side_effect = lambda: iter(handle)
 
             def record_read(size=-1, /):
                 offset = handle.tell()
                 data = handle.read(size)
-                reads.append((offset, size, data))
+                reads.append((offset, size, len(data)))
                 return data
 
             watched.read.side_effect = record_read
             return watched
 
-        with mock.patch.object(Path, "open", watch_access_log):
+        limit = 200
+        first_offset = len(prefix) + len(first_line)
+        final_offset = len(prefix) + len(tail)
+        with (
+            mock.patch.object(Path, "open", watch_access_log),
+            mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", limit),
+            mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse,
+        ):
             self.sandbox.run(RUN2, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], first_offset)
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], final_offset)
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], final_offset)
 
-        self.assertEqual(reads, [(len(prefix), -1, tail)])
+        self.assertEqual(parse.call_args_list, [mock.call(first_line.decode()), mock.call(second_line.decode())])
+        self.assertEqual(reads, [
+            (len(prefix) - 1, 1, 1), (len(prefix), limit - 1, limit - 1),
+            (first_offset - 1, 1, 1), (first_offset, limit - 1, len(second_line)),
+            (final_offset - 1, 1, 1), (final_offset, limit - 1, 0),
+        ])
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:36:24Z")
+
+    def test_resumes_partial_utf8_record_when_xray_appends_its_end(self) -> None:
+        access_log = self.box.paths.access_log
+        prefix = (FIXTURES / "access-prefix.log").read_bytes()
+        first_line = (FIXTURES / "access-tail.log").read_bytes().splitlines()[0]
+        line = first_line.replace(b"three.example", "café.example".encode()) + b"\r\n"
+        split = line.index("é".encode()) + 1
+        access_log.write_bytes(prefix + line[:split])
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        self.assertEqual(self.access_log_state()["offset"], len(prefix))
+
+        with access_log.open("ab") as log:
+            log.write(line[split:])
+        with mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse:
+            # С учётом байта перед смещением LF находится ровно на границе порции.
+            with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", len(line) + 1):
+                self.sandbox.run(RUN2, "statsquery-run1.json")
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+        parse.assert_called_once_with(line.decode())
+        self.assertEqual(self.access_log_state()["offset"], len(prefix) + len(line))
+        self.assertEqual(self.sandbox.rows("credential_traffic_totals")[0][7], "2026-10-20T22:36:24Z")
+
+    def test_restarts_at_file_beginning_after_truncation_or_rotation(self) -> None:
+        access_log = self.box.paths.access_log
+        prefix = (FIXTURES / "access-prefix.log").read_bytes()
+        tail = (FIXTURES / "access-tail.log").read_bytes()
+        access_log.write_bytes(prefix)
+        self.sandbox.run(RUN1, "statsquery-run1.json")
+        initial = self.access_log_state()
+
+        shorter = tail.splitlines(keepends=True)[0]
+        access_log.write_bytes(shorter)
+        self.assertEqual(access_log.stat().st_ino, initial["inode"])
+        self.sandbox.run(RUN2, "statsquery-run1.json")
+        self.assertEqual(self.access_log_state()["offset"], len(shorter))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:36:24Z")
+
+        access_log.rename(access_log.with_suffix(".log.1"))
+        rotated = tail.replace(b"22:36:24", b"22:51:24")
+        access_log.write_bytes(rotated)
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertNotEqual(initial["inode"], self.access_log_state()["inode"])
+        self.assertEqual(self.access_log_state()["inode"], access_log.stat().st_ino)
+        self.assertEqual(self.access_log_state()["offset"], len(rotated))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:51:24Z")
+
+    def test_skips_oversized_record_through_its_newline(self) -> None:
+        access_log = self.box.paths.access_log
+        limit = 256
+        skipped = b"x" * limit + (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[0]
+        following = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        access_log.write_bytes(skipped + following)
+        with (
+            mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", limit),
+            mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse,
+        ):
+            self.sandbox.run(RUN1, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], limit)
+            self.sandbox.run(RUN2, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], len(skipped))
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+        parse.assert_called_once_with(following.decode())
+        self.assertEqual(self.access_log_state()["offset"], len(skipped) + len(following))
+
+    def test_truncation_ends_the_legacy_horizon_before_new_events(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path.write_bytes(other * 4)
+        inode = path.stat().st_ino
+        stats = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, stats)
+            self.assertGreater(self.access_log_state()["offset"], len(accepted))
+            path.write_bytes(accepted)
+            self.assertEqual(path.stat().st_ino, inode)
+            self.sandbox.run(RUN3, stats)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+        trojan = self.sandbox.rows("credential_traffic_totals")[0]
+        self.assertEqual(trojan[1], "trojan-tls")
+        self.assertEqual(trojan[7:10], ("2026-10-20T22:36:24Z", "access-log", "2026-10-20T22:36:24Z"))
+
+    def test_truncation_resolves_a_stats_sample_waiting_for_previous_contents(self) -> None:
+        path = self.box.paths.access_log
+        other = b"x" * 63 + b"\n"
+        path.write_bytes(other * 10)
+        inode = path.stat().st_ino
+        stats = {ALICE_VLESS: (101, 201), ALICE_TROJAN: (10, 20)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.sandbox.run(RUN2, stats)
+            self.assertEqual(self.access_log_state()["offset"], 256)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], ALICE_SEEN)
+            path.write_bytes(other)
+            self.assertEqual(path.stat().st_ino, inode)
+            self.sandbox.run(RUN3, stats)
+
+        self.assertEqual(self.access_log_state()["offset"], len(other))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], (STAMP2, "traffic", None))
         with closing(self.sandbox.open()) as connection:
-            self.assertEqual(
-                connection.execute("SELECT offset FROM file_offsets WHERE name = 'traffic-access-log'").fetchone()[0],
-                len(prefix) + len(tail),
-            )
+            self.assertEqual(sqlite_traffic.get_pending_access(connection), {})
+
+    def _start_queued_truncation(self):
+        path = self.box.paths.access_log
+        filler = b"x" * 63 + b"\n"
+        path.write_bytes(filler * 20)
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(log=lambda _: None), 0)
+        archive, = access_log_files.traffic_archives(path)
+        path.write_bytes(filler * 10)
+        return path, archive
+
+    def test_truncation_while_reading_archive_keeps_legacy_owner_from_old_contents(self) -> None:
+        path, archive = self._start_queued_truncation()
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        stats = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        old = path.stat()
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.sandbox.run(RUN2, stats)
+            with closing(self.sandbox.open()) as connection:
+                pending = sqlite_traffic.get_pending_access(connection)
+            self.assertEqual(pending["legacyHorizons"]["alice"], [old.st_ino, old.st_size])
+
+            path.write_bytes(accepted)
+            self.assertEqual(path.stat().st_ino, old.st_ino)
+            self.sandbox.run(RUN3, stats)
+            self.assertTrue(archive.exists())
+            self.assertEqual(self.access_log_state()["inode"], archive.stat().st_ino)
+            for _ in range(6):
+                self.sandbox.run(RUN3, stats)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+        self.assertEqual(self.access_log_state()["offset"], len(accepted))
+
+    def test_truncation_while_reading_archive_resolves_old_online_sample_separately(self) -> None:
+        path, archive = self._start_queued_truncation()
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        stats = {ALICE_VLESS: (100, 200), ALICE_TROJAN: (12, 22)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.sandbox.run(RUN2, stats)
+            path.write_bytes(accepted)
+            self.sandbox.run(RUN3, stats)
+            self.assertTrue(archive.exists())
+            for _ in range(6):
+                self.sandbox.run(RUN3, stats)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], (STAMP2, "traffic", "2026-10-20T22:36:24Z"))
+        self.assertEqual(self.access_log_state()["offset"], len(accepted))
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(sqlite_traffic.get_pending_access(connection), {})
+
+    def test_peak_memory_stays_bounded_for_large_access_log_tails(self) -> None:
+        access_log = self.box.paths.access_log
+        line = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        block = line * (65536 // len(line))
+        mib = 1024 * 1024
+        limit = traffic_sync.ACCESS_LOG_READ_LIMIT
+        peaks = []
+        for size in (4 * mib, 32 * mib):
+            with access_log.open("wb") as log:
+                for _ in range((size + len(block) - 1) // len(block)):
+                    log.write(block)
+            with closing(self.sandbox.open()) as connection:
+                sqlite_traffic.upsert_access_log_state(connection, {"path": str(access_log), "offset": 0})
+
+            tracemalloc.start()
+            try:
+                self.sandbox.run(RUN2, "statsquery-run1.json")
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(self.access_log_state()["offset"], limit // len(line) * len(line))
+
+        self.assertLess(max(peaks), 3 * mib, peaks)
+        self.assertLess(abs(peaks[1] - peaks[0]), 256 * 1024, peaks)
+
+    def test_legacy_counters_follow_first_credential_past_limit_across_reset(self) -> None:
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        self.box.paths.access_log.write_bytes(unknown * 5 + accepted)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 400):
+            self.sandbox.run(RUN1, {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)})
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_000, 20_000))
+            self.sandbox.run(RUN2, {ALICE_VLESS: (3, 4), ALICE_TROJAN: (5, 7)})
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_000, 20_000))
+            self.sandbox.run(RUN3, {ALICE_VLESS: (3, 4), ALICE_TROJAN: (5, 7)})
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:6], (10_023, 20_031, 8, 11))
+        credentials = {row[1]: row[3:5] for row in self.sandbox.rows("credential_traffic_totals") if row[0] == "alice"}
+        self.assertEqual(credentials, {"trojan-tls": (10_020, 20_027), "vless-reality": (3, 4)})
+        self.assertIn(("alice", "2026-10-21", 1, 23, 31), self.sandbox.rows("traffic_history"))
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(sqlite_traffic.get_pending_access(connection), {})
+
+    def test_catch_up_uses_access_time_or_keeps_the_actual_stats_sample_time(self) -> None:
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        self.box.paths.access_log.write_bytes(unknown * 2 + accepted)
+        stats = {ALICE_VLESS: (100, 200), ALICE_TROJAN: (11, 25), BOB: (45, 52)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, stats)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], ALICE_SEEN)
+            self.sandbox.run(RUN3, stats)
+
+        rows = {row[0]: row[6:9] for row in self.sandbox.rows("traffic_totals")}
+        self.assertEqual(rows["alice"], ("2026-10-20T22:36:24Z", "access-log", "2026-10-20T22:36:24Z"))
+        self.assertEqual(rows["bob"], (STAMP2, "traffic", None))
+
+    def test_legacy_owner_is_resolved_at_first_sample_boundary_during_append(self) -> None:
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path = self.box.paths.access_log
+        path.write_bytes(unknown * 4)
+        samples = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 400):
+            self.sandbox.run(RUN1, samples)
+            with path.open("ab") as log:
+                log.write(later)
+            self.sandbox.run(RUN2, samples)
+            self.assertEqual(self.access_log_state()["offset"], 4 * len(unknown))
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+            self.sandbox.run(RUN3, samples)
+        credentials = {row[1]: row[3:5] for row in self.sandbox.rows("credential_traffic_totals") if row[0] == "alice"}
+        self.assertEqual(credentials, {"vless-reality": (10_040, 20_040), "trojan-tls": (0, 0)})
+
+    def test_partial_line_keeps_cursor_without_deferring_legacy_samples(self) -> None:
+        path = self.box.paths.access_log
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path.write_bytes(accepted[:10])
+        for extra, instant in enumerate((RUN1, RUN2, RUN3)):
+            stats = {ALICE_VLESS: (150 + extra, 260 + extra), ALICE_TROJAN: (125 + extra, 240 + extra)}
+            self.sandbox.run(instant, stats)
+            self.assertEqual(self.access_log_state()["offset"], 0)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040 + extra * 2, 20_040 + extra * 2))
+
+        with path.open("ab") as log:
+            log.write(accepted[10:])
+        with mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parser:
+            self.sandbox.run(RUN3, stats)
+            self.sandbox.run(RUN3, stats)
+
+        parser.assert_called_once_with(accepted.decode())
+        self.assertEqual(self.access_log_state()["offset"], len(accepted))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+
+    def test_catch_up_at_partial_line_completes_legacy_sample_from_prior_batch(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path.write_bytes(other * 4 + b"2026/10/20")
+        samples = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, samples)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_000, 20_000))
+            self.sandbox.run(RUN3, samples)
+
+        self.assertEqual(self.access_log_state()["offset"], len(other) * 4)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+
+    def test_partial_line_completed_after_initial_snapshot_cannot_choose_legacy_owner(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path.write_bytes(other * 4 + accepted[:10])
+        samples = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, samples)
+            with path.open("ab") as log:
+                log.write(accepted[10:])
+            self.sandbox.run(RUN3, samples)
+            self.sandbox.run(RUN3, samples)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+
+    def test_old_access_event_does_not_hide_newer_stats_sample(self) -> None:
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        self.box.paths.access_log.write_bytes(unknown * 2 + accepted)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, {ALICE_VLESS: (100, 200), ALICE_TROJAN: (10, 20)})
+            self.sandbox.run(RUN3, {ALICE_VLESS: (100, 200), ALICE_TROJAN: (11, 25)})
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], (STAMP3, "traffic", "2026-10-20T22:36:24Z"))
+
+    def test_old_access_event_does_not_hide_later_staged_legacy_delta(self) -> None:
+        self._check_staged_legacy_online(append_matching_event=False)
+
+    def test_later_access_event_overrides_stats_time_in_its_staged_legacy_interval(self) -> None:
+        self._check_staged_legacy_online(append_matching_event=True)
+
+    def _check_staged_legacy_online(self, *, append_matching_event: bool) -> None:
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path = self.box.paths.access_log
+        path.write_bytes(unknown * 4 + accepted.replace(b"22:36:24", b"22:20:00"))
+        old = "2026-10-20T22:20:00Z"
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN1, {ALICE_VLESS: (0, 0), ALICE_TROJAN: (125, 240)})
+            if append_matching_event:
+                with path.open("ab") as log:
+                    log.write(accepted.replace(b"22:36:24", b"22:41:00"))
+            samples = {ALICE_VLESS: (0, 0), ALICE_TROJAN: (130, 245)}
+            self.sandbox.run(RUN2, samples)
+            self.sandbox.run(RUN3, samples)
+            if append_matching_event:
+                self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:10], (old, "access-log", old, STAMP2))
+                self.assertLess(self.access_log_state()["offset"], path.stat().st_size)
+                with closing(self.sandbox.open()) as connection:
+                    pending = sqlite_traffic.get_pending_access(connection)["online"][ALICE_TROJAN]
+                self.assertEqual(pending["observations"][0]["stamp"], STAMP2)
+                self.sandbox.run(RUN3, samples)
+                latest = "2026-10-20T22:41:00Z"
+                expected = (latest, "access-log", latest, STAMP2)
+            else:
+                expected = (STAMP2, "traffic", old, STAMP2)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:10], expected)
+        credentials = {row[:2]: row[7:11] for row in self.sandbox.rows("credential_traffic_totals")}
+        self.assertEqual(credentials["alice", "trojan-tls"], expected)
+        self.assertEqual(self.access_log_state()["offset"], path.stat().st_size)
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(sqlite_traffic.get_pending_access(connection), {})
+
+    def test_stats_online_advances_while_new_samples_and_unread_log_keep_growing(self) -> None:
+        path = self.box.paths.access_log
+        other = b"x" * 63 + b"\n"
+        path.write_bytes(other * 8)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            for step in range(7):
+                if step:
+                    with path.open("ab") as log:
+                        log.write(other * 4)
+                samples = {ALICE_VLESS: (101 + step, 201 + step), ALICE_TROJAN: (10, 20)}
+                self.sandbox.run(RUN2 + timedelta(minutes=step), samples)
+                if step == 2:
+                    self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:8], (STAMP2, "traffic"))
+
+            self.assertEqual(self.access_log_state()["offset"], 1408)
+            self.assertGreater(path.stat().st_size, self.access_log_state()["offset"])
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:48:00Z")
+            for _ in range(4):
+                self.sandbox.run(RUN3, samples)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:8], ("2026-10-20T22:51:00Z", "traffic"))
+
+    def test_access_event_resolves_only_the_pending_stats_interval_it_belongs_to(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(other * 4 + accepted)
+        latest = RUN2 + timedelta(minutes=1)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, {ALICE_VLESS: (100, 200), ALICE_TROJAN: (11, 21)})
+            with path.open("ab") as log:
+                log.write(other * 4)
+            samples = {ALICE_VLESS: (100, 200), ALICE_TROJAN: (12, 22)}
+            self.sandbox.run(latest, samples)
+            self.sandbox.run(RUN3, samples)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:8], ("2026-10-20T22:36:24Z", "access-log"))
+            for _ in range(3):
+                self.sandbox.run(RUN3, samples)
+
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9],
+                         ("2026-10-20T22:46:00Z", "traffic", "2026-10-20T22:36:24Z"))
+
+    def test_managed_rotation_preserves_unread_tail_and_late_append(self) -> None:
+        path = self.box.paths.access_log
+        unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
+        current = first.replace(b"22:36:24", b"22:51:24")
+        path.write_bytes(unknown * 2 + first)
+        inode = path.stat().st_ino
+        with (
+            mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310),
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse,
+        ):
+            self.sandbox.run(RUN1, "statsquery-run1.json")
+            self.assertEqual(self.access_log_state()["offset"], len(unknown) * 2)
+
+            with path.open("ab") as old_xray_log:
+                def restart():
+                    old_xray_log.write(second)
+                    old_xray_log.flush()
+                    return self.box.processes.ok()
+
+                with mock.patch.object(raw_logs, "restart_xray", side_effect=restart):
+                    self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+
+            self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 1)
+            archive, = access_log_files.traffic_archives(path)
+            self.assertEqual(archive.stat().st_ino, inode)
+            path.write_bytes(current)
+            self.sandbox.run(RUN2, "statsquery-run1.json")
+            self.assertTrue(archive.exists())
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+            self.assertFalse(archive.exists())
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(parse.call_args_list, [
+            mock.call(line.decode()) for line in (unknown, unknown, first, second, current)
+        ])
+        self.assertEqual(self.access_log_state()["inode"], path.stat().st_ino)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:51:24Z")
+
+    def test_retry_rotation_compacts_each_inode_once_after_interruption_before_rename(self) -> None:
+        path = self.box.paths.access_log
+        earlier = b"earlier log record\n"
+        later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(earlier)
+        messages = []
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(raw_logs, "restart_xray", side_effect=[self.box.processes.result(1), self.box.processes.ok()]),
+            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 1)
+            previous, = access_log_files.traffic_archives(path)
+            path.write_bytes(later)
+            old_inode = path.stat().st_ino
+            stamp = access_log_files.next_traffic_archive_stamp(path, RUN3)
+            dangling = access_log_files.retain_traffic_archive(path, stamp)
+            self.assertEqual(dangling.stat().st_ino, old_inode)
+            self.assertNotEqual(previous.stat().st_ino, old_inode)
+            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 0, messages)
+
+        self.assertFalse(dangling.exists())
+        references = access_log_files.traffic_archives(path)
+        self.assertEqual(len(references), 2)
+        self.assertEqual(sum(item.stat().st_ino == old_inode for item in references), 1)
+        self.assertTrue(all(item.with_suffix(".index").exists() for item in references))
+        payloads = [gzip.decompress(item.read_bytes()) for item in sorted(path.parent.glob(f"{path.name}.*.gz"))]
+        self.assertEqual(payloads, [earlier, later])
+        with mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse:
+            for _ in range(3):
+                self.sandbox.run(RUN3, "statsquery-run1.json")
+
+        self.assertEqual(parse.call_args_list, [mock.call(earlier.decode()), mock.call(later.decode())])
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+
+    def test_unfinished_rotation_does_not_treat_the_current_log_as_closed(self) -> None:
+        path = self.box.paths.access_log
+        record = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(record[:-10])
+        access_log_files.retain_traffic_archive(path, "20261020-223000000000Z")
+        result = self.box.run_cli("traffic-sync", "--quiet", "--archive-catch-up")
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.access_log_state(), {})
+        self.sandbox.run(RUN2, "statsquery-run1.json")
+        self.assertEqual(self.access_log_state()["offset"], 0)
+        self.assertIsNone(self.sandbox.rows("traffic_totals")[0][8])
+
+        with path.open("ab") as writer:
+            writer.write(record[-10:])
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.access_log_state()["offset"], len(record))
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+
+    def test_open_archive_is_drained_after_xray_resumes_writing_active_log(self) -> None:
+        path = self.box.paths.access_log
+        first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(first)
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+        archive, = access_log_files.traffic_archives(path)
+        self.sandbox.run(RUN2, "statsquery-run1.json")
+        self.assertTrue(archive.exists())
+        path.write_bytes(first.replace(b"22:36:24", b"22:51:24"))
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertFalse(archive.exists())
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:51:24Z")
+
+    def test_legacy_horizon_stays_in_archive_when_xray_is_still_writing_to_it(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path.write_bytes(other * 4)
+        before = path.stat()
+        stats = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
+        with path.open("ab") as old_log, mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            with (
+                mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+                mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
+                mock.patch.object(raw_logs, "record_rotation_error"),
+            ):
+                self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+            self.sandbox.run(RUN2, stats)
+            with closing(self.sandbox.open()) as connection:
+                pending = sqlite_traffic.get_pending_access(connection)
+            self.assertEqual(pending["legacyHorizons"]["alice"], [before.st_ino, before.st_size])
+            old_log.write(later)
+            old_log.flush()
+            self.sandbox.run(RUN3, stats)
+            self.sandbox.run(RUN3, stats)
+
+        self.assertEqual(path.stat().st_size, 0)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:4], (10_040, 20_040))
+        trojan = self.sandbox.rows("credential_traffic_totals")[0]
+        self.assertEqual(trojan[1], "trojan-tls")
+        self.assertEqual(trojan[7:10], ("2026-10-20T22:36:24Z", "access-log", "2026-10-20T22:36:24Z"))
+
+    def test_drained_open_archive_does_not_delay_stats_with_empty_active_log(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        path.write_bytes(other * 4)
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+        stats = {ALICE_VLESS: (101, 201), ALICE_TROJAN: (10, 20)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, stats)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], ALICE_SEEN)
+            self.sandbox.run(RUN3, stats)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9], (STAMP2, "traffic", None))
+        self.assertEqual(path.read_bytes(), b"")
+        self.assertEqual(len(access_log_files.traffic_archives(path)), 1)
+
+    def test_two_rotations_at_same_time_keep_both_unread_logs(self) -> None:
+        path = self.box.paths.access_log
+        first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
+        with (
+            mock.patch.object(raw_logs, "datetime", wraps=datetime) as wall_time,
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+        ):
+            wall_time.now.return_value = RUN2
+            for line in (first, second):
+                path.write_bytes(line)
+                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+
+        self.assertEqual([archive.read_bytes() for archive in access_log_files.traffic_archives(path)], [first, second])
+        self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 2)
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(access_log_files.traffic_archives(path), [])
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+
+    def test_second_open_archive_allows_first_to_be_drained_with_empty_live_log(self) -> None:
+        path = self.box.paths.access_log
+        first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        later = first.replace(b"22:36:24", b"22:51:24")
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+        ):
+            for line in (first, later):
+                path.write_bytes(line)
+                self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+
+        self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(len(access_log_files.traffic_archives(path)), 1)
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:51:24Z")
+
+    def test_scheduled_extra_runs_drain_archives_and_leave_active_log_for_regular_run(self) -> None:
+        path = self.box.paths.access_log
+        other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        with (
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310),
+        ):
+            for line in (accepted, accepted.replace(b"22:36:24", b"22:40:24")):
+                path.write_bytes(other * 2 + line)
+                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+            path.write_bytes(accepted.replace(b"22:36:24", b"22:51:24"))
+
+            self.sandbox.run(RUN3, "statsquery-run1.json")
+            self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
+            for _ in range(3):
+                result = self.box.run_cli("traffic-sync", "--archive-catch-up", "--quiet")
+                self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(access_log_files.traffic_archives(path), [])
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:40:24Z")
+
+            calls = len(self.box.processes.calls)
+            result = self.box.run_cli("traffic-sync", "--archive-catch-up", "--quiet")
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(len(self.box.processes.calls), calls)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:40:24Z")
+
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:51:24Z")
+
+    def test_compacted_archive_resumes_at_original_offset_under_read_limit(self) -> None:
+        path = self.box.paths.access_log
+        limit = traffic_sync.ACCESS_LOG_READ_LIMIT
+        filler = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
+        middle = filler * (limit // len(filler) + 1)
+        contents = first + middle + second + middle + first.replace(b"22:36:24", b"22:51:24")
+        path.write_bytes(contents)
+        inode = path.stat().st_ino
+
+        seen = []
+        iter_events = accesslog.iter_traffic_events
+
+        def remember_events(data, start):
+            for offset, event in iter_events(data, start):
+                if event.email == ALICE_TROJAN:
+                    seen.append(offset)
+                yield offset, event
+
+        inflated = []
+        create_decoder = indexed_gzip.zlib.decompressobj
+
+        def record_inflation(*args, **kwargs):
+            decoder = create_decoder(*args, **kwargs)
+            wrapped = mock.Mock(wraps=decoder)
+
+            def decompress(payload, length):
+                data = decoder.decompress(payload, length)
+                inflated.append(len(data))
+                wrapped.eof = decoder.eof
+                return data
+
+            wrapped.decompress.side_effect = decompress
+            return wrapped
+
+        with mock.patch.object(traffic_sync, "iter_traffic_events", remember_events):
+            self.sandbox.run(RUN2, "statsquery-run1.json")
+            offset = self.access_log_state()["offset"]
+            self.assertGreater(offset, limit - len(filler))
+            with (
+                mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", limit),
+                mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+                mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            ):
+                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+
+            reference, = access_log_files.traffic_archives(path)
+            compressed, = path.parent.glob(f"{path.name}.*.gz")
+            index = reference.with_suffix(".index")
+            self.assertEqual((reference.stat().st_ino, reference.stat().st_size), (inode, 0))
+            self.assertEqual(gzip.decompress(compressed.read_bytes()), contents)
+            self.assertTrue(index.exists())
+            self.assertEqual(self.access_log_state()["offset"], offset)
+
+            with mock.patch.object(indexed_gzip.zlib, "decompressobj", side_effect=record_inflation):
+                for _ in range(3):
+                    inflated.clear()
+                    result = self.box.run_cli("traffic-sync", "--archive-catch-up", "--quiet")
+                    self.assertEqual(result.exit_code, 0, result.stderr)
+                    self.assertLessEqual(sum(inflated), limit)
+                    if not reference.exists():
+                        break
+
+        self.assertEqual(seen, [len(first), len(first) + len(middle) + len(second), len(contents)])
+        self.assertEqual(self.access_log_state()["offset"], len(contents))
+        self.assertFalse(reference.exists())
+        self.assertFalse(index.exists())
+        self.assertTrue(compressed.exists())
+
+    def test_retention_removes_both_index_and_reference_to_expired_compressed_archive(self) -> None:
+        path = self.box.paths.access_log
+        path.write_bytes((FIXTURES / "access-tail.log").read_bytes())
+        with (
+            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+        reference, = access_log_files.traffic_archives(path)
+        compressed, = path.parent.glob(f"{path.name}.*.gz")
+        index = reference.with_suffix(".index")
+        self.assertTrue(index.exists())
+        expired = (RUN3 - timedelta(days=2)).timestamp()
+        os.utime(compressed, (expired, expired))
+
+        self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=RUN3), 1)
+        self.assertFalse(compressed.exists())
+        self.assertFalse(reference.exists())
+        self.assertFalse(index.exists())
+
+    def test_retention_keeps_recent_append_to_a_rotated_log_after_failed_restart(self) -> None:
+        self._check_recent_append_retention(compact=False)
+
+    def test_retention_age_follows_recent_append_when_the_queue_is_compressed(self) -> None:
+        self._check_recent_append_retention(compact=True)
+
+    def _check_recent_append_retention(self, *, compact: bool) -> None:
+        path = self.box.paths.access_log
+        first = b"old log line\n"
+        path.write_bytes(first)
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        now = raw_logs.datetime.now(timezone.utc)
+        expired = (now - timedelta(days=2)).timestamp()
+        with (
+            path.open("ab") as writer,
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(raw_logs.settings, "xray_access_log_retention_days", return_value=1),
+            mock.patch.object(raw_logs, "restart_xray", side_effect=[self.box.processes.result(1), self.box.processes.ok()]),
+            mock.patch.object(
+                raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0 if compact else raw_logs.MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES,
+            ),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+            oldest, = access_log_files.traffic_archives(path)
+            compressed, = path.parent.glob(f"{path.name}.*.gz")
+            os.utime(compressed, (expired, expired))
+            writer.write(accepted)
+            writer.flush()
+            os.utime(oldest, (now.timestamp(),) * 2)
+            source_mtime = oldest.stat().st_mtime_ns
+            self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+
+        sealed, = access_log_files.traffic_archives(path)
+        self.assertEqual(sealed.suffix, ".sealed")
+        self.assertTrue(compressed.exists())
+        if compact:
+            self.assertEqual(sealed.stat().st_size, 0)
+            self.assertTrue(sealed.with_suffix(".index").exists())
+            self.assertEqual(compressed.stat().st_mtime_ns, source_mtime)
+        else:
+            self.assertEqual(sealed.read_bytes(), first + accepted)
+        self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=now), 0)
+
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+        self.assertFalse(sealed.exists())
+        self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=now + timedelta(days=2)), 1)
+        self.assertFalse(compressed.exists())
+
+    def test_compaction_releases_only_enough_closed_archives_to_meet_queue_limit(self) -> None:
+        path = self.box.paths.access_log
+        contents = (FIXTURES / "access-tail.log").read_bytes()
+        with (
+            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", len(contents)),
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+        ):
+            for _ in range(2):
+                path.write_bytes(contents)
+                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+
+        oldest, newest = access_log_files.traffic_archives(path)
+        self.assertEqual(oldest.stat().st_size, 0)
+        self.assertTrue(oldest.with_suffix(".index").exists())
+        self.assertEqual(newest.read_bytes(), contents)
+        self.assertFalse(newest.with_suffix(".index").exists())
+
+    def test_compaction_failure_preserves_raw_queue_and_cleans_staging(self) -> None:
+        path = self.box.paths.access_log
+        contents = (FIXTURES / "access-tail.log").read_bytes()
+        path.write_bytes(contents)
+        messages = []
+        with (
+            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(access_log_files, "publish_indexed_gzip", side_effect=OSError("fixture failure")),
+        ):
+            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 1)
+
+        reference, = access_log_files.traffic_archives(path)
+        self.assertEqual(reference.read_bytes(), contents)
+        self.assertFalse(path.with_name(f".{path.name}.traffic-staging").exists())
+        self.assertIn("ERROR: access log compaction failed: fixture failure", messages)
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+        self.assertFalse(reference.exists())
 
     def test_reports_and_limits_keep_raw_traffic_with_total_multiplier(self) -> None:
         env = self.box.paths.server_env
