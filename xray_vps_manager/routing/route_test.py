@@ -8,10 +8,16 @@ from subprocess import CompletedProcess
 import time
 
 from xray_vps_manager.core import process
-
+from xray_vps_manager.core.errors import ManagerError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.xray import cascade as cascade_config, socks
 from xray_vps_manager.xray.apply import temporary_config
+
+
+class ProbeFailed(ManagerError):
+    def __init__(self) -> None:
+        # Ошибка уже показана до возврата конфига; при сбое возврата сохраняем «Проба: 1».
+        super().__init__(str(self.exit_code))
 
 
 @contextmanager

@@ -546,27 +546,6 @@
     "count": 1
   },
   {
-    "module": "commands.set_bypass",
-    "scope": "<module>",
-    "category": "subprocess",
-    "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "commands.set_bypass",
-    "scope": "access_log_lines_since",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='ACCESS_LOG_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='rb')], keywords=[])",
-    "count": 1
-  },
-  {
-    "module": "commands.set_bypass",
-    "scope": "run",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
     "module": "commands.telegram",
     "scope": "<module>",
     "category": "/usr/local/",

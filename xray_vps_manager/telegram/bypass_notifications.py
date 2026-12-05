@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.telegram import api, settings
 
 
@@ -29,7 +30,7 @@ def build_config_event_message(event: str, record: dict) -> str:
 
 
 def notify_config_event(event: str, record: dict) -> int:
-    db = settings.load_db_sql()
+    db = settings.load_db_sql(db_path=paths().manager_db)
     if not db.get("enabled") or not db.get("token") or not db.get("chatId"):
         return 0
     api.send_message(db, build_config_event_message(event, record))
