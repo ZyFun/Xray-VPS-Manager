@@ -11,13 +11,15 @@ from xray_vps_manager.caddy import model as caddy_model
 from xray_vps_manager.caddy import service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
 from xray_vps_manager.clients import connections, credentials, links, repository, routes, service, settings
-from xray_vps_manager.core import fs, process
+from xray_vps_manager.core import access_log_files, fs, process
 from xray_vps_manager.core.compensation import compensate
 from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, ManagerError, StateError, ValidationError
 from xray_vps_manager.core.locks import activity_lock, current_manager_operation, manager_lock, traffic_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_traffic_handoff
+from xray_vps_manager.db.repositories import traffic as sqlite_traffic
+from xray_vps_manager.xray import accesslog
 from xray_vps_manager.xray import apply as xray_apply
 from xray_vps_manager.xray import client_routes
 from xray_vps_manager.xray import config as xray
@@ -75,6 +77,8 @@ class _NewInboundPort:
 
 
 def _retire_connection_traffic(conn, config, previous, result, owner):
+    service.require_available_traffic_handoff(conn, owner)
+
     def emails(names):
         retired = {}
         for name in names:
@@ -86,6 +90,8 @@ def _retire_connection_traffic(conn, config, previous, result, owner):
         return retired
 
     retained = emails(result.detached_client_names)
+    removed = emails(result.removed_client_names)
+    legacy_owners = _connection_removal_legacy_owners(conn, previous, retained, removed, result.tag)
     prefer_retired_without_events = set()
     if retained:
         active_names = set()
@@ -104,9 +110,43 @@ def _retire_connection_traffic(conn, config, previous, result, owner):
         }
     return client_traffic_handoff.start_connection_removal(
         conn, owner=owner, tag=result.tag,
-        removed=emails(result.removed_client_names), retained=retained,
+        removed=removed, retained=retained,
         prefer_retired_without_events=prefer_retired_without_events,
+        legacy_owners=legacy_owners,
     )
+
+
+def _connection_removal_legacy_owners(conn, previous, retained, removed, tag):
+    pending = sqlite_traffic.get_pending_access(conn)
+    for name in retained.keys() | removed.keys():
+        retired_tags = (tag,) if name in retained else None
+        if not sqlite_traffic.prepare_legacy_retirement(conn, pending, name, retired_tags, previous["clients"][name]):
+            raise ConflictError("Traffic sync is resolving legacy counters. Retry connection removal after log catch-up.")
+    candidates = {}
+    for name in retained:
+        if sqlite_traffic.has_credential_traffic_totals(conn, name) or not sqlite_traffic.get_traffic_totals(conn, name):
+            continue
+        entry = previous["clients"][name]
+        for item in credentials.sorted_credentials(entry):
+            candidates[credentials.credential_email(name, entry, item)] = name
+    if not candidates:
+        return {}
+
+    names = set(candidates.values())
+    owners = {}
+    path = paths().access_log
+    try:
+        batch = access_log_files.read_traffic_batch(path, sqlite_traffic.get_access_log_state(conn))
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ConflictError(f"Cannot resolve legacy traffic counters from access.log: {exc}") from exc
+    for _, event in accesslog.iter_traffic_events(batch.lines.data):
+        if event.email in candidates:
+            owners.setdefault(candidates[event.email], event.email)
+    if names - owners.keys() and (batch.path != path or not batch.reached(batch.horizon)):
+        raise ConflictError("Traffic sync has unread access log records. Retry connection removal after log catch-up.")
+    return owners
 
 
 def _prepare_edit(edit, config, db, *, preview=False):
@@ -170,6 +210,9 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                 if restore:
                     undo.restore(conn)
                 if handoff_started:
+                    handoff = client_traffic_handoff.load(conn)
+                    if not restore and client_traffic_handoff.awaiting_legacy_access(handoff):
+                        raise ConflictError("Traffic sync has unread access log records. Retry connection removal after log catch-up.")
                     client_traffic_handoff.finish(conn, owner=owner, restore_credentials=restore)
 
         site_update = None

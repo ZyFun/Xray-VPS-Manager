@@ -15,7 +15,7 @@ from xray_vps_manager.core.fs import replace_file
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database, schema
-from xray_vps_manager.db.repositories import clients, connections, settings
+from xray_vps_manager.db.repositories import clients, connections, settings, traffic
 from xray_vps_manager.xray.config import load_config
 
 
@@ -168,6 +168,8 @@ def initialize(*, from_install: bool = False) -> None:
                     connections.upsert_connection(connection, tag, record)
                 for name, entry in records["clients"].items():
                     client_repository.save_client(connection, name, entry)
+                    for tag, credential in entry["credentials"].items():
+                        traffic.initialize_credential_counters(connection, name, tag, credential["client"]["email"])
                 settings.set_metadata(connection, legacy_key, "true")
             try:
                 data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()

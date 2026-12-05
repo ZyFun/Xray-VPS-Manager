@@ -68,6 +68,11 @@ class InstallTrafficSyncUnitTests(unittest.TestCase):
 
         self.assertEqual(test_command.TRAFFIC_SERVICE_COMMANDS, lines)
 
+    def test_unit_schedules_three_separate_archive_passes_after_regular_steps(self) -> None:
+        lines = directive_lines(unit_block("xray-traffic-sync.service"), "ExecStartPost")
+
+        self.assertEqual(lines, ["ExecStartPost=-/usr/local/sbin/xray-traffic-sync --quiet --archive-catch-up"] * 3)
+
     def test_xray_service_exec_stop_uses_the_final_sample_mode(self) -> None:
         block = unit_block("xray.service")
 

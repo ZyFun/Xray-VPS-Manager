@@ -33,6 +33,23 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(clock.local_midnight(date(2026, 3, 29), berlin).utcoffset(), timedelta(hours=1))
         self.assertEqual(clock.local_midnight(date(2026, 3, 30), berlin).utcoffset(), timedelta(hours=2))
 
+    def test_iter_dates_includes_both_endpoints_across_year(self):
+        start = date(2025, 12, 31)
+        end = date(2026, 1, 2)
+        self.assertEqual(list(clock.iter_dates(start, end)), [start, date(2026, 1, 1), end])
+        self.assertEqual(list(clock.iter_dates(start, start)), [start])
+        self.assertEqual(list(clock.iter_dates(end, start)), [])
+
+    def test_subtract_months_clamps_day_and_crosses_year(self):
+        for day, expected in (
+            (date(2024, 8, 31), date(2024, 2, 29)),
+            (date(2025, 8, 31), date(2025, 2, 28)),
+            (date(2026, 1, 31), date(2025, 7, 31)),
+            (date(2026, 3, 31), date(2025, 9, 30)),
+        ):
+            with self.subTest(day=day):
+                self.assertEqual(clock.subtract_months(day, 6), expected)
+
     def test_timezone_result_and_invalid_local_policy(self):
         with Sandbox(tz='Asia/Tokyo'):
             valid = clock.manager_timezone({'MANAGER_TIMEZONE': ' Europe/Moscow '})

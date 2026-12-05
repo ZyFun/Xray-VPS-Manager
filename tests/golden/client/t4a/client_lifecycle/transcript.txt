@@ -30,6 +30,8 @@ state:
 @@ -6 +8 @@
 -["vless-reality", "Reality", 443, "www.example.com", "www.example.com:443", "chrome", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{}"]
 +["vless-reality", "Reality", 443, "www.example.com", "www.example.com:443", "chrome", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"tcp\"}"]
+@@ -17,0 +20 @@
++["bob", "vless-reality", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -0,0 +1 @@
@@ -78,6 +80,8 @@ state:
 +["carol", "00000000-0000-4000-8000-000000000003", "carol|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-09T00:00:00+03:00", 3, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000003\",\"level\":0,\"email\":\"carol|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
 @@ -6,0 +8 @@
 +["carol", "vless-reality", "00000000-0000-4000-8000-000000000003", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000003\",\"level\":0,\"email\":\"carol|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
+@@ -20,0 +23 @@
++["carol", "vless-reality", "carol|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -1,0 +2 @@
@@ -120,6 +124,8 @@ state:
 +["dave", "00000000-0000-4000-8000-000000000004", "dave|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000004\",\"level\":0,\"email\":\"dave|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
 @@ -8,0 +10 @@
 +["dave", "vless-reality", "00000000-0000-4000-8000-000000000004", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000004\",\"level\":0,\"email\":\"dave|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
+@@ -23,0 +26 @@
++["dave", "vless-reality", "dave|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -2,0 +3 @@
@@ -233,6 +239,8 @@ state:
 @@ -13 +14 @@
 -["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"transport\":\"tcp\"}"]
 +["vless-reality-2", "Second", 8443, "cdn.example", "cdn.example:443", "firefox", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "fedcba9876543210", "2026-10-06T12:00:00Z", "{\"security\":\"reality\",\"transport\":\"tcp\"}"]
+@@ -25,0 +27 @@
++["bob", "vless-reality-2", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -4,0 +5 @@
@@ -531,6 +539,8 @@ state:
 @@ -7 +7 @@
 -["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"level\":0}", "{}", "{}"]
 +["alice", "vless-reality-2", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality-2\",\"level\":0}", "{}", "{}"]
+@@ -25,0 +26 @@
++["alice", "vless-reality-2", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality-2", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -9,0 +10 @@
@@ -614,6 +624,9 @@ state:
 @@ -7 +7 @@
 -["alice", "vless-reality-2", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 0, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality-2\",\"level\":0}", "{}", "{}"]
 +["alice", "vless-reality", "00000000-0000-4000-8000-000000000001", "vless", "reality", "tcp", 0, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"level\":0}", "{}", "{}"]
+@@ -26 +26 @@
+-["alice", "vless-reality-2", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality-2", 0, 0, 0, 0, null, null, null, null]
++["alice", "vless-reality", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 
 ["enable", "alice"]
 exit: 0
@@ -684,6 +697,8 @@ state:
 -["alice", "2026-10-05", 10, 1048576, 2048]
 -["alice", "2026-10-06", 14, 1073741824, 8192]
 -["alice", "2026-10-06", 15, 2147483648, 1024]
+@@ -26 +18,0 @@
+-["alice", "vless-reality", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", 0, 0, 0, 0, null, null, null, null]
 --- before/config backups
 +++ after/config backups
 @@ -12,0 +13 @@

@@ -1,8 +1,17 @@
-"""Чистый разбор строки журнала доступа Xray."""
+"""Разбор строк журнала доступа Xray."""
 
 from dataclasses import dataclass
+from io import BytesIO
 import re
 
+
+def iter_traffic_events(data: bytes, start: int = 0):
+    """Вернуть событие и позицию сразу после перевода строки."""
+    for raw_line in BytesIO(data):
+        start += len(raw_line)
+        event = parse_access_line(raw_line.decode("utf-8", errors="replace"))
+        if event is not None and event.email:
+            yield start, event
 
 _LINE_RE = re.compile(
     r"(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)? "

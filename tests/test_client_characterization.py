@@ -423,7 +423,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         box.processes.script({(path, "--quiet"): box.processes.ok()})
 
     def test_move_changes_client_uuid(self):
-        """XR-REV-062 исправлен: перенос сохраняет внутренний UUID клиента."""
+        """Перенос сохраняет UUID клиента (XR-REV-062) и задаёт нулевую базу целевого ключа (B5.2)."""
         self.check(self.move_changes_client_uuid)
 
     def move_changes_client_uuid(self, box, run):

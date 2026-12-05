@@ -131,7 +131,8 @@ class TrafficSyncTests(unittest.TestCase):
         ):
             self.assertTrue(traffic_sync.run(messages.append))
 
-        self.assertEqual(opened.call_count, 4)
+        # Список клиентов используется и для выбора ключей, и для восстановления истории.
+        self.assertEqual(opened.call_count, 3)
         self.assertEqual(fake_processes.calls, [command])
         self.assertEqual(messages, [f"Traffic stats saved: {custom.manager_db}"])
         with database.session(custom.manager_db) as connection:
@@ -175,7 +176,8 @@ class TrafficSyncTests(unittest.TestCase):
         self.assertEqual(credential["outgoing"], 210)
         self.assertEqual(credential["history"]["2026-06-12"]["08"], {"incoming": 5, "outgoing": 10})
 
-    def test_new_credential_starts_from_runtime_baseline_without_copying_old_traffic(self) -> None:
+    def test_existing_credential_without_baseline_does_not_copy_old_traffic(self) -> None:
+        """У восстановленного ключа без явной базы первый замер только фиксирует счётчики."""
         vless_email = "alice|created=2026-06-12T08:00:00Z|connection=vless-reality"
         trojan_email = "alice|created=2026-06-23T17:00:00Z|connection=trojan-tls"
         db = {

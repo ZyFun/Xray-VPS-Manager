@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Iterable
 
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.time import xray_access_time_to_iso
@@ -18,6 +17,7 @@ def utc_stamp():
 
 
 parse_time = clock.parse_time
+iter_dates = clock.iter_dates
 
 def access_time_to_iso(value: str) -> str:
     return xray_access_time_to_iso(value)
@@ -31,10 +31,3 @@ def date_range_from_days(days: int | str) -> tuple[date, date]:
     end = today_utc_date()
     start = end - timedelta(days=max(1, int(days)) - 1)
     return start, end
-
-
-def iter_dates(start: date, end: date) -> Iterable[date]:
-    current = start
-    while current <= end:
-        yield current
-        current += timedelta(days=1)

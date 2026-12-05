@@ -1,6 +1,7 @@
 from pathlib import Path
 import unittest
 
+from xray_vps_manager.xray import accesslog
 from xray_vps_manager.xray.accesslog import AccessEvent, parse_access_line
 
 
@@ -8,6 +9,14 @@ FIXTURE = Path(__file__).parent / "fixtures" / "access_log" / "xray.log"
 
 
 class AccessLogTests(unittest.TestCase):
+    def test_parser_exposes_parsing_without_access_log_file_operations(self) -> None:
+        record = b"2026/10/20 22:21:20 accepted tcp:one.example:443 email: alice\n"
+        (offset, event), = accesslog.iter_traffic_events(record, start=10)
+        self.assertEqual((offset, event.email), (10 + len(record), "alice"))
+        for operation in ("read_traffic_batch", "traffic_archives", "retain_traffic_archive", "seal_traffic_archives"):
+            with self.subTest(operation=operation):
+                self.assertFalse(hasattr(accesslog, operation))
+
     def test_parses_xray_access_log(self) -> None:
         contents = FIXTURE.read_text(encoding="utf-8")
         self.assertFalse(contents.endswith("\n"))

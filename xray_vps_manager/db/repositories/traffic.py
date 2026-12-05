@@ -5,10 +5,47 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from xray_vps_manager.db import database
+from xray_vps_manager.core import clock
+from xray_vps_manager.db import database, traffic_snapshot
+from xray_vps_manager.db.repositories import settings
 from xray_vps_manager.db.repositories.base import decode_json, encode_json
 
 TRAFFIC_ACCESS_LOG_OFFSET = "traffic-access-log"
+_PENDING_ACCESS_KEY = "traffic.pendingAccessLog"
+
+
+def get_pending_access(connection: sqlite3.Connection) -> dict:
+    return decode_json(settings.get_metadata(connection, _PENDING_ACCESS_KEY))
+
+
+def save_pending_access(connection: sqlite3.Connection, pending: dict) -> None:
+    if pending:
+        settings.set_metadata(connection, _PENDING_ACCESS_KEY, encode_json(pending))
+    else:
+        settings.delete_metadata(connection, _PENDING_ACCESS_KEY)
+
+
+def online_observations(pending: dict | None):
+    if not pending:
+        return ()
+    return pending.get("observations", (pending,))
+
+
+def access_owner(name: str, client: dict) -> dict:
+    owner = {"identity": [name, client.get("created", "")]}
+    if client_id := client.get("id"):
+        owner["clientId"] = client_id
+    return owner
+
+
+def matches_access_owner(stored: dict, current: dict | None) -> bool:
+    if not current or stored["identity"][0] != current["identity"][0]:
+        return False
+    if client_id := stored.get("clientId"):
+        return client_id == current.get("clientId")
+    # Совместимость с ожидающими отметками, записанными без UUID.
+    created = stored["identity"][1]
+    return bool(created) and created == current["identity"][1]
 
 
 def upsert_traffic_entry(connection: sqlite3.Connection, name: str, entry: dict[str, Any]) -> None:
@@ -51,6 +88,90 @@ def upsert_traffic_totals(connection: sqlite3.Connection, name: str, entry: dict
                 entry.get("lastAccepted") or None,
                 entry.get("updated") or None,
             ),
+        )
+
+
+def legacy_baseline(delta, history):
+    """Восстановить историю общего счётчика до записанных с тех пор дельт."""
+    entry = dict(delta["legacy_baseline"])
+    for day, recorded in delta.get("aggregate_history_changes", {}).items():
+        hours = history.get(day, {})
+        for hour, (incoming, outgoing) in recorded.items():
+            if hour in hours:
+                bucket = hours[hour]
+                bucket["incoming"] -= incoming
+                bucket["outgoing"] -= outgoing
+                if not bucket["incoming"] and not bucket["outgoing"]:
+                    del hours[hour]
+    entry["history"] = history
+    return entry
+
+
+def preserve_legacy_candidates(connection, name, candidates):
+    """Запомнить прежние ключи общего счётчика до появления первой отдельной базы."""
+    if not candidates or has_credential_traffic_totals(connection, name):
+        return False
+    baseline = get_traffic_totals(connection, name)
+    if not baseline:
+        return False
+    pending = get_pending_access(connection)
+    seeds = pending.setdefault("legacyBeforeAdd", {})
+    if name in seeds:
+        return False
+    seeds[name] = {"candidates": candidates, "legacy_baseline": baseline}
+    save_pending_access(connection, pending)
+    return True
+
+
+def discard_unused_candidates(connection, name):
+    pending = get_pending_access(connection)
+    seeds = pending.get("legacyBeforeAdd", {})
+    if name in seeds and not seeds[name].get("aggregate_history_changes"):
+        del seeds[name]
+        if not seeds:
+            del pending["legacyBeforeAdd"]
+        save_pending_access(connection, pending)
+
+
+def prepare_legacy_retirement(connection, pending, name, retired_tags, client, *, check_samples=True):
+    """Сохранить однозначную старую базу, если операция затрагивает её возможного владельца."""
+    seeds = pending.get("legacyBeforeAdd", {})
+    seed = seeds.get(name)
+    if seed and retired_tags is not None and seed["candidates"].keys().isdisjoint(retired_tags):
+        return True
+    if check_samples and name in pending.get("legacy", {}):
+        return False
+    if seed is None:
+        return True
+    if len(seed["candidates"]) != 1:
+        return False
+    (tag, email), = seed["candidates"].items()
+    entry = legacy_baseline(seed, history_for_client(connection, name))
+    upsert_credential_traffic_entry(connection, name, tag, dict(entry, email=email))
+    # Восстановленный час принадлежит старому ключу и общей истории. После
+    # снятия резерва текущий замер уже может изменить время общего итога.
+    now = clock.now().astimezone(clock.manager_timezone().tz)
+    cutoff = clock.subtract_months(now.date(), traffic_snapshot.HISTORY_RETENTION_MONTHS)
+    gap = traffic_snapshot.retained_history_gap(name, entry, client, cutoff)
+    if gap:
+        bucket = traffic_snapshot.repair_bucket_time(entry, now)
+        day, hour = bucket.date().isoformat(), bucket.hour
+        add_history_delta(connection, name, day, hour, gap.missing_incoming, gap.missing_outgoing)
+        add_credential_history_delta(connection, name, tag, day, hour, gap.missing_incoming, gap.missing_outgoing)
+    del seeds[name]
+    if not seeds:
+        del pending["legacyBeforeAdd"]
+    save_pending_access(connection, pending)
+    return True
+
+
+def initialize_credential_counters(connection: sqlite3.Connection, name: str, tag: str, email: str) -> None:
+    """Только при создании credential: этот email ещё не передавал трафик."""
+    with database.transaction(connection):
+        connection.execute(
+            "INSERT INTO credential_traffic_totals "
+            "(client_name, connection_tag, email, last_runtime_uplink, last_runtime_downlink) VALUES (?, ?, ?, 0, 0)",
+            (name, tag, email),
         )
 
 
@@ -120,26 +241,7 @@ def _get_traffic_entry(connection, name, *, include_history):
     row = connection.execute("SELECT * FROM traffic_totals WHERE client_name = ?", (name,)).fetchone()
     if row is None:
         return {}
-    entry = {
-        "email": row["email"] or name,
-        "incoming": int(row["incoming_bytes"]),
-        "outgoing": int(row["outgoing_bytes"]),
-        "last": {
-            "uplink": int(row["last_runtime_uplink"] or 0),
-            "downlink": int(row["last_runtime_downlink"] or 0),
-        },
-    }
-    for db_key, json_key in (
-        ("last_online_at", "lastOnline"),
-        ("last_online_source", "lastOnlineSource"),
-        ("last_accepted_at", "lastAccepted"),
-        ("updated_at", "updated"),
-    ):
-        if row[db_key]:
-            entry[json_key] = row[db_key]
-    if include_history:
-        entry["history"] = history_for_client(connection, name)
-    return entry
+    return _traffic_entry_from_row(connection, row, include_history=include_history)
 
 
 def _traffic_entry_from_row(connection: sqlite3.Connection, row, *, credential: bool = False,
@@ -151,8 +253,8 @@ def _traffic_entry_from_row(connection: sqlite3.Connection, row, *, credential: 
         "incoming": int(row["incoming_bytes"]),
         "outgoing": int(row["outgoing_bytes"]),
         "last": {
-            "uplink": int(row["last_runtime_uplink"] or 0),
-            "downlink": int(row["last_runtime_downlink"] or 0),
+            "uplink": row["last_runtime_uplink"],
+            "downlink": row["last_runtime_downlink"],
         },
     }
     if include_history:
