@@ -78,6 +78,25 @@ class MenuInputWithOneEof(StringIO):
 
 
 class MenuXrayActionsTests(unittest.TestCase):
+    def test_torrent_status_preserves_missing_config_errors(self) -> None:
+        with Sandbox() as box:
+            config = box.paths.config
+            read_text = Path.read_text
+
+            def remove_before_read(path, *args, **kwargs):
+                if path == config:
+                    config.unlink()
+                return read_text(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", remove_before_read):
+                with self.assertRaises(FileNotFoundError) as missing_during_read:
+                    menu_xray_actions.print_torrent_status()
+            self.assertEqual(missing_during_read.exception.filename, str(config))
+
+            with self.assertRaises(SystemExit) as missing_before_read:
+                menu_xray_actions.print_torrent_status()
+            self.assertEqual(missing_before_read.exception.code, f"Config not found: {config}")
+
     def test_sqlite_status_calls_manager_command(self) -> None:
         calls = []
 

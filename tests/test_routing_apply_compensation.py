@@ -130,7 +130,7 @@ class LegacyTelegramCandidateTests(TestCase):
         actions = {
             'cascade/warp': lambda config: cascade.apply_route_config(config),
             'bypass': lambda config: bypass.apply_route(config, {'tag': 'bypass-new', 'regionCode': 'RU'}, {}),
-            'geoip': lambda config: geoip_warning.set_region(''),
+            'geoip': lambda config: geoip_warning.disable_region(),
             'telegram': lambda config: setup.apply_config(config),
         }
         for name, action in actions.items():
@@ -181,8 +181,8 @@ class NewMenuErrorTests(TestCase):
     @staticmethod
     def actions():
         return (
-            (geoip_warning, 'set_region', menu_activity_actions.set_xray_geoip_routing_region),
-            (geoip_warning, 'set_region', menu_activity_actions.disable_xray_geoip_routing_region),
+            (geoip_warning, 'enable_region', menu_activity_actions.set_xray_geoip_routing_region),
+            (geoip_warning, 'disable_region', menu_activity_actions.disable_xray_geoip_routing_region),
             (xray_restart, 'restart', lambda: menu_xray_actions.restart_xray(lambda command: None)),
         )
 
@@ -336,7 +336,7 @@ class CompensationTests(TestCase):
             original = box.paths.config.read_bytes()
             env = box.paths.server_env.read_bytes()
             with mock.patch.object(settings, 'write_env', side_effect=OSError('env denied')), self.assertRaises(ManagerError):
-                geoip_warning.set_region('RU')
+                geoip_warning.enable_region('RU')
             self.assertEqual(box.paths.config.read_bytes(), original)
             self.assertEqual(box.paths.server_env.read_bytes(), env)
             box.assert_restarted(2)

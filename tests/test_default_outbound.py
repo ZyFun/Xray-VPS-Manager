@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from xray_vps_manager.routing import cascade as cascade_routing
-from xray_vps_manager.commands import menu_activity_actions
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.commands import warp as warp_cli
 from xray_vps_manager.xray import warp
 from xray_vps_manager.db import database
@@ -298,12 +298,11 @@ class ActualDefaultLabelTests(DefaultOutboundTestCase):
         }
         for title, config in scenarios.items():
             with self.subTest(title):
-                menu_activity_actions.apply_xray_geoip_warning_config(config, "CN")
+                values = {}
+                geoip_warning.configure_warning(config, "CN", values)
                 self.assertEqual(bypass_config.configured_bypass_for_warning(config, "CN"), "")
 
-                # Ветка отключения в menu_activity_actions.disable_xray_geoip_routing_region.
-                if not bypass_config.configured_bypass_for_warning(config, "CN"):
-                    bypass_config.remove_geoip_warning_route(config, "CN")
+                geoip_warning.configure_warning(config, "", values)
 
                 self.assertIsNone(bypass_config.outbound_by_tag(config, "geoip-warning-CN"))
                 self.assertFalse(any(rule.get("outboundTag") == "geoip-warning-CN" for rule in config["routing"]["rules"]))
