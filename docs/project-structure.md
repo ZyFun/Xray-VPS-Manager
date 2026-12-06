@@ -31,6 +31,7 @@ xray_vps_manager/
   caddy/
   traffic/
   activity/
+  routing/
   xray/
   telegram/
   system/
@@ -38,6 +39,10 @@ README.md
 ```
 
 Корневые команды - это тонкие совместимые точки входа для ручного запуска и автоматизации. `install-caddy-download-proxy.sh` и `caddy-menu` относятся к отдельному Caddy-only сценарию второго download endpoint и не ставят основной Xray manager. Основной код находится в Python-пакете `xray_vps_manager`: команды в `commands`, общая инфраструктура в `core`, логика клиентов в `clients`, работа с Caddy в `caddy`, трафик в `traffic`, активность в `activity`, работа с Xray config в `xray`, Telegram-бот в `telegram`, SQLite-слой в `db`, системные сценарии (интерпретатор команд, генерация и доставка systemd units) в `system`. Модуль `system/sqlite_admin.py` создаёт и мигрирует базу менеджера и собирает сведения для `sqlite status`.
+
+Сценарии маршрутизации находятся в `routing`. Для GeoIP bypass адаптер `commands.set_bypass` разбирает команды, задаёт вопросы и выводит результаты, а `routing.bypass` выполняет операции с маршрутом. Для проверки bypass используются общие механизмы временного SOCKS-входа, ожидания TCP и curl-пробы в `routing.route_test`. Уведомления о настройке отправляются через `telegram.bypass_notifications`.
+
+Для WARP адаптер `commands.warp` обрабатывает аргументы, подтверждения и вывод CLI и меню. Модуль `routing.warp` управляет профилем, `wgcf`, записью в `/etc/hosts` и сценариями маршрутизации. Модуль `xray.warp` преобразует профиль и конфигурацию Xray. Сценарии каскада, bypass и WARP используют общие механизмы проб в `routing.route_test`, а WARP также использует `core.http` для HTTP и проверки TLS.
 
 `caddy.model` содержит модели и обработку параметров site config, `caddy.sites` — операции с конфигурациями сайтов и их резервными копиями, `caddy.service` — сценарии применения и управления Caddy. Команда и действия меню вызывают эти модули через адаптеры в `commands`.
 

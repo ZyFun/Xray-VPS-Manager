@@ -22,12 +22,15 @@ from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_routing_apply_characterization import curl, TRACE
 from tests import test_routing_manager_lock as routing_lock_tests
+from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.clients import routes as client_route_service
 from xray_vps_manager.clients import credentials as client_credentials
 from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import set_cascade
 from xray_vps_manager.commands import warp
+from xray_vps_manager.routing import warp as warp_routing
+from xray_vps_manager.xray import warp as warp_config
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes
@@ -60,7 +63,7 @@ def base_config() -> dict:
 
 def add_cascade(config: dict, name: str) -> None:
     tag = cascade_config.cascade_tag(name)
-    set_cascade.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
+    cascade_routing.configure_cascade(config, outbound_links.parse_vless_outbound(VLESS_LINK, tag)[0])
 
 
 def client_entry(digit: str, name: str) -> dict:
@@ -79,7 +82,7 @@ def client_db(*names: str) -> dict:
 
 
 def warp_outbound(endpoint_override=None) -> dict:
-    return {"tag": warp.WARP_OUTBOUND_TAG, "protocol": "wireguard", "settings": {}}
+    return {"tag": warp_config.WARP_OUTBOUND_TAG, "protocol": "wireguard", "settings": {}}
 
 
 def write_warp_profile(path: Path) -> None:
@@ -93,8 +96,8 @@ def write_warp_profile(path: Path) -> None:
 def enable_warp(config: dict) -> None:
     """Реальное построение WARP-маршрута с профилем временного сервера."""
     with Sandbox(db=None) as box:
-        write_warp_profile(box.paths.config_dir / "warp/wgcf-profile.conf")
-        warp.enable_warp_route(config)
+        write_warp_profile(box.paths.wgcf_profile)
+        warp_config.enable_warp_route(config, warp_routing.read_profile_outbound())
 
 
 def client_outbound(config: dict, email: str) -> str:
@@ -135,7 +138,7 @@ def clients_on_cascades() -> tuple:
     db = client_db("alice", "bob")
     add_cascade(config, "de")
     add_cascade(config, "nl")
-    set_cascade.set_active_cascade(config, "cascade-nl")
+    cascade_routing.set_active_cascade(config, "cascade-nl")
     client_route_service.ensure_all_client_route_config(config, db)
     db["clients"]["alice"]["selectedCascadeTag"] = "cascade-de"
     client_route_service.ensure_all_client_route_config(config, db)
@@ -155,7 +158,7 @@ def warp_config_with_stale_client_rules() -> tuple:
     config, db = clients_on_cascades()
     config["outbounds"].append(warp_outbound())
     cascade_config.remove_managed_catchall_routes(config)
-    cascade_config.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
+    cascade_config.append_catchall_route(config, warp_config.WARP_OUTBOUND_TAG)
     return config, db
 
 
@@ -210,7 +213,7 @@ class ClientRoutesUnderWarpTests(unittest.TestCase):
         enable_warp(config)
         client_route_service.ensure_all_client_route_config(config, db)
 
-        self.assertTrue(warp.disable_warp_route(config, db))
+        self.assertTrue(warp_routing.disable_warp_route(config, db))
 
         self.assertEqual(cascade_config.current_catchall_tag(config), "cascade-nl")
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
@@ -219,9 +222,9 @@ class ClientRoutesUnderWarpTests(unittest.TestCase):
         config, db = clients_on_cascades()
         enable_warp(config)
 
-        self.assertTrue(warp.remove_warp(config, db))
+        self.assertTrue(warp_routing.remove_warp(config, db))
 
-        self.assertNotIn(warp.WARP_OUTBOUND_TAG, [item["tag"] for item in config["outbounds"]])
+        self.assertNotIn(warp_config.WARP_OUTBOUND_TAG, [item["tag"] for item in config["outbounds"]])
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
 
     def test_client_added_under_warp_gets_active_cascade_after_disable(self) -> None:
@@ -231,7 +234,7 @@ class ClientRoutesUnderWarpTests(unittest.TestCase):
         client_route_service.ensure_all_client_route_config(config, db)
         self.assertEqual(db["clients"]["carol"].get("selectedCascadeTag", ""), "")
 
-        warp.disable_warp_route(config, db)
+        warp_routing.disable_warp_route(config, db)
 
         self.assertEqual(db["clients"]["carol"]["selectedCascadeTag"], "cascade-nl")
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl", "carol": "cascade-nl"})
@@ -241,7 +244,7 @@ class ClientRoutesUnderWarpTests(unittest.TestCase):
         db = client_db("alice")
         enable_warp(config)
 
-        warp.disable_warp_route(config, db)
+        warp_routing.disable_warp_route(config, db)
 
         self.assertEqual(client_rule_tags(config), [])
         self.assertEqual(client_outbounds(config, db), {"alice": "direct"})
@@ -252,7 +255,7 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
 
     def test_client_db_write_after_cascade_disable_keeps_default_direct(self) -> None:
         config, db = clients_on_cascades()
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
 
         changed = client_route_service.ensure_all_client_route_config(config, db)
 
@@ -263,11 +266,11 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
 
     def test_cascade_use_restores_client_routes_after_disable(self) -> None:
         config, db = clients_on_cascades()
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
         client_route_service.ensure_all_client_route_config(config, db)
 
         # Изменения config.json и client-DB из `xray-set-cascade use de`.
-        set_cascade.set_active_cascade(config, "cascade-de")
+        cascade_routing.set_active_cascade(config, "cascade-de")
         client_route_service.ensure_all_client_route_config(config, db)
 
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
@@ -415,7 +418,7 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         """config.json прежней версии: WARP включён, а правило клиента осталось перед catch-all warp-out."""
         config = routing_lock_tests.stored_config(self.root)
         cascade_config.remove_managed_catchall_routes(config)
-        cascade_config.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
+        cascade_config.append_catchall_route(config, warp_config.WARP_OUTBOUND_TAG)
         (self.root / "config.json").write_text(json.dumps(config))
 
     def choose_country_refused(self, name: str, tag: str) -> tuple:

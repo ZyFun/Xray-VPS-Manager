@@ -1,0 +1,17 @@
+$ xray-set-bypass add edge --region DE
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: DE / Германия
+Upstream: Example
+Route: geoip:de -> geoip-warning-DE -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+stderr:
+
+$ xray-set-bypass region edge RU
+exit: 1
+stdout:
+stderr:
+ERROR: Не удалось применить конфигурацию Xray
+Command '['<ROOT>/usr/local/bin/xray', 'run', '-test', '-format', 'json', '-config', '<ROOT>/usr/local/etc/xray/config.json.tmp']' returned non-zero exit status 1.
+invalid route

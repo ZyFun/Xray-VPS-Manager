@@ -4,13 +4,15 @@ import base64
 import json
 import socket
 from subprocess import TimeoutExpired
+import sys
 import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_default_outbound import legacy_config, VLESS_LINK
-from xray_vps_manager.commands import warp
+from xray_vps_manager.routing import warp
+from xray_vps_manager.xray.cascade import current_catchall_tag
 from xray_vps_manager.xray.warp import endpoint_probe_config
 
 PROFILE_ENDPOINT = "profile.example:2408"
@@ -82,6 +84,107 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertNotIn(b"warp-test-", data)
         self.assertNotIn(b"warp-verify-disabled-socks", data)
 
+    def test_menu_warp_enable_and_verify_share_the_cli_scenarios(self):
+        processes = self.box.processes
+        processes.script({
+            "/usr/local/bin/xray version": processes.ok("Xray 26.1.1\n"),
+            curl(10819, TRACE): [processes.ok(state) for state in ("warp=on", "warp=off", "warp=off")],
+        })
+        result = self.box.run_menu(("3", "2", "3", "n", "4", "8", "5", "8", "1", "0", "0", "0"))
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn("Действие отменено.", result.stdout)
+        self.assertIn("WARP is enabled for Xray outbound traffic.", result.stdout)
+        self.assertIn("config endpoint", result.stdout)
+        self.assertIn("OK normal Xray route does not use WARP", result.stdout)
+        self.assertEqual(result.stderr, "ERROR: Normal Xray route still uses WARP: ip=? warp=on\n")
+        self.assertEqual(len(self.restarts), 8)
+        self.assertEqual(current_catchall_tag(json.loads(self.restarts[1])), "warp-out")
+        self.assertEqual(current_catchall_tag(self.box.config()), "")
+        self.assertEqual(self.restarts[-1], self.restarts[5])
+        self.assertFalse(any(argv[0] == "xray-warp" for argv in self.box.processes.calls))
+
+    def test_wgcf_registration_retries_keep_argv_input_and_failure_output(self):
+        location = self.box.paths
+        location.wgcf_bin.parent.mkdir(parents=True, exist_ok=True)
+        location.wgcf_bin.touch(mode=0o755)
+        process = self.box.processes
+        binary = str(location.wgcf_bin)
+        process.script({
+            (binary, "register", "--accept-tos"): process.result(2, stderr="unsupported flag"),
+            (binary, "register"): [process.result(1, stderr="consent needed"),
+                                   process.result(7, stdout="registration output", stderr="registration failed")],
+        })
+        original = self.path.read_bytes()
+        with mock.patch("ssl.SSLContext.wrap_socket"):
+            result = self.box.run_cli("warp", "create", "--no-pin-hosts")
+
+        requests = [(argv[1:], kwargs.get("input"), kwargs["timeout"], kwargs["cwd"])
+                    for argv, kwargs in process.requests]
+        cwd = str(location.warp_dir)
+        self.assertEqual(requests, [
+            (("register", "--accept-tos"), None, 120, cwd),
+            (("register",), None, 120, cwd),
+            (("register",), "yes\n", 120, cwd),
+        ])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("registration output\n", result.stdout)
+        self.assertEqual(result.stderr, f"registration failed\nERROR: Command failed: {binary} register\n")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self.restarts, [])
+
+    def test_menu_reports_restart_failure_when_cancelled_while_returning_original_config(self):
+        self.cli("warp", "enable")
+        original = self.path.read_bytes()
+        backups = self.backups()
+        processes = self.box.processes
+        self.restarts.clear()
+
+        def record_restart(*args, **kwargs):
+            self.restarts.append(self.path.read_bytes())
+            return processes.ok()
+
+        def interrupt(*args, **kwargs):
+            record_restart(*args, **kwargs)
+            raise KeyboardInterrupt()
+
+        processes.script({
+            "/usr/local/bin/xray version": processes.ok("Xray 26.1.1\n"),
+            "systemctl restart xray": [record_restart, interrupt],
+        })
+        with mock.patch.dict("os.environ", {"XRAY_MANAGER_DEBUG": "0"}):
+            result = self.box.run_menu(("3", "2", "4"))
+
+        self.assertEqual(result.exit_code, 130)
+        self.assertIn("Отменено", result.stdout)
+        self.assertEqual(result.stderr, "ERROR: Не удалось применить конфигурацию Xray (WARP endpoint)\nKeyboardInterrupt\n")
+        temporary, restored = self.restarts
+        self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
+        self.assertEqual(restored, original)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self.backups(), backups)
+
+    def test_warp_test_waits_eight_seconds_and_restores_config(self):
+        original = self.path.read_bytes()
+        with (
+            mock.patch("xray_vps_manager.core.process.tcp_endpoint_open", return_value=True),
+            mock.patch("socket.create_connection", side_effect=OSError("unavailable")) as connect,
+            mock.patch("time.time", side_effect=(100.0, 100.0, 107.999, 108.0)) as wall_clock,
+            mock.patch("time.sleep") as pause,
+        ):
+            result = self.box.run_cli("warp", "test")
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.stderr, "ERROR: Temporary SOCKS inbound did not become ready.\n")
+        self.assertEqual(wall_clock.call_count, 4)
+        self.assertEqual(connect.call_args_list, [mock.call(("127.0.0.1", 10809), timeout=0.5)] * 2)
+        self.assertEqual(pause.call_args_list, [mock.call(0.2)] * 2)
+        self.assertFalse(any(argv[0] == "curl" for argv in self.box.processes.calls))
+        temporary, restored = self.restarts
+        self.assert_probe(temporary, "warp-test-socks", 10809, "warp-out")
+        self.assertEqual(restored, original)
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_warp_enable_and_disable(self):
         """XR-REV-019 d исправлен: проба и чистый итог, без отдельного рестарта для возврата."""
         original = self.path.read_bytes().rstrip() + b"\n\n"
@@ -90,11 +193,11 @@ class RoutingApplyTests(unittest.TestCase):
         enabled = self.path.read_bytes()
         temporary, applied = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
-        self.assertEqual(warp.current_catchall_tag(json.loads(temporary)), "")
+        self.assertEqual(current_catchall_tag(json.loads(temporary)), "")
         self.assertEqual(applied, enabled)
         self.assert_clean_config(enabled)
         self.assertEqual(list(self.backups().values()), [original])
-        self.assertEqual(warp.current_catchall_tag(json.loads(enabled)), "warp-out")
+        self.assertEqual(current_catchall_tag(json.loads(enabled)), "warp-out")
 
         self.restarts.clear()
         start = len(self.box.processes.calls)
@@ -112,7 +215,7 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertCountEqual(self.backups().values(), [original, enabled])
         for snapshot in (temporary, disabled):
             config = json.loads(snapshot)
-            self.assertEqual(warp.current_catchall_tag(config), "")
+            self.assertEqual(current_catchall_tag(config), "")
             self.assertEqual(config["outbounds"][0]["tag"], "direct")
 
     def test_warp_enable_four_ipv4_candidates(self):
@@ -142,7 +245,7 @@ class RoutingApplyTests(unittest.TestCase):
         config = self.box.config()
         outbound = next(item for item in config["outbounds"] if item["tag"] == "warp-out")
         self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], candidates[-1])
-        self.assertEqual(warp.current_catchall_tag(config), "warp-out")
+        self.assertEqual(current_catchall_tag(config), "warp-out")
         self.assertEqual(list(self.backups().values()), [original])
 
     def test_create_keeps_profile_when_no_probe_works_and_does_not_enable_warp(self):
@@ -163,7 +266,7 @@ class RoutingApplyTests(unittest.TestCase):
         self.assert_clean_config(applied)
         self.assertIn("No working WARP endpoint found", output)
         config = self.box.config()
-        self.assertEqual(warp.current_catchall_tag(config), "")
+        self.assertEqual(current_catchall_tag(config), "")
         outbound = next(item for item in config["outbounds"] if item["tag"] == "warp-out")
         self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], PROFILE_ENDPOINT)
         self.assertEqual(list(self.backups().values()), [original])
@@ -218,7 +321,7 @@ class RoutingApplyTests(unittest.TestCase):
         self.cli("warp", "enable")
         temporary, restored = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
-        self.assertEqual(warp.current_catchall_tag(json.loads(temporary)), "warp-out")
+        self.assertEqual(current_catchall_tag(json.loads(temporary)), "warp-out")
         self.assertEqual(restored, enabled)
         self.assertEqual(self.path.read_bytes(), enabled)
         self.assertEqual(self.backups(), backups)
@@ -250,7 +353,7 @@ class RoutingApplyTests(unittest.TestCase):
         temporary, disabled = self.restarts
         self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
         self.assert_clean_config(disabled)
-        self.assertEqual(warp.current_catchall_tag(json.loads(disabled)), "")
+        self.assertEqual(current_catchall_tag(json.loads(disabled)), "")
         backups = self.backups()
         self.assertEqual(len(backups), 2)
         self.assertIn(enabled, backups.values())
@@ -270,9 +373,9 @@ class RoutingApplyTests(unittest.TestCase):
                 self.restarts.clear()
                 legacy = legacy_config(cascade=False)
                 if old_default == "warp-out":
-                    legacy["outbounds"].insert(0, warp.warp_outbound_from_profile())
+                    legacy["outbounds"].insert(0, warp.read_profile_outbound())
                 self.assertEqual(legacy["outbounds"][0]["tag"], old_default)
-                self.assertEqual(warp.current_catchall_tag(legacy), "")
+                self.assertEqual(current_catchall_tag(legacy), "")
                 self.path.write_text(json.dumps(legacy))
                 original = self.path.read_bytes()
                 backups = self.backups()
@@ -322,7 +425,7 @@ class RoutingApplyTests(unittest.TestCase):
         self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
         self.assert_clean_config(disabled)
         self.assertEqual(self.path.read_bytes(), disabled)
-        self.assertEqual(warp.current_catchall_tag(json.loads(disabled)), "")
+        self.assertEqual(current_catchall_tag(json.loads(disabled)), "")
         self.assertIn(enabled, self.backups().values())
         self.assertNotIn(curl(10819, TRACE), processes.calls)
 
@@ -349,7 +452,7 @@ class RoutingApplyTests(unittest.TestCase):
                 self.assertIn(marker, result.stderr)
                 self.assertEqual(self.restarts, [self.path.read_bytes()])
                 self.assert_clean_config(self.path.read_bytes())
-                self.assertEqual(warp.current_catchall_tag(self.box.config()), "")
+                self.assertEqual(current_catchall_tag(self.box.config()), "")
 
     def test_route_probes_restore_original_after_two_restarts(self):
         """Текущее поведение, баг XR-REV-028: проба и возврат рабочего конфига рвут сессии."""
@@ -370,6 +473,35 @@ class RoutingApplyTests(unittest.TestCase):
                 self.assertEqual(self.restarts[1], original)
                 self.assertEqual(self.path.read_bytes(), original)
 
+    def test_bypass_probe_reports_failure_before_restore_failure(self):
+        self.path.write_text(json.dumps(legacy_config()))
+        original = self.path.read_bytes()
+        processes = self.box.processes
+        stderr_at_restore = []
+
+        def restart(_argv, **_kwargs):
+            if self.path.read_bytes() != original:
+                return processes.ok()
+            stderr_at_restore.append(sys.stderr.getvalue())
+            return processes.result(1, stderr="restore restart failed")
+
+        processes.script({
+            "systemctl restart xray": restart,
+            **{curl(10809, url, bypass=True): processes.result(1, stderr="probe failed")
+               for url in ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.amazonaws.com")},
+        })
+        result = self.box.run_cli("bypass", "test", "ru")
+
+        diagnostic = "ERROR: GeoIP bypass test failed."
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(stderr_at_restore, [diagnostic + "\n"] * 2)
+        self.assertEqual(result.stderr.splitlines()[:3], [
+            diagnostic,
+            "ERROR: Не удалось восстановить Xray после временной пробы",
+            "Проба: 1",
+        ])
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_routing_commands_persist_direct_first(self):
         for argv in (
             ("bypass", "add", "eu", "--region", "DE"),
@@ -386,7 +518,7 @@ class RoutingApplyTests(unittest.TestCase):
                 stored = self.box.config()
                 tags = [outbound["tag"] for outbound in stored["outbounds"]]
                 self.assertEqual(tags[0], "direct")
-                self.assertEqual(warp.current_catchall_tag(stored), "")
+                self.assertEqual(current_catchall_tag(stored), "")
                 if has_cascade:
                     self.assertEqual("cascade-de" in tags, argv[1] == "--disable")
                 else:

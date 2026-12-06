@@ -1,0 +1,90 @@
+$ xray-set-bypass status
+exit: 0
+stdout:
+GeoIP bypass routes are not configured.
+stderr:
+
+$ xray-set-cascade add north
+exit: 0
+stdout:
+Cascade configured: north (cascade-north)
+Country: not specified
+Upstream: Cascade
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+Active cascade: north (cascade-north)
+All non-private outbound traffic now goes through tag: cascade-north
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-set-bypass add edge --region RU
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: RU / Россия
+Upstream: Example
+Route: geoip:ru -> geoip-warning-RU -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+stderr:
+
+$ xray-set-bypass region edge DE
+exit: 0
+stdout:
+GeoIP bypass region updated: bypass-edge
+Region: DE / Германия
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+stderr:
+
+$ xray-set-bypass target edge https://target.example/
+exit: 0
+stdout:
+GeoIP bypass test target updated: bypass-edge
+Test target: https://target.example/
+stderr:
+
+$ xray-set-bypass status
+exit: 0
+stdout:
++-+-+-+-+-+-+-+-+
+|#|Name|Region|Label|Tag|Route|Test target|Address|
++-+-+-+-+-+-+-+-+
+|1|edge|DE|Германия|bypass-edge|enabled|https://target.example/|example.com:443|
++-+-+-+-+-+-+-+-+
+stderr:
+
+$ xray-set-bypass test edge
+exit: 0
+stdout:
+Temporary SOCKS inbound: 127.0.0.1:10809
+Temporary route-test SOCKS inbound: 127.0.0.1:18109
+Testing forced outbound through Xray bypass: bypass-edge
+OK forced https://ifconfig.me/ip -> 192.0.2.30
+OK forced https://icanhazip.com -> 192.0.2.30
+OK forced https://checkip.amazonaws.com -> 192.0.2.30
+Testing route split through normal Xray rules: https://target.example/ should use geoip-warning-DE; https://example.com/ should not.
+OK route TARGET https://target.example/ -> geoip-warning-DE; HTTP 200
+OK route FOREIGN https://example.com/ -> cascade-north; HTTP 200
+Test finished. Original config restored.
+stderr:
+
+$ xray-set-bypass disable edge
+exit: 0
+stdout:
+GeoIP bypass disabled: bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+stderr:
+
+$ xray-set-bypass enable edge
+exit: 0
+stdout:
+GeoIP bypass enabled: bypass-edge
+Region: DE / Германия
+Test target: https://target.example/
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000004
+stderr:
+
+$ xray-set-bypass remove edge
+exit: 0
+stdout:
+GeoIP bypass removed: bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000005
+stderr:

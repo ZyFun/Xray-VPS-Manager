@@ -13,9 +13,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.commands import menu_activity_actions
-from xray_vps_manager.commands import set_cascade
-from xray_vps_manager.commands import warp
+from xray_vps_manager.commands import warp as warp_cli
+from xray_vps_manager.xray import warp
 from xray_vps_manager.db import database
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
@@ -54,7 +55,7 @@ def vless_outbound(tag: str) -> dict:
 
 
 def add_cascade(config: dict, name: str) -> None:
-    set_cascade.configure_cascade(config, vless_outbound(cascade_config.cascade_tag(name)))
+    cascade_routing.configure_cascade(config, vless_outbound(cascade_config.cascade_tag(name)))
 
 
 def add_bypass(config: dict, name: str = "ru", region: str = "RU") -> None:
@@ -68,8 +69,8 @@ def add_bypass(config: dict, name: str = "ru", region: str = "RU") -> None:
 def enable_warp(config: dict) -> None:
     """Состояние после `xray-warp enable`: outbound warp-out и catch-all на него, без профиля wgcf."""
     config["outbounds"].append({"tag": warp.WARP_OUTBOUND_TAG, "protocol": "wireguard", "settings": {}})
-    warp.remove_managed_catchall_routes(config)
-    warp.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
+    cascade_config.remove_managed_catchall_routes(config)
+    cascade_config.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
 
 
 def outbound_tags(config: dict) -> list:
@@ -122,10 +123,10 @@ class DirectFirstScenarioTests(DefaultOutboundTestCase):
         self.assertEqual(outbound_tags(config)[0], "direct")
         self.assertEqual(effective_default(config), "cascade-de")
 
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
 
         self.assertDirectDefault(config)
-        self.assertEqual(set_cascade.current_route_label(config), "default direct")
+        self.assertEqual(cascade_routing.current_route_label(config), "default direct")
 
     def test_bypass_add_without_cascade_does_not_change_default(self) -> None:
         """2. `xray-set-bypass add` без каскада и WARP (XR-REV-054)."""
@@ -148,7 +149,7 @@ class DirectFirstScenarioTests(DefaultOutboundTestCase):
         add_bypass(config)
         self.assertEqual(effective_default(config), "cascade-de")
 
-        set_cascade.remove_cascade(config, "cascade-de")
+        cascade_routing.remove_cascade(config, "cascade-de")
 
         self.assertDirectDefault(config)
 
@@ -158,7 +159,7 @@ class DirectFirstScenarioTests(DefaultOutboundTestCase):
         add_cascade(config, "de")
         add_bypass(config)
 
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
 
         self.assertDirectDefault(config)
 
@@ -197,7 +198,7 @@ class DirectFirstScenarioTests(DefaultOutboundTestCase):
             )
         )
 
-        set_cascade.disable_cascade(config)
+        cascade_routing.disable_cascade(config)
 
         self.assertDirectDefault(config)
         self.assertTrue(
@@ -215,9 +216,9 @@ class ExistingConfigRebuildTests(DefaultOutboundTestCase):
         scenarios = {
             "xray-set-cascade add": lambda config: add_cascade(config, "nl"),
             "xray-set-cascade add (замена ссылки)": lambda config: add_cascade(config, "de"),
-            "xray-set-cascade use": lambda config: set_cascade.set_active_cascade(config, "cascade-de"),
-            "xray-set-cascade --disable": set_cascade.disable_cascade,
-            "xray-set-cascade remove": lambda config: set_cascade.remove_cascade(config, "cascade-de"),
+            "xray-set-cascade use": lambda config: cascade_routing.set_active_cascade(config, "cascade-de"),
+            "xray-set-cascade --disable": cascade_routing.disable_cascade,
+            "xray-set-cascade remove": lambda config: cascade_routing.remove_cascade(config, "cascade-de"),
             "xray-set-bypass add (замена ссылки)": lambda config: add_bypass(config),
             "xray-set-bypass enable": lambda config: bypass_config.apply_bypass_route(config, "bypass-ru", "RU"),
             "xray-set-bypass disable": lambda config: bypass_config.disable_bypass_route(config, "bypass-ru", "RU", env_values={}),
@@ -254,7 +255,7 @@ class ActualDefaultLabelTests(DefaultOutboundTestCase):
     def test_route_label_names_actual_first_outbound(self) -> None:
         config = legacy_config()
 
-        self.assertEqual(set_cascade.current_route_label(config), "default bypass-ru")
+        self.assertEqual(cascade_routing.current_route_label(config), "default bypass-ru")
         self.assertEqual(cascade_config.default_route_label(config), "default bypass-ru")
         self.assertEqual(cascade_config.default_route_label(install_config()), "default direct")
 
@@ -262,7 +263,7 @@ class ActualDefaultLabelTests(DefaultOutboundTestCase):
         config = legacy_config()
         cascade_config.activate_cascade_route(config, "cascade-de")
 
-        self.assertEqual(set_cascade.current_route_label(config), "cascade-de")
+        self.assertEqual(cascade_routing.current_route_label(config), "cascade-de")
 
     def test_warning_source_is_actual_default_without_reordering(self) -> None:
         """Источник GeoIP warning не меняет путь трафика, даже если direct ещё не первый."""
@@ -332,8 +333,8 @@ class WarpProbeOrderTests(unittest.TestCase):
         probe_configs = []
 
         probes = (
-            (warp.cmd_enable, "warp-test-1-socks", "warp-test-1"),
-            (warp.test_warp, warp.TEST_INBOUND_TAG, warp.WARP_OUTBOUND_TAG),
+            (warp_cli.cmd_enable, "warp-test-1-socks", "warp-test-1"),
+            (warp_cli.cmd_test, warp.TEST_INBOUND_TAG, warp.WARP_OUTBOUND_TAG),
         )
         for probe, inbound_tag, outbound_tag in probes:
             with self.subTest(probe=probe.__name__):
@@ -390,7 +391,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         add_cascade(config, "main")
         add_cascade(config, "backup")
 
-        set_cascade.set_active_cascade(config, "cascade-backup")
+        cascade_routing.set_active_cascade(config, "cascade-backup")
 
         self.assertEqual(outbound_tags(config)[0], "direct")
         self.assertEqual(cascade_config.cascade_tags(config), ["cascade-backup", "cascade-main"])
@@ -399,7 +400,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         config = install_config()
         add_cascade(config, "main")
         add_cascade(config, "backup")
-        set_cascade.set_active_cascade(config, "cascade-backup")
+        cascade_routing.set_active_cascade(config, "cascade-backup")
         enable_warp(config)
 
         warp.disable_warp_route(config)
@@ -411,10 +412,10 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         config = install_config()
         for name in ("main", "backup", "nl"):
             add_cascade(config, name)
-        set_cascade.set_active_cascade(config, "cascade-nl")
-        set_cascade.set_active_cascade(config, "cascade-backup")
+        cascade_routing.set_active_cascade(config, "cascade-nl")
+        cascade_routing.set_active_cascade(config, "cascade-backup")
 
-        set_cascade.remove_cascade(config, "cascade-backup")
+        cascade_routing.remove_cascade(config, "cascade-backup")
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-nl")
         self.assertEqual(outbound_tags(config)[0], "direct")
@@ -424,7 +425,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         add_cascade(config, "de")
         before = copy.deepcopy(config["outbounds"])
 
-        set_cascade.set_active_cascade(config, "cascade-de")
+        cascade_routing.set_active_cascade(config, "cascade-de")
 
         self.assertEqual(config["outbounds"], before)
 

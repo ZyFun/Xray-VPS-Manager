@@ -6,8 +6,8 @@ from unittest import mock
 from xray_vps_manager.clients import connections as client_connections
 from xray_vps_manager.clients import crud as client_crud
 from xray_vps_manager.clients import links as client_links
-from xray_vps_manager.commands import set_cascade
 from xray_vps_manager.xray import config as xray_config
+from xray_vps_manager.xray import outbound_links
 
 
 CLIENT_ID = "00000000-0000-0000-0000-000000000001"
@@ -363,7 +363,7 @@ class RealityTransportTests(unittest.TestCase):
             "&sni=example.com&sid=abcd&path=%2Fvless-xhttp&mode=auto#Example"
         )
 
-        outbound, label = set_cascade.parse_vless(link, "cascade-xhttp")
+        outbound, label = outbound_links.parse_vless_outbound(link, "cascade-xhttp")
 
         self.assertEqual(label, "Example")
         self.assertEqual(outbound["streamSettings"]["network"], "xhttp")
@@ -378,7 +378,7 @@ class RealityTransportTests(unittest.TestCase):
             f"&sni=example.com&sid=abcd&path=%2Fvless-xhttp&mode=auto&extra={extra}#Example"
         )
 
-        outbound, _ = set_cascade.parse_vless(link, "cascade-xhttp")
+        outbound, _ = outbound_links.parse_vless_outbound(link, "cascade-xhttp")
 
         self.assertEqual(outbound["streamSettings"]["xhttpSettings"]["extra"], XHTTP_FULL_EXTRA)
 

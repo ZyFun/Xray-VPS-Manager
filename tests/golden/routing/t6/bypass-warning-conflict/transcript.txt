@@ -1,0 +1,156 @@
+$ xray-menu 3 4 1 1
+exit: 0
+stdout:
+============== GeoIP routing: выбрать регион ===============
+
+Эта настройка добавит Xray routing rule вида geoip:CODE -> отдельный outbound tag.
+Маршрут трафика не меняется: outbound дублирует текущий активный cascade-*, WARP или direct, но access log получит отдельную метку.
+Для доменных целей routing будет временно переключён в IPOnDemand, иначе catch-all может сработать до GeoIP-проверки.
+Выбери GeoIP-регион. Если IP назначения попадает в этот регион, отчёты покажут предупреждение о split tunneling.
++-+-+-+
+|№|CODE|ОПИСАНИЕ|
++-+-+-+
+|1|RU|Россия|
+|2|US|США|
+|3|CN|Китай|
+|4|KZ|Казахстан|
+|5|BY|Беларусь|
+|6|UA|Украина|
+|7|TR|Турция|
+|8|DE|Германия|
+|9|NL|Нидерланды|
+|10|FI|Финляндия|
+|11|EE|Эстония|
+|12|GB|Великобритания|
+|S|Поиск|найти другой код региона в geoip.dat|
+|0|Назад||
++-+-+-+
+GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
+Outbound tag: geoip-warning-RU
+Routing domainStrategy: IPOnDemand
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+
+============================================================
+stderr:
+
+$ xray-set-bypass add edge --region RU
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: RU / Россия
+Upstream: Example
+Route: geoip:ru -> geoip-warning-RU -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+stderr:
+
+$ xray-set-bypass disable edge
+exit: 0
+stdout:
+GeoIP bypass disabled: bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+stderr:
+
+$ xray-menu 3 4 1 1
+exit: 0
+stdout:
+============== GeoIP routing: выбрать регион ===============
+
+Эта настройка добавит Xray routing rule вида geoip:CODE -> отдельный outbound tag.
+Маршрут трафика не меняется: outbound дублирует текущий активный cascade-*, WARP или direct, но access log получит отдельную метку.
+Для доменных целей routing будет временно переключён в IPOnDemand, иначе catch-all может сработать до GeoIP-проверки.
+Выбери GeoIP-регион. Если IP назначения попадает в этот регион, отчёты покажут предупреждение о split tunneling.
++-+-+-+
+|№|CODE|ОПИСАНИЕ|
++-+-+-+
+|1|RU|Россия|
+|2|US|США|
+|3|CN|Китай|
+|4|KZ|Казахстан|
+|5|BY|Беларусь|
+|6|UA|Украина|
+|7|TR|Турция|
+|8|DE|Германия|
+|9|NL|Нидерланды|
+|10|FI|Финляндия|
+|11|EE|Эстония|
+|12|GB|Великобритания|
+|S|Поиск|найти другой код региона в geoip.dat|
+|0|Назад||
++-+-+-+
+GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
+Outbound tag: geoip-warning-RU
+Routing domainStrategy: IPOnDemand
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+
+============================================================
+stderr:
+
+$ xray-set-bypass add edge --region RU
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: RU / Россия
+Upstream: Example
+Route: geoip:ru -> geoip-warning-RU -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000004
+stderr:
+
+$ xray-set-bypass remove edge
+exit: 0
+stdout:
+GeoIP bypass removed: bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000005
+stderr:
+
+$ xray-menu 3 4 1 1
+exit: 0
+stdout:
+============== GeoIP routing: выбрать регион ===============
+
+Эта настройка добавит Xray routing rule вида geoip:CODE -> отдельный outbound tag.
+Маршрут трафика не меняется: outbound дублирует текущий активный cascade-*, WARP или direct, но access log получит отдельную метку.
+Для доменных целей routing будет временно переключён в IPOnDemand, иначе catch-all может сработать до GeoIP-проверки.
+Выбери GeoIP-регион. Если IP назначения попадает в этот регион, отчёты покажут предупреждение о split tunneling.
++-+-+-+
+|№|CODE|ОПИСАНИЕ|
++-+-+-+
+|1|RU|Россия|
+|2|US|США|
+|3|CN|Китай|
+|4|KZ|Казахстан|
+|5|BY|Беларусь|
+|6|UA|Украина|
+|7|TR|Турция|
+|8|DE|Германия|
+|9|NL|Нидерланды|
+|10|FI|Финляндия|
+|11|EE|Эстония|
+|12|GB|Великобритания|
+|S|Поиск|найти другой код региона в geoip.dat|
+|0|Назад||
++-+-+-+
+GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
+Outbound tag: geoip-warning-RU
+Routing domainStrategy: IPOnDemand
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000006
+
+============================================================
+stderr:
+
+$ xray-set-bypass add edge --region RU
+exit: 0
+stdout:
+GeoIP bypass configured: edge (bypass-edge)
+Region: RU / Россия
+Upstream: Example
+Route: geoip:ru -> geoip-warning-RU -> bypass-edge
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000007
+stderr:
+
+$ xray-set-bypass region edge DE
+exit: 0
+stdout:
+GeoIP bypass region updated: bypass-edge
+Region: DE / Германия
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000008
+stderr:

@@ -1,280 +1,19 @@
 #!/usr/bin/env python3
-import copy
-import json
-import socket
-import subprocess
+"""Разбор аргументов, вопросы и вывод сценариев каскада."""
+
 import sys
-import time
-from pathlib import Path
+import traceback
 
-from xray_vps_manager.routing.route_test import probe_config
-from xray_vps_manager.routing.cascade import apply_route_config, load_route_db
-from xray_vps_manager.clients import routes as client_route_service
-from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.core.errors import ManagerError
-from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.terminal import print_table
-from xray_vps_manager.db import database as sqlite_database
-from xray_vps_manager.db.repositories import bypass as sqlite_bypass
+from xray_vps_manager.routing import cascade, route_test
+from xray_vps_manager.runner import command_entry, error_exit, fail as die
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import client_routes
-from xray_vps_manager.xray import outbound_links
-
-from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
-
-CONFIG_PATH = Path("/usr/local/etc/xray/config.json")
-GEOIP_WARNING_OUTBOUND_PREFIX = "geoip-warning-"
-TEST_INBOUND_TAG = "cascade-test-socks"
-TEST_SOCKS_HOST = "127.0.0.1"
-TEST_SOCKS_PORT = 10808
-MANAGER_LOCK_TIMEOUT = 60
 
 
-def die(message):
-    _fail(message)
-
-
-def parse_vless(uri, tag=None):
-    try:
-        return outbound_links.parse_vless_outbound(uri, tag or cascade_config.cascade_tag())
-    except ValueError as exc:
-        die(str(exc))
-
-
-def load_config():
-    return json.loads(CONFIG_PATH.read_text())
-
-
-def remove_tag(items, tag):
-    return [item for item in items if item.get("tag") != tag]
-
-
-def is_geoip_warning_tag(tag):
-    return bypass_config.is_geoip_warning_tag(tag)
-
-
-def geoip_warning_tags(config):
-    return bypass_config.warning_tags(config)
-
-
-def outbound_by_tag(config, tag):
-    return bypass_config.outbound_by_tag(config, tag)
-
-
-def load_client_db_optional():
-    return load_route_db()
-
-
-def save_client_db_optional(db, *, deletions=None):
-    client_repository.save_db(db, deletions=deletions)
-
-
-def load_enabled_bypass_routes_optional():
-    try:
-        with sqlite_database.session(sqlite_database.database_path()) as connection:
-            return sqlite_bypass.list_enabled_routes(connection)
-    except Exception as exc:
-        print(f"WARN: bypass route DB sync skipped: {exc}", file=sys.stderr)
-        return None
-
-
-def route_source_outbound(config, fallback=None):
-    return bypass_config.current_catchall_source_outbound(config, fallback=fallback)
-
-
-def sync_geoip_warning_outbounds(config, source_outbound=None):
-    if not bypass_config.warning_tags(config):
-        return
-    bypass_config.sync_geoip_warning_outbounds(
-        config,
-        source_outbound=source_outbound,
-        enabled_routes=load_enabled_bypass_routes_optional(),
-    )
-
-
-def is_api_rule(rule):
-    return rule.get("outboundTag") == cascade_config.API_TAG or cascade_config.API_TAG in cascade_config.rule_values(rule, "inboundTag")
-
-
-def ensure_private_block_rule(config):
-    rules = cascade_config.routing_rules(config)
-    for rule in rules:
-        if (
-            rule.get("type") == "field"
-            and rule.get("outboundTag") == cascade_config.BLOCKED_TAG
-            and "geoip:private" in cascade_config.rule_values(rule, "ip")
-        ):
-            return
-    insert_index = 0
-    while insert_index < len(rules) and is_api_rule(rules[insert_index]):
-        insert_index += 1
-    rules.insert(
-        insert_index,
-        {
-            "type": "field",
-            "ip": ["geoip:private"],
-            "outboundTag": cascade_config.BLOCKED_TAG,
-        },
-    )
-
-
-def configure_cascade(config, outbound):
-    tag = outbound["tag"]
-    had_cascades_before = bool(cascade_config.cascade_tags(config))
-    cascade_config.ensure_base_outbounds(config)
-    previous_index = next(
-        (
-            index
-            for index, item in enumerate(config.get("outbounds", []))
-            if item.get("tag") == tag
-        ),
-        None,
-    )
-    config["outbounds"] = remove_tag(config.get("outbounds", []), tag)
-    if previous_index is not None:
-        config["outbounds"].insert(min(previous_index, len(config["outbounds"])), outbound)
-    else:
-        # After the other cascades; direct stays first as the route for traffic without a rule.
-        insert_index = 1
-        for index, item in enumerate(config["outbounds"]):
-            if cascade_config.is_cascade_tag(item.get("tag")):
-                insert_index = index + 1
-        config["outbounds"].insert(insert_index, outbound)
-    ensure_private_block_rule(config)
-    if not had_cascades_before:
-        cascade_config.activate_cascade_route(config, tag)
-        cascade_config.sync_telegram_cascade_rules(config, tag)
-        sync_geoip_warning_outbounds(config, outbound)
-        return True
-
-    active_tag = cascade_config.active_cascade_tag(config)
-    if active_tag:
-        cascade_config.sync_telegram_cascade_rules(config, active_tag)
-    sync_geoip_warning_outbounds(config)
-    return False
-
-
-def set_active_cascade(config, tag):
-    if not cascade_config.cascade_outbound(config, tag):
-        raise ValueError(f"Cascade outbound is not configured: {tag}")
-    cascade_config.move_cascade_to_front(config, tag)
-    cascade_config.ensure_direct_first(config)
-    cascade_config.activate_cascade_route(config, tag)
-    cascade_config.sync_telegram_cascade_rules(config, tag)
-    sync_geoip_warning_outbounds(config, cascade_config.cascade_outbound(config, tag))
-
-
-def disable_cascade(config):
-    rules = cascade_config.routing_rules(config)
-    config["routing"]["rules"] = [
-        rule
-        for rule in rules
-        if not (cascade_config.is_cascade_tag(rule.get("outboundTag")) and cascade_config.is_catchall_rule(rule))
-    ]
-    client_routes.remove_all_client_route_config(config)
-    cascade_config.ensure_base_outbounds(config)
-    sync_geoip_warning_outbounds(config)
-
-
-def remove_cascade(config, tag):
-    if not cascade_config.cascade_outbound(config, tag):
-        raise ValueError(f"Cascade outbound is not configured: {tag}")
-    was_active = cascade_config.active_cascade_tag(config) == tag
-    config["outbounds"] = remove_tag(config.get("outbounds", []), tag)
-    cascade_config.ensure_direct_first(config)
-    client_routes.remove_unavailable_client_route_config(config)
-    replacement = cascade_config.first_cascade_tag(config)
-    kept_rules = []
-    for rule in cascade_config.routing_rules(config):
-        if rule.get("outboundTag") != tag:
-            kept_rules.append(rule)
-            continue
-        if replacement and cascade_config.TELEGRAM_SOCKS_TAG in cascade_config.rule_values(rule, "inboundTag"):
-            rule["outboundTag"] = replacement
-            kept_rules.append(rule)
-    config["routing"]["rules"] = kept_rules
-    if was_active and replacement:
-        set_active_cascade(config, replacement)
-    else:
-        sync_geoip_warning_outbounds(config)
-
-
-def apply_config(config, before=None, *, db=None, deletions=None):
-    return apply_route_config(config, db, deletions=deletions).backup
-
-
-def run(command):
-    subprocess.run(command, check=True)
-
-
-def run_capture(command, timeout=20):
-    return subprocess.run(
-        command,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
-
-
-def wait_for_tcp(host, port, timeout=10.0):
-    deadline = time.monotonic() + timeout
-    last_error = None
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError as exc:
-            last_error = exc
-            time.sleep(0.25)
-    if last_error:
-        print(f"ERROR: {host}:{port} did not open in time: {last_error}", file=sys.stderr)
-    return False
-
-
-def remove_test_routes(config):
-    rules = cascade_config.routing_rules(config)
-    config["routing"]["rules"] = [
-        rule
-        for rule in rules
-        if TEST_INBOUND_TAG not in cascade_config.rule_values(rule, "inboundTag")
-    ]
-
-
-def add_test_inbound(config, outbound_tag):
-    inbounds = [
-        item
-        for item in config.setdefault("inbounds", [])
-        if item.get("tag") != TEST_INBOUND_TAG
-    ]
-    inbounds.append(
-        {
-            "tag": TEST_INBOUND_TAG,
-            "listen": TEST_SOCKS_HOST,
-            "port": TEST_SOCKS_PORT,
-            "protocol": "socks",
-            "settings": {
-                "auth": "noauth",
-                "udp": True,
-            },
-            "sniffing": {
-                "enabled": True,
-                "destOverride": ["http", "tls"],
-            },
-        }
-    )
-    config["inbounds"] = inbounds
-    remove_test_routes(config)
-    cascade_config.routing_rules(config).insert(
-        0,
-        {
-            "type": "field",
-            "inboundTag": [TEST_INBOUND_TAG],
-            "outboundTag": outbound_tag,
-        },
-    )
+def report_error(message):
+    print(message, file=sys.stderr)
 
 
 def outbound_address(outbound):
@@ -286,38 +25,13 @@ def outbound_address(outbound):
     return f"{address}:{port}" if address and port else address or "-"
 
 
-def current_route_label(config):
-    tag = cascade_config.current_catchall_tag(config)
-    if not tag:
-        return cascade_config.default_route_label(config)
-    if tag == cascade_config.WARP_OUTBOUND_TAG:
-        return "warp-out"
-    if tag == cascade_config.DIRECT_TAG:
-        return "direct"
-    if cascade_config.is_cascade_tag(tag):
-        return tag
-    return tag
-
-
 def cascade_rows(config):
     active = cascade_config.active_cascade_tag(config)
-    db = load_client_db_optional()
-    if db is not None:
-        client_route_service.sync_routes_from_config(config, db)
     rows = []
-    for index, outbound in enumerate(cascade_config.cascade_outbounds(config), start=1):
+    for index, (outbound, country) in enumerate(cascade.cascade_entries(config), start=1):
         tag = outbound.get("tag", "")
-        record = client_repository.db_cascade_routes(db).get(tag, {}) if db is not None else {}
-        rows.append(
-            [
-                index,
-                cascade_config.cascade_name_from_tag(tag),
-                client_routes.route_label(record, tag),
-                tag,
-                "active" if tag == active else "-",
-                outbound_address(outbound),
-            ]
-        )
+        rows.append([index, cascade_config.cascade_name_from_tag(tag), country, tag,
+                     "active" if tag == active else "-", outbound_address(outbound)])
     return rows
 
 
@@ -327,7 +41,7 @@ def print_cascade_table(config):
         cascade_rows(config),
         empty_message="Cascade outbounds are not configured.",
     )
-    print(f"Current catch-all route: {current_route_label(config)}")
+    print(f"Current catch-all route: {cascade.current_route_label(config)}")
 
 
 def normalize_name_or_die(value):
@@ -335,10 +49,6 @@ def normalize_name_or_die(value):
         return cascade_config.normalize_cascade_name(value)
     except ValueError as exc:
         die(str(exc))
-
-
-def tag_from_name_or_die(value):
-    return cascade_config.cascade_tag(normalize_name_or_die(value))
 
 
 def choose_cascade_tag(config, prompt="Cascade", allow_empty=False):
@@ -428,56 +138,31 @@ def read_vless_link():
 
 
 def cmd_status():
-    print_cascade_table(load_config())
+    print_cascade_table(cascade.load_config())
 
 
 def cmd_add(args):
     name, initial_country = parse_add_args(args)
     country = read_cascade_country(initial_country)
     tag = cascade_config.cascade_tag(name)
-    uri = read_vless_link()
-    outbound, label = parse_vless(uri, tag=tag)
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="add"):
-        config = load_config()
-        before = copy.deepcopy(config)
-        db = load_client_db_optional()
-        if db is not None:
-            client_route_service.sync_routes_from_config(config, db)
-        configure_cascade(config, outbound)
-        if db is not None:
-            client_route_service.upsert_route_country(db, tag, country, label=name)
-            client_route_service.ensure_all_client_route_config(config, db)
-        backup = apply_config(config, before, db=db)
-
+    result = cascade.add(name, country, read_vless_link(), warn=report_error)
     print(f"Cascade configured: {name} ({tag})")
     print(f"Country: {country or 'not specified'}")
-    print(f"Upstream: {label}")
-    print(f"Backup: {backup}")
-    if cascade_config.active_cascade_tag(config) == tag:
+    print(f"Upstream: {result.upstream}")
+    print(f"Backup: {result.backup}")
+    if result.active:
         print(f"Active cascade: {name} ({tag})")
         print(f"All non-private outbound traffic now goes through tag: {tag}")
     else:
-        print(f"Current catch-all route: {current_route_label(config)}")
+        print(f"Current catch-all route: {result.route}")
         print(f"New cascade was not activated. To switch: xray-set-cascade use {name}")
     print("To disable cascade routing: xray-set-cascade --disable")
 
 
 def cmd_use(args):
-    config = load_config()
-    tag = tag_from_name_or_die(args[0]) if args else choose_cascade_tag(config, "Active cascade")
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="use"):
-        config = load_config()
-        before = copy.deepcopy(config)
-        db = load_client_db_optional()
-        if db is not None:
-            client_route_service.sync_route_metadata_from_config(config, db)
-        try:
-            set_active_cascade(config, tag)
-        except ValueError as exc:
-            die(str(exc))
-        if db is not None:
-            client_route_service.ensure_all_client_route_config(config, db)
-        backup = apply_config(config, before, db=db)
+    config = cascade.load_config()
+    tag = cascade.tag_for_input(args[0]) if args else choose_cascade_tag(config, "Active cascade")
+    backup = cascade.use(tag, warn=report_error)
     print(f"Active cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
     print(f"Backup: {backup}")
 
@@ -485,18 +170,7 @@ def cmd_use(args):
 def cmd_country(args):
     if len(args) < 2:
         die("Usage: xray-set-cascade country NAME_OR_TAG COUNTRY")
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="country"):
-        config = load_config()
-        tag = tag_from_name_or_die(args[0])
-        if not cascade_config.cascade_outbound(config, tag):
-            die(f"Cascade outbound is not configured: {tag}")
-        country = client_routes.normalize_country(" ".join(args[1:]))
-        db = load_client_db_optional()
-        if db is None:
-            die("Client database is unavailable.")
-        client_route_service.sync_routes_from_config(config, db)
-        client_route_service.upsert_route_country(db, tag, country, label=cascade_config.cascade_name_from_tag(tag) or tag)
-        save_client_db_optional(db)
+    tag, country = cascade.set_country(args[0], " ".join(args[1:]))
     print(f"Cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
     print(f"Country: {country or 'not specified'}")
 
@@ -507,117 +181,51 @@ def confirm_remove(tag):
 
 
 def cmd_remove(args):
-    config = load_config()
-    tag = tag_from_name_or_die(args[0]) if args else choose_cascade_tag(config, "Remove cascade")
+    config = cascade.load_config()
+    tag = cascade.tag_for_input(args[0]) if args else choose_cascade_tag(config, "Remove cascade")
     if sys.stdin.isatty() and not confirm_remove(tag):
         print("Remove cancelled.")
         return
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
-        config = load_config()
-        before = copy.deepcopy(config)
-        try:
-            remove_cascade(config, tag)
-        except ValueError as exc:
-            die(str(exc))
-        db = load_client_db_optional()
-        if db is not None:
-            client_route_service.sync_route_metadata_from_config(before, db)
-            client_repository.db_cascade_routes(db).pop(tag, None)
-            for entry in client_repository.db_clients(db).values():
-                if isinstance(entry, dict) and entry.get("selectedCascadeTag") == tag:
-                    entry["selectedCascadeTag"] = cascade_config.active_cascade_tag(config)
-            client_route_service.assign_default_client_routes(config, db)
-        backup = apply_config(config, before, db=db, deletions=client_repository.Deletions(routes=(tag,)))
+    result = cascade.remove(tag, warn=report_error)
     print(f"Cascade removed: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
-    print(f"Current catch-all route: {current_route_label(config)}")
-    print(f"Backup: {backup}")
+    print(f"Current catch-all route: {result.route}")
+    print(f"Backup: {result.backup}")
 
 
 def cmd_disable():
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
-        config = load_config()
-        before = copy.deepcopy(config)
-        disable_cascade(config)
-        backup = apply_config(config, before)
+    result = cascade.disable(warn=report_error)
     print("Cascade routing disabled. Configured cascade outbounds were kept.")
-    print(f"Current catch-all route: {current_route_label(config)}")
-    print(f"Backup: {backup}")
-
-
-def test_cascade(tag=None):
-    original_text = CONFIG_PATH.read_text()
-    config = json.loads(original_text)
-    selected_tag = tag or cascade_config.active_cascade_tag(config)
-    if not selected_tag:
-        cascades = cascade_config.cascade_outbounds(config)
-        if len(cascades) == 1:
-            selected_tag = str(cascades[0].get("tag"))
-        elif cascades:
-            die("No active cascade route. Run xray-set-cascade use NAME or xray-set-cascade test-select.")
-        else:
-            die("Cascade outbound is not configured. Run xray-set-cascade add NAME first.")
-    if not cascade_config.cascade_outbound(config, selected_tag):
-        die(f"Cascade outbound is not configured: {selected_tag}")
-
-    test_config = copy.deepcopy(config)
-    add_test_inbound(test_config, selected_tag)
-
-    with probe_config(test_config):
-        proxy = f"socks5h://{TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}"
-        urls = [
-            "https://ifconfig.me/ip",
-            "https://icanhazip.com",
-            "https://checkip.amazonaws.com",
-        ]
-
-        print(f"Temporary SOCKS inbound: {TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}")
-        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT):
-            die("Temporary SOCKS inbound did not become ready.")
-        time.sleep(0.5)
-        print(f"Testing outbound through Xray cascade: {selected_tag}")
-        ok = False
-        for url in urls:
-            result = run_capture(
-                [
-                    "curl",
-                    "-4",
-                    "--proxy",
-                    proxy,
-                    "--connect-timeout",
-                    "8",
-                    "--max-time",
-                    "20",
-                    "-sS",
-                    url,
-                ],
-                timeout=25,
-            )
-            output = result.stdout.strip()
-            error = result.stderr.strip()
-            if result.returncode == 0 and output:
-                ok = True
-                print(f"OK {url} -> {output}")
-            else:
-                detail = error or output or f"curl exited with {result.returncode}"
-                print(f"FAIL {url} -> {detail}")
-
-        if not ok:
-            die("No test endpoint succeeded through cascade.")
-
-    print("Test finished. Original config restored.")
+    print(f"Current catch-all route: {result.route}")
+    print(f"Backup: {result.backup}")
 
 
 def cmd_test(args, choose=False):
-    config = load_config()
+    config = cascade.load_config()
     if choose:
         tag = choose_cascade_tag(config, "Test cascade")
     elif args:
-        tag = tag_from_name_or_die(args[0])
+        tag = cascade.tag_for_input(args[0])
     else:
         tag = None
-    # The test rewrites config.json and restarts Xray, then restores the original text.
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="test"):
-        test_cascade(tag)
+    try:
+        cascade.test(tag, progress=print, report_error=report_error)
+    except route_test.ProbeFailed as error:
+        raise SystemExit(error.exit_code) from None
+
+
+def run_menu_action(action, *args, **kwargs):
+    try:
+        try:
+            cascade.check_config_exists()
+            action(*args, **kwargs)
+        except ManagerError as error:
+            error_exit(error)
+    except SystemExit:
+        # Меню игнорировало числовой код внешней команды после печати ошибки.
+        pass
+    except Exception:
+        # EOF в вопросе и другие необработанные ошибки завершали только дочернюю команду.
+        traceback.print_exc()
 
 
 def print_usage():
@@ -638,8 +246,7 @@ def print_usage():
 
 @command_entry('cascade')
 def main():
-    if not CONFIG_PATH.exists():
-        die(f"Config not found: {CONFIG_PATH}")
+    cascade.check_config_exists()
 
     args = sys.argv[1:]
     try:

@@ -5,9 +5,11 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import URLError
 
 from tests.support.sandbox import Sandbox, UnexpectedCommand
-from xray_vps_manager.commands import manager_update, update, warp
+from xray_vps_manager.commands import manager_update, update
+from xray_vps_manager.routing import warp
 from xray_vps_manager.core import process, systemd, http
 from xray_vps_manager.core.errors import ExternalCommandError
 
@@ -193,6 +195,24 @@ class SystemdTests(unittest.TestCase):
 
 
 class HTTPTests(unittest.TestCase):
+    def test_wgcf_failed_download_removes_the_temporary_file(self):
+        with Sandbox() as box:
+            url = 'https://example.invalid/wgcf-linux-amd64'
+            box.http.script({
+                warp.GITHUB_API_LATEST: box.http.json({'assets': [
+                    {'name': 'wgcf_linux_amd64', 'browser_download_url': url},
+                ]}),
+                url: URLError('offline'),
+            })
+            tmp_dir = box.root / 'download'
+            tmp_dir.mkdir()
+            with mock.patch('platform.machine', return_value='x86_64'), \
+                    mock.patch.object(tempfile, 'tempdir', str(tmp_dir)):
+                with self.assertRaisesRegex(URLError, 'offline'):
+                    warp.install_wgcf(progress=lambda _message: None)
+            self.assertEqual(list(tmp_dir.iterdir()), [])
+            self.assertFalse(box.paths.wgcf_bin.exists())
+
     def install_wgcf_in(self, box, payload):
         url = 'https://example.invalid/wgcf-linux-amd64'
         binary = box.root / 'usr/local/bin/wgcf'
@@ -205,7 +225,7 @@ class HTTPTests(unittest.TestCase):
         with mock.patch('platform.machine', return_value='x86_64'), \
                 mock.patch.object(tempfile, 'tempdir', str(box.root)), \
                 redirect_stdout(io.StringIO()):
-            warp.install_wgcf()
+            warp.install_wgcf(progress=print)
         self.assertEqual(binary.read_bytes(), payload)
         self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
         self.assertEqual(box.http.calls[-2:], [
@@ -222,7 +242,7 @@ class HTTPTests(unittest.TestCase):
             binary = self.install_wgcf_in(outer, b'outer wgcf binary')
             calls = outer.http.calls.copy()
             with redirect_stdout(io.StringIO()):
-                warp.install_wgcf()
+                warp.install_wgcf(progress=print)
             self.assertEqual(outer.http.calls, calls)
             self.assertEqual(binary.read_bytes(), b'outer wgcf binary')
 

@@ -1,0 +1,69 @@
+$ xray-set-cascade add north
+exit: 0
+stdout:
+Cascade configured: north (cascade-north)
+Country: not specified
+Upstream: Cascade
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
+Active cascade: north (cascade-north)
+All non-private outbound traffic now goes through tag: cascade-north
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-set-cascade add west
+exit: 0
+stdout:
+Cascade configured: west (cascade-west)
+Country: not specified
+Upstream: Example
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
+Current catch-all route: cascade-north
+New cascade was not activated. To switch: xray-set-cascade use west
+To disable cascade routing: xray-set-cascade --disable
+stderr:
+
+$ xray-menu 3 4 1 1
+exit: 0
+stdout:
+============== GeoIP routing: выбрать регион ===============
+
+Эта настройка добавит Xray routing rule вида geoip:CODE -> отдельный outbound tag.
+Маршрут трафика не меняется: outbound дублирует текущий активный cascade-*, WARP или direct, но access log получит отдельную метку.
+Для доменных целей routing будет временно переключён в IPOnDemand, иначе catch-all может сработать до GeoIP-проверки.
+Выбери GeoIP-регион. Если IP назначения попадает в этот регион, отчёты покажут предупреждение о split tunneling.
++-+-+-+
+|№|CODE|ОПИСАНИЕ|
++-+-+-+
+|1|RU|Россия|
+|2|US|США|
+|3|CN|Китай|
+|4|KZ|Казахстан|
+|5|BY|Беларусь|
+|6|UA|Украина|
+|7|TR|Турция|
+|8|DE|Германия|
+|9|NL|Нидерланды|
+|10|FI|Финляндия|
+|11|EE|Эстония|
+|12|GB|Великобритания|
+|S|Поиск|найти другой код региона в geoip.dat|
+|0|Назад||
++-+-+-+
+GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
+Outbound tag: geoip-warning-RU
+Routing domainStrategy: IPOnDemand
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
+
+============================================================
+stderr:
+
+$ xray-menu 3 4 2
+exit: 0
+stdout:
+================= GeoIP routing: отключить =================
+
+Xray routing GeoIP-предупреждения отключены.
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+
+============================================================
+stderr:

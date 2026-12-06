@@ -19,15 +19,27 @@ from xray_vps_manager.commands import (
     menu_timezone_actions,
     menu_traffic_actions,
     menu_xray_actions,
+    set_bypass,
+    set_cascade,
+    warp,
 )
+from xray_vps_manager.commands.menu_io import exec_with_scripted_input, keep_scripted_input
+from xray_vps_manager.commands.presenters import bypass_errors
 from xray_vps_manager.core import clock
+from xray_vps_manager.core.errors import ManagerError, StateError
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.terminal import red, table_border, table_row
 
 from xray_vps_manager import __version__
-from xray_vps_manager.runner import command_entry, fail as _fail
+from xray_vps_manager.routing import bypass
+from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
-MENU_UPDATED = "2026-12-05 14:39 UTC"
+MENU_UPDATED = "2026-12-06 13:34 UTC"
+
+
+class RestartMenu(Exception):
+    """Завершить все уровни меню перед запуском установленной версии."""
 
 
 def die(message):
@@ -565,6 +577,24 @@ def call(command):
     subprocess.run(command, check=False)
 
 
+def _package_identity(path):
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        return None
+    return metadata.st_dev, metadata.st_ino
+
+
+def run_manager_change(command):
+    package = paths().lib_dir / "xray_vps_manager"
+    previous = _package_identity(package)
+    # Откат может заменить пакет и вернуть ошибку на последующей проверке.
+    call(command)
+    installed = _package_identity(package)
+    if installed is not None and installed != previous:
+        raise RestartMenu
+
+
 def confirm(message):
     answer = input(f"{message} [y/N]: ").strip().lower()
     return answer in ("y", "yes")
@@ -581,7 +611,7 @@ def execute_action(title, func):
             print()
             print(red("Отменено"))
         raise
-    except EOFError:
+    except (EOFError, RestartMenu):
         raise
     except SystemExit as exc:
         # menu.die() уже напечатал ERROR и вышел с кодом 1; None и 0 — штатное завершение.
@@ -675,26 +705,26 @@ def reality_menu_handlers():
 
 def cascade_menu_handlers():
     return {
-        "1": ("Показать каскады", lambda: menu_xray_actions.show_cascades(call)),
-        "2": ("Добавить/заменить каскад", lambda: menu_xray_actions.add_or_replace_cascade(call)),
-        "3": ("Выбрать активный каскад", lambda: menu_xray_actions.select_cascade(call)),
-        "4": ("Проверить активный каскад", lambda: menu_xray_actions.test_cascade(call)),
-        "5": ("Проверить выбранный каскад", lambda: menu_xray_actions.test_selected_cascade(call)),
-        "6": ("Удалить каскад", lambda: menu_xray_actions.remove_cascade(call)),
-        "7": ("Отключить каскадный маршрут", lambda: menu_xray_actions.disable_cascade(call)),
+        "1": ("Показать каскады", lambda: set_cascade.run_menu_action(set_cascade.cmd_status)),
+        "2": ("Добавить/заменить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_add, [])),
+        "3": ("Выбрать активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_use, [])),
+        "4": ("Проверить активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [])),
+        "5": ("Проверить выбранный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [], choose=True)),
+        "6": ("Удалить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_remove, [])),
+        "7": ("Отключить каскадный маршрут", lambda: set_cascade.run_menu_action(set_cascade.cmd_disable)),
     }
 
 
 def warp_menu_handlers():
     return {
-        "1": ("Статус WARP", lambda: menu_xray_actions.warp_status(call)),
-        "2": ("Создать WARP outbound", lambda: menu_xray_actions.create_warp_outbound(call)),
-        "3": ("Пересоздать WARP профиль", lambda: menu_xray_actions.recreate_warp_profile(call, confirm)),
-        "4": ("Включить WARP для Xray", lambda: menu_xray_actions.enable_warp(call)),
-        "5": ("Отключить WARP", lambda: menu_xray_actions.disable_warp(call)),
-        "6": ("Проверить WARP", lambda: menu_xray_actions.test_warp(call)),
-        "7": ("Удалить WARP из config.json", lambda: menu_xray_actions.remove_warp(call)),
-        "8": ("Проверить, что WARP отключен", lambda: menu_xray_actions.verify_warp_disabled(call)),
+        "1": ("Статус WARP", lambda: warp.run_menu_action(warp.print_status)),
+        "2": ("Создать WARP outbound", lambda: warp.run_menu_action(warp.cmd_create)),
+        "3": ("Пересоздать WARP профиль", lambda: menu_xray_actions.recreate_warp_profile(confirm)),
+        "4": ("Включить WARP для Xray", lambda: warp.run_menu_action(warp.cmd_enable)),
+        "5": ("Отключить WARP", lambda: warp.run_menu_action(warp.cmd_disable)),
+        "6": ("Проверить WARP", lambda: warp.run_menu_action(warp.cmd_test)),
+        "7": ("Удалить WARP из config.json", lambda: warp.run_menu_action(warp.cmd_remove)),
+        "8": ("Проверить, что WARP отключен", lambda: warp.run_menu_action(warp.cmd_verify_disabled)),
     }
 
 
@@ -724,16 +754,33 @@ def geoip_routing_menu_handlers():
     }
 
 
+def run_bypass_menu_action(action, *args):
+    try:
+        try:
+            with bypass_errors():
+                bypass.check_config_exists()
+                action(*args)
+        except ManagerError as exc:
+            if exc.exit_code == 130:
+                raise KeyboardInterrupt from exc
+            error_exit(exc)
+    except SystemExit:
+        # Ошибка внешней команды завершала действие, сохраняя меню.
+        pass
+    except Exception:
+        traceback.print_exc()
+
+
 def geoip_bypass_menu_handlers():
     return {
-        "1": ("Показать bypass routes", lambda: call(["xray-set-bypass", "list"])),
-        "2": ("Добавить/заменить bypass-сервер", lambda: call(["xray-set-bypass", "add"])),
-        "3": ("Изменить GeoIP-регион", lambda: call(["xray-set-bypass", "region"])),
-        "4": ("Изменить тестовую цель", lambda: call(["xray-set-bypass", "target"])),
-        "5": ("Включить bypass", lambda: call(["xray-set-bypass", "enable"])),
-        "6": ("Отключить bypass", lambda: call(["xray-set-bypass", "disable"])),
-        "7": ("Проверить bypass", lambda: call(["xray-set-bypass", "test"])),
-        "8": ("Удалить bypass", lambda: call(["xray-set-bypass", "remove"])),
+        "1": ("Показать bypass routes", lambda: run_bypass_menu_action(set_bypass.cmd_status)),
+        "2": ("Добавить/заменить bypass-сервер", lambda: run_bypass_menu_action(set_bypass.cmd_add, [])),
+        "3": ("Изменить GeoIP-регион", lambda: run_bypass_menu_action(set_bypass.cmd_region, [])),
+        "4": ("Изменить тестовую цель", lambda: run_bypass_menu_action(set_bypass.cmd_target, [])),
+        "5": ("Включить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_enable, [])),
+        "6": ("Отключить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_disable, [])),
+        "7": ("Проверить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_test, [])),
+        "8": ("Удалить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_remove, [])),
     }
 
 
@@ -851,10 +898,10 @@ def geo_assets_menu_handlers():
 def manager_update_menu_handlers():
     return {
         "1": ("Проверить обновление менеджера", lambda: menu_xray_actions.check_manager_update(call)),
-        "2": ("Обновить менеджер до latest release", lambda: menu_xray_actions.update_manager(call)),
-        "3": ("Обновить менеджер до конкретного тега", lambda: menu_xray_actions.update_manager_tag(call)),
+        "2": ("Обновить менеджер до latest release", lambda: menu_xray_actions.update_manager(run_manager_change)),
+        "3": ("Обновить менеджер до конкретного тега", lambda: menu_xray_actions.update_manager_tag(run_manager_change)),
         "4": ("Показать бэкапы менеджера", lambda: menu_xray_actions.show_manager_update_backups(call)),
-        "5": ("Откатить менеджер к предыдущей версии", lambda: menu_xray_actions.rollback_manager(call, confirm)),
+        "5": ("Откатить менеджер к предыдущей версии", lambda: menu_xray_actions.rollback_manager(run_manager_change, confirm)),
     }
 
 
@@ -1299,6 +1346,7 @@ def usage():
 
 
 @command_entry('menu')
+@keep_scripted_input()
 def menu():
     handlers = main_menu_handlers()
     try:
@@ -1320,6 +1368,12 @@ def menu():
                 handler()
             else:
                 print("Неизвестный пункт меню.")
+    except RestartMenu:
+        executable = str(paths().sbin_dir / "xray-menu")
+        try:
+            exec_with_scripted_input(executable, [executable, *sys.argv[1:]])
+        except OSError as error:
+            raise StateError(f"Не удалось запустить меню установленной версии: {error}") from error
     except EOFError:
         print()
         print("Ввод закрыт, выход из меню.")

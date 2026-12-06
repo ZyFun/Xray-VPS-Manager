@@ -1,21 +1,26 @@
 import io
 import json
-import sys
 import unittest
-from contextlib import ExitStack
-from types import SimpleNamespace
+from contextlib import closing
 from unittest import mock
 
-from xray_vps_manager.commands import set_bypass
+from xray_vps_manager.core.paths import Paths, use
 from xray_vps_manager.db import database
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
+from xray_vps_manager.routing import bypass
+from xray_vps_manager.telegram import api as telegram_api, settings as telegram_settings
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import outbound_links
 
 
 VLESS_LINK = "vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&security=none&type=tcp#Example"
+
+
+class InteractiveInput(io.StringIO):
+    def isatty(self):
+        return True
 
 
 def base_config() -> dict:
@@ -99,74 +104,76 @@ class BypassManagementTests(unittest.TestCase):
     def test_test_inbounds_include_forced_and_routing_checks(self) -> None:
         config = base_config()
 
-        set_bypass.add_test_inbounds(config, "bypass-ru")
+        bypass.add_test_inbounds(config, "bypass-ru")
 
         inbounds = {item["tag"]: item for item in config["inbounds"]}
-        self.assertEqual(inbounds[set_bypass.TEST_INBOUND_TAG]["port"], set_bypass.TEST_SOCKS_PORT)
-        self.assertEqual(inbounds[set_bypass.ROUTE_TEST_INBOUND_TAG]["port"], set_bypass.ROUTE_TEST_SOCKS_PORT)
+        self.assertEqual(inbounds[bypass.TEST_INBOUND_TAG]["port"], bypass.TEST_SOCKS_PORT)
+        self.assertEqual(inbounds[bypass.ROUTE_TEST_INBOUND_TAG]["port"], bypass.ROUTE_TEST_SOCKS_PORT)
         forced_rules = [
             rule
             for rule in config["routing"]["rules"]
-            if set_bypass.TEST_INBOUND_TAG in bypass_config.rule_values(rule, "inboundTag")
+            if bypass.TEST_INBOUND_TAG in bypass_config.rule_values(rule, "inboundTag")
         ]
         route_rules = [
             rule
             for rule in config["routing"]["rules"]
-            if set_bypass.ROUTE_TEST_INBOUND_TAG in bypass_config.rule_values(rule, "inboundTag")
+            if bypass.ROUTE_TEST_INBOUND_TAG in bypass_config.rule_values(rule, "inboundTag")
         ]
         self.assertEqual(forced_rules[0]["outboundTag"], "bypass-ru")
         self.assertEqual(route_rules, [])
 
     def test_test_inbounds_reject_existing_port_conflict(self) -> None:
-        config = base_config()
-        config["inbounds"] = [
-            {
+        with Sandbox() as box:
+            config = box.config()
+            bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
+            config["inbounds"].append({
                 "tag": "existing-socks",
                 "listen": "127.0.0.1",
-                "port": set_bypass.ROUTE_TEST_SOCKS_PORT,
+                "port": bypass.ROUTE_TEST_SOCKS_PORT,
                 "protocol": "socks",
-            }
-        ]
+            })
+            box.paths.config.write_text(json.dumps(config))
+            original = box.paths.config.read_bytes()
+            result = box.run_cli("bypass", "test", "ru")
 
-        with mock.patch.object(set_bypass.sys, "stderr", io.StringIO()):
-            with self.assertRaises(SystemExit):
-                set_bypass.add_test_inbounds(config, "bypass-ru")
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn("Temporary SOCKS port conflict: existing-socks:18109", result.stderr)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+            self.assertEqual(box.processes.calls, [])
 
     def test_route_log_outbound_parser(self) -> None:
         line = "2026/06/26 14:22:33 from tcp:127.0.0.1:35454 accepted tcp:ya.ru:443 [bypass-route-test-socks -> geoip-warning-RU]"
 
-        self.assertEqual(set_bypass.route_outbound_from_access_line(line), "geoip-warning-RU")
+        self.assertEqual(bypass.route_outbound_from_access_line(line), "geoip-warning-RU")
 
     def test_route_split_uses_configured_target_for_region(self) -> None:
-        calls = []
+        with Sandbox() as box:
+            box.paths.access_log.unlink(missing_ok=True)
 
-        def curl_probe(_proxy: str, url: str, *, capture_body: bool = False):
-            calls.append(url)
-            return SimpleNamespace(returncode=0, stdout="200", stderr="")
+            def fake_curl(argv, **_kwargs):
+                url = argv[-1]
+                destinations = {
+                    "https://bank.kz/": ("bank.kz", "geoip-warning-KZ"),
+                    "https://example.com/": ("example.com", "cascade-main"),
+                }
+                host, outbound = destinations[url]
+                with box.paths.access_log.open("a") as log:
+                    log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n")
+                return box.processes.ok("200")
 
-        def log_line(_offset: int, host: str, port: int, timeout: float = 2.0) -> str:
-            if host == "bank.kz" and port == 443:
-                return "from tcp:127.0.0.1:35454 accepted tcp:bank.kz:443 [bypass-route-test-socks -> geoip-warning-KZ]"
-            if host == "example.com" and port == 443:
-                return "from tcp:127.0.0.1:35454 accepted tcp:example.com:443 [bypass-route-test-socks -> cascade-main]"
-            return ""
+            box.processes.script_program("curl", fake_curl)
+            self.assertTrue(bypass.test_route_split("KZ", "https://bank.kz/", io.StringIO().write))
 
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(set_bypass, "curl_probe", side_effect=curl_probe))
-            stack.enter_context(mock.patch.object(set_bypass, "access_log_offset", return_value=0))
-            stack.enter_context(mock.patch.object(set_bypass, "access_log_line_for_host", side_effect=log_line))
-
-            self.assertTrue(set_bypass.test_route_split("KZ", "https://bank.kz/"))
-
+        calls = [argv[-1] for argv in box.processes.calls if argv[0] == "curl"]
         self.assertIn("https://bank.kz/", calls)
-        self.assertIn(set_bypass.DEFAULT_FOREIGN_ROUTE_TEST_URL, calls)
+        self.assertIn(bypass.DEFAULT_FOREIGN_ROUTE_TEST_URL, calls)
         self.assertNotIn("https://ya.ru/", calls)
 
     def test_normalize_test_target_accepts_domain_ip_and_url(self) -> None:
-        self.assertEqual(set_bypass.normalize_test_target("ya.ru"), "https://ya.ru/")
-        self.assertEqual(set_bypass.normalize_test_target("http://192.0.2.10:8080/check"), "http://192.0.2.10:8080/check")
+        self.assertEqual(bypass.normalize_test_target("ya.ru"), "https://ya.ru/")
+        self.assertEqual(bypass.normalize_test_target("http://192.0.2.10:8080/check"), "http://192.0.2.10:8080/check")
         with self.assertRaises(ValueError):
-            set_bypass.normalize_test_target("example.com:bad")
+            bypass.normalize_test_target("example.com:bad")
 
     def configure_sandbox(self, box, config):
         config["api"] = box.config()["api"]
@@ -187,10 +194,7 @@ class BypassManagementTests(unittest.TestCase):
     def test_add_reads_vless_link_before_interactive_region_selection(self) -> None:
         events = []
 
-        class Terminal(io.StringIO):
-            def isatty(self):
-                return True
-
+        class Terminal(InteractiveInput):
             def readline(self, *args):
                 events.append("link")
                 return super().readline(*args)
@@ -205,8 +209,9 @@ class BypassManagementTests(unittest.TestCase):
 
         with Sandbox() as box:
             self.configure_sandbox(box, base_config())
-            with mock.patch.object(sys, "stdin", Terminal(VLESS_LINK)), mock.patch("builtins.input", side_effect=answer):
-                set_bypass.cmd_add(["ru"])
+            with mock.patch("builtins.input", side_effect=answer):
+                result = box.run_cli("bypass", "add", "ru", stdin=Terminal(VLESS_LINK))
+            self.assertEqual(result.exit_code, 0, result.stderr)
             with database.session() as connection:
                 record = sqlite_bypass.get_route(connection, "bypass-ru")
         self.assertEqual(events, ["link", "region", "target"])
@@ -217,7 +222,8 @@ class BypassManagementTests(unittest.TestCase):
             config = base_config()
             bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
             self.configure_sandbox(box, config)
-            set_bypass.cmd_enable(["ru", "--region", "RU", "--test-target", "ya.ru"])
+            result = box.run_cli("bypass", "enable", "ru", "--region", "RU", "--test-target", "ya.ru")
+            self.assertEqual(result.exit_code, 0, result.stderr)
             config = json.loads(box.paths.config.read_text())
             with database.session() as connection:
                 record = sqlite_bypass.get_route(connection, "bypass-ru")
@@ -238,6 +244,157 @@ class BypassManagementTests(unittest.TestCase):
                 for rule in config["routing"]["rules"]
             )
         )
+
+    def test_expected_bypass_error_stays_on_one_line_in_debug_mode(self) -> None:
+        with Sandbox() as box, mock.patch.dict("os.environ", {"XRAY_MANAGER_DEBUG": "1"}):
+            result = box.run_cli("bypass", "disable", "missing")
+
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.stderr, "ERROR: GeoIP bypass route metadata not found: bypass-missing\n")
+
+    def test_target_keeps_both_prompts_when_repairing_missing_metadata(self) -> None:
+        for answers in ("\nexample.org\n", "example.org\n\n"):
+            with self.subTest(answers=answers), Sandbox() as box:
+                config = box.config()
+                bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
+                box.paths.config.write_text(json.dumps(config))
+                terminal = InteractiveInput(answers)
+
+                result = box.run_cli("bypass", "target", "ru", "--region", "RU", stdin=terminal)
+
+                self.assertEqual(result.exit_code, 0, result.stderr)
+                self.assertEqual(result.stdout.count("Expected bypass test target"), 2)
+                self.assertEqual(terminal.read(), "")
+                with database.session() as connection:
+                    self.assertEqual(
+                        sqlite_bypass.get_route(connection, "bypass-ru")["testTarget"], "https://example.org/",
+                    )
+
+    def test_status_and_target_use_database_from_active_paths(self) -> None:
+        with Sandbox() as box:
+            alternate = Paths.under(box.root / "alternate")
+            config = box.config()
+            bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
+            with closing(database.initialize(alternate.manager_db)):
+                alternate.config.write_text(json.dumps(config))
+            record = {"name": "ru", "regionCode": "RU"}
+            with database.write_session() as connection:
+                sqlite_bypass.upsert_route(connection, "bypass-ru", dict(record, testTarget="https://first.example/"))
+            with database.write_session(alternate.manager_db) as connection:
+                sqlite_bypass.upsert_route(connection, "bypass-ru", dict(record, testTarget="https://second.example/"))
+
+            with use(alternate):
+                loaded_config, routes = bypass.status()
+                result = box.run_cli("bypass", "target", "ru", "updated.example")
+                with database.session() as connection:
+                    updated = sqlite_bypass.get_route(connection, "bypass-ru")
+            with database.session() as connection:
+                original = sqlite_bypass.get_route(connection, "bypass-ru")
+
+            self.assertEqual(loaded_config, config)
+            self.assertEqual(routes["bypass-ru"]["testTarget"], "https://second.example/")
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(updated["testTarget"], "https://updated.example/")
+            self.assertEqual(original["testTarget"], "https://first.example/")
+
+    def test_region_notification_uses_chat_from_active_paths(self) -> None:
+        with Sandbox() as box:
+            alternate = Paths.under(box.root / "alternate")
+            config = box.config()
+            bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
+            with closing(database.initialize(alternate.manager_db)):
+                alternate.config.write_text(json.dumps(config))
+            alternate.server_env.write_bytes(box.paths.server_env.read_bytes())
+            for db_path, chat_id in ((box.paths.manager_db, "101"), (alternate.manager_db, "202")):
+                telegram_settings.save_db(
+                    {"enabled": True, "token": "fixture-token", "chatId": chat_id}, db_path=db_path,
+                )
+
+            with use(alternate), mock.patch.object(telegram_api, "send_message") as send:
+                result = box.run_cli("bypass", "region", "ru", "DE")
+                with database.session() as connection:
+                    record = sqlite_bypass.get_route(connection, "bypass-ru")
+
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(record["regionCode"], "DE")
+            send.assert_called_once()
+            telegram_config, message = send.call_args.args
+            self.assertEqual(telegram_config["chatId"], "202")
+            self.assertIn("Outbound: bypass-ru", message)
+
+    def test_menu_uses_bypass_scenarios_and_keeps_menu_open_after_cancel(self) -> None:
+        with Sandbox() as box:
+            self.configure_sandbox(box, base_config())
+            box.processes.script({"/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n")})
+            result = box.run_cli("menu", stdin=InteractiveInput(
+                f"3\n5\n2\nedge\n{VLESS_LINK}\n1\n\n8\n1\nn\n1\n0\n0\n0\n"
+            ))
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertIn("GeoIP bypass configured: edge (bypass-edge)", result.stdout)
+            self.assertIn("Remove cancelled.", result.stdout)
+            self.assertIn("bypass-edge", result.stdout.split("Remove cancelled.")[-1])
+            self.assertEqual(box.processes.calls.count(("systemctl", "restart", "xray")), 1)
+            with database.session() as connection:
+                self.assertTrue(sqlite_bypass.get_route(connection, "bypass-edge")["enabled"])
+
+    def test_menu_interrupt_during_bypass_restart_restores_state_and_exits(self) -> None:
+        with Sandbox() as box:
+            config = base_config()
+            bypass_config.upsert_bypass_outbound(config, bypass_outbound("ru"))
+            bypass_config.apply_bypass_route(config, "bypass-ru", "RU")
+            self.configure_sandbox(box, config)
+            with database.write_session() as connection:
+                sqlite_bypass.upsert_route(connection, "bypass-ru", {
+                    "name": "ru", "regionCode": "RU", "enabled": True,
+                })
+            original_config = box.paths.config.read_bytes()
+            original_env = box.paths.server_env.read_bytes()
+            original_routes = box.db_rows("bypass_routes")
+            box.processes.script({
+                "/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n"),
+                "systemctl restart xray": [KeyboardInterrupt(), box.processes.ok()],
+            })
+
+            result = box.run_cli("menu", stdin=InteractiveInput("3\n5\n6\n1\n0\n0\n0\n"))
+
+            box.assert_restarted(times=2)
+            self.assertEqual(box.paths.config.read_bytes(), original_config)
+            self.assertEqual(box.paths.server_env.read_bytes(), original_env)
+            self.assertEqual(box.db_rows("bypass_routes"), original_routes)
+            self.assertEqual(result.exit_code, 130, result.stderr)
+            self.assertEqual(result.stdout.count("Отменено"), 1)
+            self.assertEqual(result.stderr, "")
+
+    def test_menu_bypass_search_reads_replaced_geoip_asset(self) -> None:
+        with Sandbox() as box:
+            config = box.config()
+            bypass_config.upsert_bypass_outbound(config, bypass_outbound("edge"))
+            box.paths.config.write_text(json.dumps(config))
+            with database.write_session() as connection:
+                sqlite_bypass.upsert_route(connection, "bypass-edge", {"name": "edge", "enabled": False})
+            box.processes.script({"/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n")})
+            asset = box.paths.asset_dir / "geoip.dat"
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_bytes(b"\x0a\x04\x0a\x02NZ")
+
+            class ReplacingInput(InteractiveInput):
+                def readline(self, *args):
+                    line = super().readline(*args)
+                    if line == "AU\n":
+                        candidate = asset.with_suffix(".tmp")
+                        candidate.write_bytes(b"\x0a\x04\x0a\x02AU")
+                        candidate.replace(asset)
+                    return line
+
+            result = box.run_cli("menu", stdin=ReplacingInput(
+                "3\n5\n3\n1\ns\nNZ\n1\n3\n1\ns\nAU\n1\n0\n0\n0\n"
+            ))
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertIn("Region: NZ / geoip.dat", result.stdout)
+            self.assertIn("Region: AU / geoip.dat", result.stdout)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import socket
-import time
 from datetime import datetime, timezone
 
 from xray_vps_manager.activity import repository as activity_repository
@@ -95,17 +93,6 @@ def ensure_telegram_proxy_config(config):
         },
     )
     return cascade_tag
-
-
-def wait_for_tcp(host, port, timeout=8.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError:
-            time.sleep(0.2)
-    return False
 
 
 def apply_route_mode(mode):
