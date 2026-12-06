@@ -3,7 +3,7 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.commands import warp
+from xray_vps_manager.xray import warp
 from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.telegram import setup as telegram_setup
 from xray_vps_manager.xray import cascade as cascade_config
@@ -121,8 +121,8 @@ class CascadeManagementTests(unittest.TestCase):
         config = base_config()
         cascade_routing.configure_cascade(config, cascade_outbound("main"))
         config["outbounds"].append({"tag": "warp-out", "protocol": "wireguard", "settings": {}})
-        warp.remove_managed_catchall_routes(config)
-        warp.append_catchall_route(config, "warp-out")
+        cascade_config.remove_managed_catchall_routes(config)
+        cascade_config.append_catchall_route(config, "warp-out")
 
         warp.disable_warp_route(config)
 
