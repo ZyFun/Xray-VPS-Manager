@@ -1,7 +1,7 @@
 $ xray-set-cascade lst
 exit: 1
 stdout:
-Cascade country [не указана]: Paste upstream VLESS link and press Enter:
+Cascade country [lst]: Paste upstream VLESS link and press Enter:
 stderr:
 ERROR: Empty link.
 

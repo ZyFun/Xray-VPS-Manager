@@ -38,7 +38,7 @@ from xray_vps_manager.runner import run_command
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import config as xray_config
-from xray_vps_manager.xray import outbound_links, warp as warp_config
+from xray_vps_manager.xray import client_routes, outbound_links, warp as warp_config
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -426,6 +426,7 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         return events
 
     def test_use_preserves_countries_shown_before_switch(self) -> None:
+        """XR-REV-027 исправлен: сохраняется подпись по имени, country остаётся пустой."""
         with routing_patches(self.root):
             shown = {row[3]: row[2] for row in set_cascade.cascade_rows(stored_config(self.root))}
         self.assertEqual(stored_cascade_routes(self.root), {})
@@ -433,9 +434,12 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         self.run_interactive(lambda: set_cascade.cmd_use([]), ["2"])
 
         self.assertEqual(cascade_config.active_cascade_tag(stored_config(self.root)), "cascade-backup")
-        self.assertEqual({tag: row["country"] for tag, row in stored_cascade_routes(self.root).items()}, shown)
+        routes = stored_cascade_routes(self.root)
+        self.assertEqual({tag: client_routes.route_label(row, tag) for tag, row in routes.items()}, shown)
+        self.assertTrue(all(row["country"] == "" for row in routes.values()))
 
     def test_remove_active_preserves_country_shown_for_replacement(self) -> None:
+        """XR-REV-027 исправлен: замена активного каскада не выдумывает страну."""
         with routing_patches(self.root):
             shown = {row[3]: row[2] for row in set_cascade.cascade_rows(stored_config(self.root))}
         self.assertEqual(stored_cascade_routes(self.root), {})
@@ -445,7 +449,8 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         routes = stored_cascade_routes(self.root)
         self.assertEqual(cascade_config.active_cascade_tag(stored_config(self.root)), "cascade-backup")
         self.assertEqual(set(routes), {"cascade-backup"})
-        self.assertEqual(routes["cascade-backup"]["country"], shown["cascade-backup"])
+        self.assertEqual(routes["cascade-backup"]["country"], "")
+        self.assertEqual(client_routes.route_label(routes["cascade-backup"], "cascade-backup"), shown["cascade-backup"])
 
     def test_prompts_are_asked_before_lock_and_writes_happen_under_lock(self) -> None:
         scenarios = {
@@ -685,7 +690,7 @@ class RoutingBusyLockTests(RoutingLockTestCase):
         lock.assert_not_called()
         save_db.assert_not_called()
         self.assertEqual(stderr.getvalue(), "")
-        self.assertEqual({row[3]: row[2] for row in rows}, {"cascade-main": "Германия", "cascade-backup": "США"})
+        self.assertEqual({row[3]: row[2] for row in rows}, {"cascade-main": "main", "cascade-backup": "backup"})
         self.assertEqual(db_path.read_bytes(), before)
         self.assertEqual(stored_cascade_routes(self.root), {})
 

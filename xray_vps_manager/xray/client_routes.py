@@ -11,8 +11,6 @@ ROUTING_SERVICE = "RoutingService"
 CLIENT_BALANCER_PREFIX = "client-route-"
 XRAY_API_SERVER = "127.0.0.1:10085"
 COUNTRY_MAX_LENGTH = 64
-DEFAULT_ACTIVE_COUNTRY = "Германия"
-DEFAULT_INACTIVE_COUNTRY = "США"
 
 
 def normalize_country(value: str | None) -> str:

@@ -14,6 +14,7 @@ from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_routing_apply_characterization import TRACE, curl
 from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.clients import repository as clients
+from xray_vps_manager.clients import routes as client_routes
 from xray_vps_manager.core import settings
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
@@ -235,8 +236,11 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(("direct", "cascade-north", "blocked"))
         self.golden("cascade")
 
-    def test_missing_country_is_replaced_by_guessed_country(self):
-        """Текущее поведение, баг XR-REV-027: пустая страна заменяется фиксированными подписями."""
+    def test_missing_country_stays_empty_and_uses_cascade_name(self):
+        """XR-REV-027 исправлен в VIREI-156: вместо выдуманной страны — пустое значение и имя.
+
+        Явно изменённое ожидание T6 после R6.4; остальные контракты маршрутов сохранены.
+        """
         for name, link in (("north", CASCADE_LINK), ("west", VLESS_LINK), ("south", VLESS_LINK)):
             self.add_cascade(name, link)
         self.cli("cascade", "status")
@@ -244,8 +248,11 @@ class RoutingT6Tests(TestCase):
                            "cascade-north")
         routes = clients.load_db_sql()["cascadeRoutes"]
         self.assertEqual({tag: record["country"] for tag, record in routes.items()}, {
-            "cascade-north": "Германия", "cascade-west": "США", "cascade-south": "США",
+            "cascade-north": "", "cascade-west": "", "cascade-south": "",
         })
+        self.assertEqual({item["tag"]: item["display"] for item in client_routes.route_options(
+            {"cascadeRoutes": routes}, self.box.config(),
+        )}, {"cascade-north": "north", "cascade-west": "west", "cascade-south": "south"})
         self.golden("cascade-country-defaults")
 
     def test_unknown_cascade_and_bypass_subcommands_prompt_for_links(self):

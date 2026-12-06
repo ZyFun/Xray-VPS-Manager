@@ -1,3 +1,4 @@
+from copy import deepcopy
 import unittest
 
 from tests.support.sandbox import Sandbox
@@ -26,7 +27,8 @@ def route_config():
 
 
 class ClientRouteTests(unittest.TestCase):
-    def test_sync_assigns_default_countries_and_active_route_to_clients(self) -> None:
+    def test_sync_keeps_country_empty_and_assigns_active_route_to_clients(self) -> None:
+        """XR-REV-027 исправлен: выбор клиента сохраняется, страна больше не угадывается."""
         config = route_config()
         db = {
             "clients": {
@@ -39,9 +41,44 @@ class ClientRouteTests(unittest.TestCase):
 
         self.assertTrue(client_route_service.sync_routes_from_config(config, db))
 
-        self.assertEqual(db["cascadeRoutes"]["cascade-de"]["country"], "Германия")
-        self.assertEqual(db["cascadeRoutes"]["cascade-us"]["country"], "США")
+        self.assertEqual(db["cascadeRoutes"]["cascade-de"]["country"], "")
+        self.assertEqual(db["cascadeRoutes"]["cascade-us"]["country"], "")
         self.assertEqual(db["clients"]["alice"]["selectedCascadeTag"], "cascade-de")
+
+    def test_three_cascades_without_country_have_distinct_name_labels(self) -> None:
+        config = route_config()
+        config["outbounds"].append({"tag": "cascade-north", "protocol": "vless"})
+        config["routing"]["domainStrategy"] = "IPIfNonMatch"
+        original = deepcopy(config)
+        db = {}
+
+        client_route_service.sync_routes_from_config(config, db)
+
+        options = client_route_service.route_options(db, config)
+        self.assertEqual({item["tag"]: (item["country"], item["display"]) for item in options}, {
+            "cascade-de": ("", "de"), "cascade-us": ("", "us"), "cascade-north": ("", "north"),
+        })
+        for item in options:
+            self.assertEqual(client_route_service.selected_route_label(
+                db, {"selectedCascadeTag": item["tag"]},
+            ), item["display"])
+        self.assertEqual(config, original)
+        before = deepcopy(db)
+        self.assertFalse(client_route_service.sync_routes_from_config(config, db))
+        self.assertEqual(db, before)
+
+    def test_metadata_sync_preserves_empty_and_explicit_countries_after_active_change(self) -> None:
+        for country in ("", "Германия", "США", "Suomi"):
+            with self.subTest(country=country):
+                config = route_config()
+                db = {"cascadeRoutes": {"cascade-de": {"country": country}}, "clients": {}}
+                client_route_service.sync_routes_from_config(config, db)
+                config["routing"]["rules"][-1]["outboundTag"] = "cascade-us"
+                before = deepcopy(db)
+
+                self.assertFalse(client_route_service.sync_route_metadata_from_config(config, db))
+                self.assertEqual(db, before)
+                self.assertEqual(db["cascadeRoutes"]["cascade-de"]["country"], country)
 
     def test_existing_country_is_not_overwritten(self) -> None:
         config = route_config()
@@ -197,7 +234,7 @@ class ClientRouteBoundaryTests(unittest.TestCase):
             config = route_config()
             db = {"clients": {"alice": {"id": "uuid", "created": "stamp"}}}
             self.assertTrue(client_route_service.ensure_all_client_route_config(config, db))
-            self.assertEqual(client_route_service.selected_route_label(db, db["clients"]["alice"]), "Германия")
+            self.assertEqual(client_route_service.selected_route_label(db, db["clients"]["alice"]), "de")
             self.assertEqual(len(client_route_service.route_options(db, config)), 2)
             self.assertFalse(box.paths.manager_db.exists())
             self.assertEqual(box.processes.calls, [])
