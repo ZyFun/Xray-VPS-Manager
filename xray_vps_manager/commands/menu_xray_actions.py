@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,7 +14,6 @@ from xray_vps_manager.core.errors import ApplyConfigError
 from xray_vps_manager.routing import torrent as torrent_service
 from xray_vps_manager.xray import apply as xray_apply
 from xray_vps_manager.caddy import random_tls
-from xray_vps_manager.xray.torrent import torrent_block_enabled
 
 CLIENT_LINK_PATH = Path("/root/xray-reality-client.txt")
 
@@ -28,28 +25,15 @@ def die(message: str) -> None:
     raise SystemExit(message)
 
 
-def run(command: list[str], **kwargs) -> None:
-    subprocess.run(command, check=True, **kwargs)
-
-
-def load_config() -> dict:
-    if not CONFIG_PATH.exists():
-        die(f"Config not found: {CONFIG_PATH}")
-    return json.loads(CONFIG_PATH.read_text())
-
-
-def apply_config(config: dict) -> Path | None:
-    try:
-        return xray_apply.apply_config(config).backup
-    except ApplyConfigError as exc:
-        if exc.exit_code == 130:
-            raise KeyboardInterrupt from exc
-        die(apply_error_text(exc))
-
-
 def print_torrent_status() -> None:
-    config = load_config()
-    if torrent_block_enabled(config):
+    try:
+        blocked = torrent_service.is_blocked()
+    except FileNotFoundError as exc:
+        # Сохраняем отдельную диагностику ошибки открытия после проверки наличия.
+        if exc.filename is not None:
+            raise
+        die(str(exc))
+    if blocked:
         print(f"Торренты: {green('запрещены')}")
     else:
         print(f"Торренты: {red('разрешены')}")

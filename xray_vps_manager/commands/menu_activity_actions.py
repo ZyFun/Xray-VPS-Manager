@@ -2,35 +2,15 @@
 
 from __future__ import annotations
 
-import copy
 import re
 import subprocess
 from collections.abc import Callable
-from pathlib import Path
 
 from xray_vps_manager.commands.presenters import menu_error_boundary
-from xray_vps_manager.core.settings import ORDERED_ENV_KEYS, read_env as read_server_env, write_env as write_server_env
 from xray_vps_manager.core.terminal import table_border, table_row
-from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray import bypass as bypass_config
-from xray_vps_manager.xray import client_routes
-from xray_vps_manager.xray.config import load_config as load_xray_config
 from xray_vps_manager.routing import geoip_warning
-from xray_vps_manager.routing.cascade import apply_route_config
+from xray_vps_manager.xray.bypass import geoip_warning_tag
 
-WARP_OUTBOUND_TAG = "warp-out"
-DIRECT_OUTBOUND_TAG = "direct"
-XRAY_GEOIP_OUTBOUND_PREFIX = "geoip-warning-"
-XRAY_GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV = bypass_config.GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV
-MENU_ENV_REQUIRED_KEYS = [
-    "SERVER_ADDR",
-    "SERVER_NAME",
-    "PORT",
-    "REALITY_SNI",
-    "REALITY_DEST",
-    "FINGERPRINT",
-    "MANAGER_TIMEZONE",
-]
 GEOIP_REGION_PRESETS = [
     ("RU", "Россия"),
     ("US", "США"),
@@ -279,83 +259,6 @@ def update_raw_log_rotate_time(call: CommandRunner) -> None:
     call(["xray-activity", "raw-log-rotate-time", value])
 
 
-def die(message: str) -> None:
-    raise SystemExit(message)
-
-
-def run(command: list[str], **kwargs) -> None:
-    subprocess.run(command, check=True, **kwargs)
-
-
-def load_config() -> dict:
-    try:
-        return load_xray_config()
-    except FileNotFoundError as exc:
-        die(str(exc))
-
-
-def apply_config(config: dict) -> Path | None:
-    with menu_error_boundary():
-        return apply_route_config(config).backup
-
-
-def write_server_env_values(values: dict[str, str]) -> None:
-    updated = dict(values)
-    for key in MENU_ENV_REQUIRED_KEYS:
-        updated.setdefault(key, "")
-    write_server_env(updated, ordered_keys=ORDERED_ENV_KEYS)
-
-
-def routing_rules(config: dict) -> list[dict]:
-    return bypass_config.routing_rules(config)
-
-
-def ensure_direct_outbound(config: dict) -> dict:
-    return cascade_config.ensure_direct_outbound(config)
-
-
-def is_xray_geoip_warning_tag(tag: str | None) -> bool:
-    return bypass_config.is_geoip_warning_tag(tag)
-
-
-def xray_geoip_warning_tag(code: str) -> str:
-    return bypass_config.geoip_warning_tag(code)
-
-
-def xray_geoip_warning_source_outbound(config: dict) -> dict:
-    return bypass_config.warning_source_outbound(config, "RU")
-
-
-def remove_xray_geoip_warning_config(config: dict) -> bool:
-    changed = False
-    for tag in bypass_config.warning_tags(config):
-        try:
-            region = bypass_config.region_from_geoip_warning_tag(tag)
-        except ValueError:
-            continue
-        if bypass_config.configured_bypass_for_warning(config, region):
-            continue
-        changed = bypass_config.remove_geoip_warning_route(config, region) or changed
-    return changed
-
-
-def insert_before_catchall_route(rules: list[dict], rule: dict) -> None:
-    config = {"routing": {"rules": rules}}
-    bypass_config.insert_before_client_or_catchall(config, rule)
-
-
-def apply_xray_geoip_warning_config(config: dict, code: str) -> None:
-    code = bypass_config.normalize_region_code(code)
-    source = bypass_config.warning_source_outbound(config, code)
-    bypass_config.ensure_geoip_warning_outbound(config, code, source)
-    bypass_config.ensure_geoip_warning_rule(config, code)
-    bypass_config.ensure_geoip_domain_strategy(config)
-
-
-def restore_xray_geoip_domain_strategy(config: dict, values: dict[str, str]) -> None:
-    bypass_config.restore_geoip_domain_strategy_if_unused(config, values)
-
-
 def ask_activity_days(default: int = 7) -> str:
     value = input(f"Период в днях [{default}]: ").strip() or str(default)
     if not re.fullmatch(r"[0-9]+", value) or int(value, 10) < 1:
@@ -571,15 +474,15 @@ def set_xray_geoip_routing_region() -> None:
         print("Действие отменено.")
         return
     with menu_error_boundary():
-        backup = geoip_warning.set_region(code, required_env_keys=MENU_ENV_REQUIRED_KEYS).backup
+        backup = geoip_warning.enable_region(code).backup
     print(f"Xray routing GeoIP-предупреждения включены для региона: {code}")
-    print(f"Outbound tag: {xray_geoip_warning_tag(code)}")
+    print(f"Outbound tag: {geoip_warning_tag(code)}")
     print("Routing domainStrategy: IPOnDemand")
     print(f"Backup: {backup}")
 
 
 def disable_xray_geoip_routing_region() -> None:
     with menu_error_boundary():
-        backup = geoip_warning.set_region("", required_env_keys=MENU_ENV_REQUIRED_KEYS).backup
+        backup = geoip_warning.disable_region().backup
     print("Xray routing GeoIP-предупреждения отключены.")
     print(f"Backup: {backup}")
