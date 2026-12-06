@@ -22,7 +22,6 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
     changed = False
     routes = client_repository.db_cascade_routes(db)
     stamp = utc_stamp()
-    active_tag = cascade_config.active_cascade_tag(config)
     for tag in cascade_config.cascade_tags(config):
         existing = routes.get(tag, {})
         if not isinstance(existing, dict):
@@ -35,8 +34,8 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
         if not record.get("label"):
             record["label"] = cascade_config.cascade_name_from_tag(tag) or tag
             changed_record = True
-        if not record.get("country"):
-            record["country"] = client_routes.DEFAULT_ACTIVE_COUNTRY if tag == active_tag else client_routes.DEFAULT_INACTIVE_COUNTRY
+        if record.get("country") is None:
+            record["country"] = ""
             changed_record = True
         if not record.get("created"):
             record["created"] = stamp

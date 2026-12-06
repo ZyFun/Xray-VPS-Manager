@@ -27,8 +27,8 @@ class DataCliTests(unittest.TestCase):
             box.assert_golden("client/list", {"stdout.txt": result.stdout})
 
     def test_client_list_and_telegram_display_the_same_country_without_saving_routes(self):
-        """117-R03: CLI и /status показывают страну даже при неполных данных клиента и каскада."""
-        for selected, expected in (("", "Германия"), ("cascade-backup", "США")):
+        """117-R03 сохранён; XR-REV-027 исправлен: без страны CLI и /status показывают имя."""
+        for selected, expected in (("", "main"), ("cascade-backup", "backup")):
             with self.subTest(selected=selected), Sandbox() as box:
                 config = box.config()
                 config["outbounds"].extend({"tag": tag, "protocol": "vless"} for tag in ("cascade-main", "cascade-backup"))
@@ -52,7 +52,7 @@ class DataCliTests(unittest.TestCase):
                 client_row = next(line for line in result.stdout.splitlines() if line.startswith("| alice "))
                 self.assertEqual(client_row.split("|")[4].strip(), expected)
                 config_only_row = next(line for line in result.stdout.splitlines() if line.startswith("| bob "))
-                self.assertEqual(config_only_row.split("|")[4].strip(), "Германия")
+                self.assertEqual(config_only_row.split("|")[4].strip(), "main")
                 self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
 
     def test_telegram_status_on_one_paid_client_fixture(self):

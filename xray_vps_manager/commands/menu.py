@@ -186,6 +186,7 @@ def cascade_menu_actions():
         ("5", "Проверить выбранный каскад"),
         ("6", "Удалить каскад"),
         ("7", "Отключить каскадный маршрут"),
+        ("8", "Изменить страну каскада"),
         ("0", "Назад"),
     ]
 
@@ -712,6 +713,7 @@ def cascade_menu_handlers():
         "5": ("Проверить выбранный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [], choose=True)),
         "6": ("Удалить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_remove, [])),
         "7": ("Отключить каскадный маршрут", lambda: set_cascade.run_menu_action(set_cascade.cmd_disable)),
+        "8": ("Изменить страну каскада", lambda: set_cascade.run_menu_action(set_cascade.cmd_country, [], choose=True)),
     }
 
 
