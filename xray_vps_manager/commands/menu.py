@@ -21,6 +21,7 @@ from xray_vps_manager.commands import (
     menu_xray_actions,
     set_bypass,
     set_cascade,
+    warp,
 )
 from xray_vps_manager.commands.menu_io import exec_with_scripted_input, keep_scripted_input
 from xray_vps_manager.commands.presenters import bypass_errors
@@ -716,14 +717,14 @@ def cascade_menu_handlers():
 
 def warp_menu_handlers():
     return {
-        "1": ("Статус WARP", lambda: menu_xray_actions.warp_status(call)),
-        "2": ("Создать WARP outbound", lambda: menu_xray_actions.create_warp_outbound(call)),
-        "3": ("Пересоздать WARP профиль", lambda: menu_xray_actions.recreate_warp_profile(call, confirm)),
-        "4": ("Включить WARP для Xray", lambda: menu_xray_actions.enable_warp(call)),
-        "5": ("Отключить WARP", lambda: menu_xray_actions.disable_warp(call)),
-        "6": ("Проверить WARP", lambda: menu_xray_actions.test_warp(call)),
-        "7": ("Удалить WARP из config.json", lambda: menu_xray_actions.remove_warp(call)),
-        "8": ("Проверить, что WARP отключен", lambda: menu_xray_actions.verify_warp_disabled(call)),
+        "1": ("Статус WARP", lambda: warp.run_menu_action(warp.print_status)),
+        "2": ("Создать WARP outbound", lambda: warp.run_menu_action(warp.cmd_create)),
+        "3": ("Пересоздать WARP профиль", lambda: menu_xray_actions.recreate_warp_profile(confirm)),
+        "4": ("Включить WARP для Xray", lambda: warp.run_menu_action(warp.cmd_enable)),
+        "5": ("Отключить WARP", lambda: warp.run_menu_action(warp.cmd_disable)),
+        "6": ("Проверить WARP", lambda: warp.run_menu_action(warp.cmd_test)),
+        "7": ("Удалить WARP из config.json", lambda: warp.run_menu_action(warp.cmd_remove)),
+        "8": ("Проверить, что WARP отключен", lambda: warp.run_menu_action(warp.cmd_verify_disabled)),
     }
 
 

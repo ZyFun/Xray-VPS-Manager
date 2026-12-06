@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from xray_vps_manager.routing import cascade as cascade_routing
-from xray_vps_manager.commands import backup, menu_reality_actions, update, warp
+from xray_vps_manager.commands import backup, menu_reality_actions, update
+from xray_vps_manager.routing import warp
 from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError
 from xray_vps_manager.xray import config as xray_config
@@ -643,14 +644,14 @@ class WarpProbeStartFailureTests(unittest.TestCase):
         stack.enter_context(mock.patch('socket.create_connection', side_effect=open_socket))
         stack.enter_context(mock.patch('socket.getaddrinfo', return_value=[(None, None, None, None, ('162.159.192.1', 2408))]))
         stack.enter_context(mock.patch("xray_vps_manager.core.process.tcp_port_in_use", return_value=False))
-        return stack.enter_context(mock.patch('sys.stderr', io.StringIO()))
+        return box
 
     def test_batch_start_failure_restores_original_without_applying_warp(self) -> None:
         """VIREI-127: ошибка запуска общего конфига не является отказом отдельного endpoint."""
         with ExitStack() as stack:
             self.patches(stack, [self.start_failure(), None])
             with self.assertRaises(ApplyConfigError) as caught:
-                warp.cmd_enable()
+                warp.enable(progress=print)
         self.assertEqual(caught.exception.stage, "verify")
         self.assertTrue(caught.exception.restored)
         self.assertIn("did not start", caught.exception.detail)
@@ -663,25 +664,24 @@ class WarpProbeStartFailureTests(unittest.TestCase):
         with ExitStack() as stack:
             self.patches(stack, [self.start_failure(), self.start_failure()])
             with self.assertRaises(ApplyConfigError) as caught:
-                warp.cmd_enable()
+                warp.enable(progress=print)
             self.assertEqual(caught.exception.stage, "rollback")
         self.assertEqual(self.config_path.read_text(), self.original)
 
     def test_verify_disabled_reports_start_failure(self) -> None:
         with ExitStack() as stack:
-            stderr = self.patches(stack, [self.start_failure(), None])
-            with self.assertRaises(SystemExit) as caught:
-                warp.cmd_verify_disabled()
-        self.assertEqual(caught.exception.code, 1)
-        self.assertIn("Could not verify that WARP is disabled", stderr.getvalue())
-        self.assertIn("did not start", stderr.getvalue())
+            box = self.patches(stack, [self.start_failure(), None])
+            result = box.run_cli("warp", "verify-disabled")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("Could not verify that WARP is disabled", result.stderr)
+        self.assertIn("did not start", result.stderr)
         self.assertEqual(self.config_path.read_text(), self.original)
 
     def test_warp_test_reports_start_failure(self) -> None:
         with ExitStack() as stack:
             self.patches(stack, [self.start_failure(), None])
             with self.assertRaises(ApplyConfigError) as caught:
-                warp.test_warp()
+                warp.test(progress=print, report_failure=print)
             self.assertEqual(caught.exception.stage, "verify")
             self.assertTrue(caught.exception.restored)
             self.assertEqual(len(self.restarts), 2)

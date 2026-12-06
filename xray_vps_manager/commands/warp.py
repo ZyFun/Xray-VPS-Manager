@@ -1,581 +1,64 @@
 #!/usr/bin/env python3
-import configparser
-import copy
-from functools import partial
-import json
-import os
-import platform
-import re
-import shutil
-import socket
-import ssl
-import subprocess
+"""Адаптер xray-warp и представление результатов для меню."""
+
 import sys
-import tempfile
-import time
-import urllib.request
-from datetime import datetime, timezone
-from pathlib import Path
+import traceback
+from contextlib import contextmanager
+from subprocess import CalledProcessError
 
-from xray_vps_manager.routing.route_test import add_forced_inbound, curl_probe, probe_config, wait_for_tcp
-from xray_vps_manager.routing.cascade import apply_route_config, load_route_db
-from xray_vps_manager.clients import routes as client_route_service
-from xray_vps_manager.core.http import http_json as _http_json
-from xray_vps_manager.core.errors import ApplyConfigError, ManagerError
-from xray_vps_manager.core.locks import manager_lock
-from xray_vps_manager.routing import warp as warp_routing
-from xray_vps_manager.xray import client_routes
-from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.socks import SOCKS_HOST as TEST_SOCKS_HOST
-from xray_vps_manager.xray.warp import (
-    TEST_SOCKS_PORT,
-    VERIFY_INBOUND_TAG,
-    VERIFY_SOCKS_PORT,
-    disabled_probe_config,
-    remove_endpoint_probe_artifacts,
-)
-
-from xray_vps_manager.runner import command_entry, error_exit, fail as _fail, require_root as _require_root
-
-CONFIG_PATH = Path("/usr/local/etc/xray/config.json")
-WARP_DIR = Path("/usr/local/etc/xray/warp")
-WGCF_BIN = Path("/usr/local/bin/wgcf")
-WGCF_ACCOUNT = WARP_DIR / "wgcf-account.toml"
-WGCF_PROFILE = WARP_DIR / "wgcf-profile.conf"
-WARP_OUTBOUND_TAG = "warp-out"
-DIRECT_TAG = "direct"
-API_TAG = "api"
-TEST_INBOUND_TAG = "warp-test-socks"
-API_HOST = "api.cloudflareclient.com"
-HOSTS_PATH = Path("/etc/hosts")
-HOSTS_PIN_COMMENT = "# xray-vps-manager WARP API pin"
-FALLBACK_API_IPS = ("8.47.69.1", "8.6.112.1")
-GITHUB_API_LATEST = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
-MANAGER_LOCK_TIMEOUT = 60
-GREEN = "\033[32m"
-RESET = "\033[0m"
+from xray_vps_manager.core.errors import ManagerError, NotFoundError, ValidationError
+from xray_vps_manager.core.terminal import green
+from xray_vps_manager.routing import warp
+from xray_vps_manager.routing.route_test import ProbeFailed
+from xray_vps_manager.runner import command_entry, error_exit, fail
 
 
-def die(message):
-    _fail(message)
-
-
-def color(text, code):
-    if not sys.stdout.isatty():
-        return text
-    return f"{code}{text}{RESET}"
-
-
-def green(text):
-    return color(text, GREEN)
-
-
-def run(command, **kwargs):
-    subprocess.run(command, check=True, **kwargs)
-
-
-def run_capture(command, timeout=10, **kwargs):
-    return subprocess.run(
-        command,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        **kwargs,
-    )
-
-
-def require_root():
-    _require_root()
-
-
-def load_config():
-    if not CONFIG_PATH.exists():
-        die(f"Config not found: {CONFIG_PATH}")
-    return json.loads(CONFIG_PATH.read_text())
-
-
-def apply_config(config, *, db=None):
-    return apply_route_config(config, db).backup
-
-
-def ensure_warp_dir():
-    WARP_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.chown(WARP_DIR, user="root", group="xray")
-    os.chmod(WARP_DIR, 0o750)
-
-
-def chmod_warp_files():
-    for path in (WGCF_ACCOUNT, WGCF_PROFILE):
-        if path.exists():
-            shutil.chown(path, user="root", group="xray")
-            os.chmod(path, 0o640)
-
-
-def tls_handshake_ok(host, server_name=API_HOST, timeout=6):
-    try:
-        context = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=server_name):
-                return True
-    except OSError:
-        return False
-
-
-def api_candidate_ips():
-    values = []
-    try:
-        for item in socket.getaddrinfo(API_HOST, 443, family=socket.AF_INET, type=socket.SOCK_STREAM):
-            ip = item[4][0]
-            if ip not in values:
-                values.append(ip)
-    except OSError:
-        pass
-    for ip in FALLBACK_API_IPS:
-        if ip not in values:
-            values.append(ip)
-    return values
-
-
-def write_hosts_lines(lines):
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    backup = HOSTS_PATH.with_name(f"{HOSTS_PATH.name}.bak.xray-warp.{timestamp}")
-    shutil.copy2(HOSTS_PATH, backup)
-    tmp = HOSTS_PATH.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n")
-    shutil.chown(tmp, user="root", group="root")
-    os.chmod(tmp, 0o644)
-    tmp.replace(HOSTS_PATH)
-    return backup
-
-
-def confirm_hosts_pin(line):
-    print(f"{HOSTS_PATH} will get this line (a backup is made first):")
+def confirm_hosts_pin(path, line):
+    print(f"{path} will get this line (a backup is made first):")
     print(f"  {line}")
     try:
-        answer = input(f"Pin {API_HOST} in {HOSTS_PATH}? [y/N]: ").strip().lower()
+        answer = input(f"Pin {warp.API_HOST} in {path}? [y/N]: ").strip().lower()
     except EOFError:
         return False
     return answer in ("y", "yes")
 
 
-def warn_foreign_hosts_entry(lines, ip):
-    foreign = warp_routing.foreign_hosts_lines(lines, API_HOST, HOSTS_PIN_COMMENT)
-    if not foreign:
-        return False
-    print(f"WARN: {HOSTS_PATH} already has an entry for {API_HOST} not managed by xray-vps-manager:")
-    for line in foreign:
-        print(f"  {line}")
-    print(f"WARN: {HOSTS_PATH} was not changed; check that entry ({ip} passed TLS). Continuing; wgcf may fail.")
-    return True
-
-
-def pin_api_host(ip, pin_hosts=None):
-    """Pin ``API_HOST`` to ``ip`` with consent: ``pin_hosts`` True/False from flags, None asks in a TTY."""
-    if warn_foreign_hosts_entry(HOSTS_PATH.read_text().splitlines(), ip):
-        return False
-    line = warp_routing.managed_hosts_line(ip, API_HOST, HOSTS_PIN_COMMENT)
-    if pin_hosts is None:
-        if not sys.stdin.isatty():
-            print(
-                f"WARN: {ip} passed TLS, but {HOSTS_PATH} is changed only with consent. "
-                "Rerun with --pin-hosts to pin it. Continuing; wgcf may fail."
-            )
-            return False
-        pin_hosts = confirm_hosts_pin(line)
-    if not pin_hosts:
-        print(f"WARN: {HOSTS_PATH} was not changed ({ip} passed TLS). Continuing; wgcf may fail.")
-        return False
-    # Re-read: the file may have changed while the question was on screen.
-    lines = HOSTS_PATH.read_text().splitlines()
-    if warn_foreign_hosts_entry(lines, ip):
-        return False
-    backup = write_hosts_lines(warp_routing.pin_hosts_lines(lines, ip, API_HOST, HOSTS_PIN_COMMENT))
-    print(f"Pinned {API_HOST} to {ip} in {HOSTS_PATH}. Backup: {backup}")
-    return True
-
-
-def unpin_api_host():
-    if not HOSTS_PATH.exists():
-        return False
-    lines = HOSTS_PATH.read_text().splitlines()
-    kept = warp_routing.unpin_hosts_lines(lines, HOSTS_PIN_COMMENT)
-    if kept == lines:
-        return False
-    backup = write_hosts_lines(kept)
-    print(f"Removed managed {API_HOST} pin from {HOSTS_PATH}. Backup: {backup}")
-    return True
-
-
-def ensure_cloudflare_api_tls(pin_hosts=None):
-    if tls_handshake_ok(API_HOST):
-        return
-    print(f"WARN: TLS handshake to {API_HOST} through current DNS failed. Trying known A records...")
-    for ip in api_candidate_ips():
-        if tls_handshake_ok(ip):
-            pin_api_host(ip, pin_hosts=pin_hosts)
-            return
-    print(f"WARN: Could not find a working IPv4 for {API_HOST}. Continuing; wgcf may fail.")
-
-
-http_json = partial(_http_json, user_agent='xray-vps-manager', timeout=30)
-
-
-def machine_arch():
-    arch = platform.machine().lower()
-    if arch in ("x86_64", "amd64"):
-        return "amd64"
-    if arch in ("aarch64", "arm64"):
-        return "arm64"
-    if arch.startswith("armv7"):
-        return "armv7"
-    die(f"Unsupported CPU architecture for wgcf auto-install: {arch}")
-
-
-def install_wgcf():
-    if WGCF_BIN.exists() and os.access(WGCF_BIN, os.X_OK):
-        print(f"wgcf already installed: {WGCF_BIN}")
-        return
-
-    arch = machine_arch()
-    print("Downloading latest wgcf release from GitHub...")
-    release = http_json(GITHUB_API_LATEST)
-    assets = release.get("assets", [])
-    candidates = []
-    for asset in assets:
-        name = str(asset.get("name", "")).lower()
-        url = asset.get("browser_download_url", "")
-        if "linux" in name and arch in name and url:
-            candidates.append((name, url))
-    if not candidates:
-        die(f"Could not find linux_{arch} wgcf asset in latest release.")
-
-    name, url = sorted(candidates, key=lambda item: len(item[0]))[0]
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        request = urllib.request.Request(url, headers={"User-Agent": "xray-vps-manager"})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            shutil.copyfileobj(response, tmp)
-
-    os.chmod(tmp_path, 0o755)
-    shutil.move(str(tmp_path), WGCF_BIN)
-    shutil.chown(WGCF_BIN, user="root", group="root")
-    os.chmod(WGCF_BIN, 0o755)
-    print(f"Installed wgcf: {WGCF_BIN} ({name})")
-
-
-def run_wgcf(command, allow_tos_retry=False):
-    result = run_capture([str(WGCF_BIN), *command], timeout=120, cwd=str(WARP_DIR))
-    if result.returncode == 0:
-        output = (result.stdout + result.stderr).strip()
-        if output:
-            print(output)
-        return
-    if allow_tos_retry:
-        retry = subprocess.run(
-            [str(WGCF_BIN), *command],
-            input="yes\n",
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=120,
-            cwd=str(WARP_DIR),
-        )
-        if retry.returncode == 0:
-            output = (retry.stdout + retry.stderr).strip()
-            if output:
-                print(output)
-            return
-        result = retry
-    raise subprocess.CalledProcessError(result.returncode, [str(WGCF_BIN), *command], result.stdout, result.stderr)
-
-
-def ensure_warp_profile(force=False, pin_hosts=None):
-    ensure_warp_dir()
-    install_wgcf()
-    ensure_cloudflare_api_tls(pin_hosts=pin_hosts)
-    if force:
-        for path in (WGCF_ACCOUNT, WGCF_PROFILE):
-            path.unlink(missing_ok=True)
-
-    if not WGCF_ACCOUNT.exists():
-        print("Registering a new WARP account...")
-        try:
-            run_wgcf(["register", "--accept-tos"], allow_tos_retry=False)
-        except subprocess.CalledProcessError:
-            run_wgcf(["register"], allow_tos_retry=True)
-        chmod_warp_files()
-    else:
-        print(f"WARP account already exists: {WGCF_ACCOUNT}")
-
-    print("Generating WireGuard profile...")
-    try:
-        run_wgcf(["generate"])
-        if not WGCF_PROFILE.exists():
-            die(f"wgcf did not create profile: {WGCF_PROFILE}")
-    finally:
-        chmod_warp_files()
-
-
-def split_csv(value):
-    items = []
-    for part in value.split(","):
-        item = part.strip()
-        if item:
-            items.append(item)
-    return items
-
-
-def parse_reserved(value):
-    raw = value.strip().strip("[]")
-    if not raw:
-        return []
-    result = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not re.fullmatch(r"\d+", part):
-            return []
-        result.append(int(part, 10))
-    return result
-
-
-def parse_wgcf_profile(path=WGCF_PROFILE, endpoint_override=None):
-    if not path.exists():
-        die("WARP profile is missing. Run: xray-warp create")
-
-    parser = configparser.ConfigParser(strict=False)
-    parser.optionxform = str
-    parser.read(path)
-    if "Interface" not in parser or "Peer" not in parser:
-        die(f"Invalid WireGuard profile: {path}")
-
-    interface = parser["Interface"]
-    peer = parser["Peer"]
-    private_key = interface.get("PrivateKey", "").strip()
-    public_key = peer.get("PublicKey", "").strip()
-    endpoint = peer.get("Endpoint", "").strip()
-    if not private_key or not public_key or not endpoint:
-        die("WireGuard profile must contain PrivateKey, PublicKey and Endpoint.")
-
-    addresses = split_csv(interface.get("Address", ""))
-    if not addresses:
-        die("WireGuard profile must contain Address.")
-    allowed_ips = split_csv(peer.get("AllowedIPs", "0.0.0.0/0"))
-    if not allowed_ips:
-        allowed_ips = ["0.0.0.0/0"]
-
-    settings = {
-        "secretKey": private_key,
-        "address": addresses,
-        "peers": [
-            {
-                "publicKey": public_key,
-                "endpoint": endpoint_override or endpoint,
-                "keepAlive": 25,
-                "allowedIPs": allowed_ips,
-            }
-        ],
-        "mtu": int(interface.get("MTU", "1280").strip() or "1280"),
-        "noKernelTun": True,
-        "domainStrategy": "ForceIPv4",
-    }
-    reserved = parse_reserved(peer.get("Reserved", ""))
-    if reserved:
-        settings["reserved"] = reserved
-    return settings
-
-
-def warp_outbound_from_profile(endpoint_override=None):
-    return {
-        "tag": WARP_OUTBOUND_TAG,
-        "protocol": "wireguard",
-        "settings": parse_wgcf_profile(WGCF_PROFILE, endpoint_override=endpoint_override),
-    }
-
-
-def routing_rules(config):
-    routing = config.setdefault("routing", {})
-    routing.setdefault("domainStrategy", "IPIfNonMatch")
-    return routing.setdefault("rules", [])
-
-
-def rule_values(rule, key):
-    value = rule.get(key, [])
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return value
-    return []
-
-
-def is_api_rule(rule):
-    return rule.get("outboundTag") == API_TAG or API_TAG in rule_values(rule, "inboundTag")
-
-
-def is_catchall_rule(rule, tag=None):
-    if rule.get("type") != "field":
-        return False
-    if tag and rule.get("outboundTag") != tag:
-        return False
-    if rule.get("network") != "tcp,udp":
-        return False
-    for key in ("domain", "ip", "protocol", "inboundTag", "port", "source", "sourcePort", "attrs"):
-        if key in rule:
-            return False
-    return True
-
-
-def current_catchall_tag(config):
-    for rule in reversed(routing_rules(config)):
-        if is_catchall_rule(rule):
-            return rule.get("outboundTag", "")
-    return ""
-
-
-def remove_outbound(config, tag):
-    before = config.setdefault("outbounds", [])
-    after = [item for item in before if item.get("tag") != tag]
-    config["outbounds"] = after
-    return len(after) != len(before)
-
-
-def upsert_warp_outbound(config, endpoint_override=None, replace=True, keep_order=False, *, outbound=None):
-    if outbound is None:
-        outbound = warp_outbound_from_profile(endpoint_override=endpoint_override)
-    # Temporary probe configs keep the live outbound order, so other clients keep their route during the probe.
-    outbounds = config.setdefault("outbounds", []) if keep_order else cascade_config.ensure_base_outbounds(config)
-    replaced = False
-    for index, item in enumerate(outbounds):
-        if item.get("tag") == WARP_OUTBOUND_TAG:
-            if replace:
-                outbounds[index] = outbound
-            replaced = True
-            break
-    if not replaced:
-        outbounds.append(outbound)
-    return not replaced
-
-
-def remove_managed_catchall_routes(config):
-    rules = routing_rules(config)
-    kept = [
-        rule
-        for rule in rules
-        if not (
-            (
-                rule.get("outboundTag") in {WARP_OUTBOUND_TAG, DIRECT_TAG}
-                or cascade_config.is_cascade_tag(rule.get("outboundTag"))
-            )
-            and is_catchall_rule(rule)
-        )
-    ]
-    config["routing"]["rules"] = kept
-    return len(kept) != len(rules)
-
-
-def append_catchall_route(config, tag):
-    routing_rules(config).append(
-        {
-            "type": "field",
-            "network": "tcp,udp",
-            "outboundTag": tag,
-        }
-    )
-
-
-def configure_warp_outbound(config, endpoint_override=None, *, outbound=None):
-    upsert_warp_outbound(config, endpoint_override=endpoint_override, outbound=outbound)
-
-
-def enable_warp_route(config, endpoint_override=None, *, outbound=None):
-    upsert_warp_outbound(config, endpoint_override=endpoint_override, outbound=outbound)
-    remove_temporary_warp_test_config(config)
-    client_routes.remove_all_client_route_config(config)
-    remove_managed_catchall_routes(config)
-    append_catchall_route(config, WARP_OUTBOUND_TAG)
-
-
-def disable_warp_route(config, db=None):
-    changed = remove_temporary_warp_test_config(config)
-    changed = remove_managed_catchall_routes(config) or changed
-    changed = cascade_config.ensure_direct_first(config) or changed
-    cascade_tag = cascade_config.first_cascade_tag(config)
-    if cascade_tag:
-        append_catchall_route(config, cascade_tag)
-        changed = True
-    if db is not None:
-        # Client rules were removed while warp-out was the catch-all; selectedCascadeTag restores them.
-        changed = client_route_service.ensure_all_client_route_config(config, db) or changed
-    return changed
-
-
-def remove_warp(config, db=None):
-    changed = remove_temporary_warp_test_config(config)
-    changed = disable_warp_route(config, db) or changed
-    if remove_outbound(config, WARP_OUTBOUND_TAG):
-        changed = True
-    return changed
+def _interactive_pin():
+    return confirm_hosts_pin if sys.stdin.isatty() else None
 
 
 def print_status():
-    config = load_config()
-    outbound = next((item for item in config.get("outbounds", []) if item.get("tag") == WARP_OUTBOUND_TAG), None)
-    catchall = current_catchall_tag(config)
-    profile_endpoint = ""
-    if WGCF_PROFILE.exists():
-        try:
-            settings = parse_wgcf_profile(WGCF_PROFILE)
-            profile_endpoint = settings.get("peers", [{}])[0].get("endpoint", "")
-        except SystemExit:
-            profile_endpoint = "invalid profile"
-    config_endpoint = ""
-    if outbound:
-        config_endpoint = outbound.get("settings", {}).get("peers", [{}])[0].get("endpoint", "")
+    result = warp.status()
+    if result.profile_error is not None:
+        report_error(result.profile_error.message)
     rows = [
-        ("wgcf", str(WGCF_BIN) if WGCF_BIN.exists() else "not installed"),
-        ("account", str(WGCF_ACCOUNT) if WGCF_ACCOUNT.exists() else "not created"),
-        ("profile", str(WGCF_PROFILE) if WGCF_PROFILE.exists() else "not created"),
-        ("profile endpoint", profile_endpoint or "-"),
-        ("config endpoint", config_endpoint or "-"),
-        ("outbound", "configured" if outbound else "not configured"),
-        ("route", "enabled" if catchall == WARP_OUTBOUND_TAG else f"disabled (catch-all: {catchall or cascade_config.default_route_label(config)})"),
+        ("wgcf", result.binary or "not installed"),
+        ("account", result.account or "not created"),
+        ("profile", result.profile or "not created"),
+        ("profile endpoint", result.profile_endpoint or "-"),
+        ("config endpoint", result.config_endpoint or "-"),
+        ("outbound", "configured" if result.configured else "not configured"),
+        ("route", "enabled" if result.enabled else f"disabled (catch-all: {result.route_label})"),
     ]
     width = max(len(key) for key, _ in rows)
     for key, value in rows:
         print(f"{key.ljust(width)} : {value}")
-    client_rules = client_routes.client_route_rule_count(config) if catchall == WARP_OUTBOUND_TAG else 0
-    if client_rules:
+    if result.stale_client_rules:
         print(
-            f"WARN: WARP включён, но в config.json остались клиентские правила client-route-* ({client_rules}): "
+            f"WARN: WARP включён, но в config.json остались клиентские правила client-route-* ({result.stale_client_rules}): "
             "трафик этих клиентов идёт мимо warp-out. Сними их командой xray-client sync-routes."
         )
 
 
 def cmd_create(force=False, pin_hosts=None):
-    ensure_warp_profile(force=force, pin_hosts=pin_hosts)
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="create"):
-        config = load_config()
-        endpoint, applied = warp_routing.apply_endpoint_route(
-            config, warp_outbound_from_profile(), lambda outbound: configure_warp_outbound(config, outbound=outbound),
-            required=False, progress=print,
-        )
+    endpoint, applied = warp.create(force=force, pin_hosts=pin_hosts, confirm_pin=_interactive_pin(), progress=print)
     print("WARP outbound configured but not enabled.")
     print(f"WARP endpoint: {endpoint}")
     print(f"Backup: {applied.backup}")
 
 
 def cmd_enable(pin_hosts=None):
-    if not WGCF_PROFILE.exists():
-        print("WARP profile is missing. Creating it first...")
-        ensure_warp_profile(force=False, pin_hosts=pin_hosts)
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
-        config = load_config()
-        endpoint, applied = warp_routing.apply_endpoint_route(
-            config, warp_outbound_from_profile(), lambda outbound: enable_warp_route(config, outbound=outbound),
-            required=True, progress=print,
-        )
+    endpoint, applied = warp.enable(pin_hosts=pin_hosts, confirm_pin=_interactive_pin(), progress=print)
     print("WARP is enabled for Xray outbound traffic.")
     print("All managed catch-all tcp/udp traffic now goes through tag: warp-out")
     print(f"WARP endpoint: {endpoint}")
@@ -583,143 +66,71 @@ def cmd_enable(pin_hosts=None):
 
 
 def cmd_disable():
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
-        config = load_config()
-        db = load_route_db()
-        if not disable_warp_route(config, db):
-            print("WARP route is already disabled.")
-            cmd_verify_disabled()
-            return
-        applied, verification = warp_routing.apply_disabled_route(config, db)
-        print("WARP route is disabled.")
-        cascade_tag = cascade_config.active_cascade_tag(config)
-        if cascade_tag:
-            print(f"Catch-all traffic restored to {cascade_tag}.")
-        else:
-            print("Catch-all traffic restored to default direct outbound.")
-        print(f"Backup: {applied.backup}")
-        print("Verifying normal Xray route without forcing warp-out...")
-        report_warp_disabled(*verification)
+    report_warp_disabled(*warp.disable(progress=print))
 
 
 def cmd_remove():
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
-        config = load_config()
-        db = load_route_db()
-        changed = remove_warp(config, db)
-        if changed:
-            backup = apply_config(config, db=db)
-    if changed:
-        print("WARP outbound removed from Xray config. Local wgcf profile files were kept.")
-        print(f"Backup: {backup}")
-    else:
-        print("WARP config is already removed from Xray.")
-    unpin_api_host()
-
-
-def remove_inbound_routes(config, tag):
-    rules = routing_rules(config)
-    kept = []
-    for rule in rules:
-        if tag in rule_values(rule, "inboundTag"):
-            continue
-        kept.append(rule)
-    config["routing"]["rules"] = kept
-
-
-def remove_inbound(config, tag):
-    inbounds = config.setdefault("inbounds", [])
-    kept = [inbound for inbound in inbounds if inbound.get("tag") != tag]
-    config["inbounds"] = kept
-    return len(kept) != len(inbounds)
-
-
-def remove_temporary_warp_test_config(config):
-    changed = remove_endpoint_probe_artifacts(config)
-    for tag in (TEST_INBOUND_TAG, VERIFY_INBOUND_TAG):
-        if any(item.get("tag") == tag for item in config.get("inbounds", [])):
-            changed = remove_inbound(config, tag) or changed
-        rules = config.get("routing", {}).get("rules", [])
-        if any(tag in rule_values(rule, "inboundTag") for rule in rules):
-            remove_inbound_routes(config, tag)
-            changed = True
-    return changed
-
-
-def probe_warp_disabled():
-    test_config = disabled_probe_config(load_config())
-    try:
-        with probe_config(test_config):
-            return warp_routing.trace_normal_route()
-    except ApplyConfigError as exc:
-        if exc.stage == "verify" and exc.restored and exc.exit_code != 130:
-            return False, f"Temporary Xray did not start: {exc.detail}", False
-        raise
+    warp.remove(progress=print)
 
 
 def cmd_verify_disabled():
-    print("Verifying normal Xray route without forcing warp-out...")
-    # The probe rewrites config.json and restarts Xray, then restores the original text.
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="verify-disabled"):
-        verification = probe_warp_disabled()
-    report_warp_disabled(*verification)
+    report_warp_disabled(*warp.verify_disabled(progress=print))
 
 
 def report_warp_disabled(ok, detail, warp_active):
     if not ok:
-        die(f"Could not verify that WARP is disabled: {detail}")
+        fail(f"Could not verify that WARP is disabled: {detail}")
     if warp_active:
-        die(f"Normal Xray route still uses WARP: {detail}")
-    print(green(f"OK normal Xray route does not use WARP -> {detail}"))
+        fail(f"Normal Xray route still uses WARP: {detail}")
+    message = f"OK normal Xray route does not use WARP -> {detail}"
+    print(green(message) if sys.stdout.isatty() else message)
+
+
+def report_error(message):
+    print(f"ERROR: {message}", file=sys.stderr)
 
 
 def cmd_test():
-    if not WGCF_PROFILE.exists():
-        die("WARP profile is missing. Run: xray-warp create")
-    # The test rewrites config.json and restarts Xray, then restores the original text.
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="test"):
-        test_warp()
+    warp.test(progress=print, report_failure=report_error)
 
 
-def test_warp():
-    original_text = CONFIG_PATH.read_text()
-    config = json.loads(original_text)
-    test_config = copy.deepcopy(config)
-    upsert_warp_outbound(test_config, replace=False, keep_order=True)
-    add_forced_inbound(test_config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, WARP_OUTBOUND_TAG)
+def present_command_failure(exc):
+    stdout = (exc.stdout or "").strip()
+    stderr = (exc.stderr or "").strip()
+    if stdout:
+        print(stdout)
+    if stderr:
+        print(stderr, file=sys.stderr)
+    return ManagerError(f"Command failed: {' '.join(str(item) for item in exc.cmd)}")
 
-    with probe_config(test_config):
-        proxy = f"socks5h://{TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}"
-        print(f"Temporary SOCKS inbound: {TEST_SOCKS_HOST}:{TEST_SOCKS_PORT}")
-        if not wait_for_tcp(TEST_SOCKS_HOST, TEST_SOCKS_PORT, timeout=8.0, interval=0.2, clock=time.time):
-            die("Temporary SOCKS inbound did not become ready.")
-        time.sleep(0.5)
 
-        tests = [
-            ("Cloudflare trace", "https://www.cloudflare.com/cdn-cgi/trace"),
-            ("IPv4", "https://checkip.amazonaws.com"),
-            ("IPv4", "https://icanhazip.com"),
-        ]
-        ok = False
-        for label, url in tests:
-            result = curl_probe(proxy, url)
-            output = result.stdout.strip()
-            error = result.stderr.strip()
-            if result.returncode == 0 and output:
-                ok = True
-                if "cdn-cgi/trace" in url:
-                    warp_line = next((line for line in output.splitlines() if line.startswith("warp=")), "")
-                    ip_line = next((line for line in output.splitlines() if line.startswith("ip=")), "")
-                    print(f"OK {label} -> {ip_line or 'ip=?'} {warp_line or 'warp=?'}")
-                else:
-                    print(f"OK {label} {url} -> {output}")
-            else:
-                detail = error or output or f"curl exited with {result.returncode}"
-                print(f"FAIL {label} {url} -> {detail}")
-        if not ok:
-            die("No test endpoint succeeded through WARP.")
+@contextmanager
+def _command_errors():
+    try:
+        yield
+    except CalledProcessError as exc:
+        error_exit(present_command_failure(exc))
+    except ProbeFailed as exc:
+        raise SystemExit(exc.exit_code) from None
+    except (NotFoundError, ValidationError) as exc:
+        # Эти ожидаемые ошибки прежний адаптер выводил без traceback, даже в режиме отладки.
+        fail(exc.message)
 
-    print("Test finished. Original config restored.")
+
+def run_menu_action(action, **kwargs):
+    try:
+        with _command_errors():
+            action(**kwargs)
+    except ManagerError as exc:
+        try:
+            error_exit(exc)
+        except SystemExit as exit_status:
+            if exit_status.code == 130:
+                raise KeyboardInterrupt from exc
+    except SystemExit:
+        pass  # Ошибка команды завершает действие, сохраняя меню.
+    except Exception:
+        traceback.print_exc()
 
 
 def usage():
@@ -762,7 +173,7 @@ def pin_hosts_choice(flags):
 @command_entry('warp')
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "status"
-    try:
+    with _command_errors():
         if command == "status":
             print_status()
         elif command in ("create", "enable"):
@@ -786,16 +197,6 @@ def main():
         else:
             usage()
             sys.exit(1)
-    except subprocess.CalledProcessError as exc:
-        stdout = (exc.stdout or "").strip()
-        stderr = (exc.stderr or "").strip()
-        if stdout:
-            print(stdout)
-        if stderr:
-            print(stderr, file=sys.stderr)
-        die(f"Command failed: {' '.join(str(item) for item in exc.cmd)}")
-    except ManagerError as exc:
-        error_exit(exc)
 
 
 if __name__ == "__main__":

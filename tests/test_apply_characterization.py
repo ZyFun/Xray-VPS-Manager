@@ -11,11 +11,11 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.routing import blocklist, bypass, cascade
+from xray_vps_manager.routing import blocklist, bypass, cascade, warp
 from xray_vps_manager.clients import repository, service as client
 from xray_vps_manager.commands import (
     backup, menu_activity_actions, menu_reality_actions, menu_xray_actions,
-    update, warp,
+    update,
 )
 from xray_vps_manager.telegram import setup
 from xray_vps_manager.commands.client_output import client_change_errors
@@ -150,6 +150,8 @@ class ApplyCharacterizationTests(unittest.TestCase):
                                  if line.startswith("Backup: ")))
             if module is cascade:
                 return cascade.apply_route_config(candidate).backup
+            if module is warp:
+                return warp.apply_route_config(candidate).backup
             if module is bypass:
                 record = {"tag": "bypass-test", "name": "test", "regionCode": "RU"}
                 return bypass.apply_route(candidate, record, box.env()).backup

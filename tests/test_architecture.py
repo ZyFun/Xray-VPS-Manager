@@ -440,6 +440,15 @@ from ...clients import credentials, models
 
 
 class PackageArchitectureTests(unittest.TestCase):
+    def test_warp_adapter_delegates_configuration_to_scenarios(self):
+        path = PACKAGE_ROOT / "commands" / "warp.py"
+        source = path.read_text(encoding="utf-8")
+        self.assertLessEqual(len(source.splitlines()), 300)
+        tree = ast.parse(source)
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        names.update(node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute))
+        self.assertFalse(names & {"apply_config", "write_text", "systemctl"})
+
     def test_reality_menu_delegates_writes_to_scenarios(self):
         path = PACKAGE_ROOT / "commands" / "menu_reality_actions.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))

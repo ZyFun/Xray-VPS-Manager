@@ -38,7 +38,7 @@ from xray_vps_manager.runner import run_command
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import config as xray_config
-from xray_vps_manager.xray import outbound_links
+from xray_vps_manager.xray import outbound_links, warp as warp_config
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -56,7 +56,7 @@ EXEC_STOP_TIMEOUT = 20
 
 def warp_outbound(endpoint_override=None) -> dict:
     return {
-        "tag": warp.WARP_OUTBOUND_TAG,
+        "tag": warp_config.WARP_OUTBOUND_TAG,
         "protocol": "wireguard",
         "settings": {"peers": [{"endpoint": endpoint_override or WARP_ENDPOINT}]},
     }
@@ -131,7 +131,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
 
     def run_capture(command, timeout=None, **_kwargs):
         # curl через временный SOCKS: пробы WARP видят warp=on, проверка выключенного WARP — warp=off.
-        warp_state = "off" if any(f":{warp.VERIFY_SOCKS_PORT}" in str(item) for item in command) else "on"
+        warp_state = "off" if any(f":{warp_config.VERIFY_SOCKS_PORT}" in str(item) for item in command) else "on"
         return subprocess.CompletedProcess(command, 0, stdout=f"ip=192.0.2.1\nwarp={warp_state}\n", stderr="")
 
     def chown(path, *_args, **_kwargs):
@@ -381,7 +381,7 @@ class RoutingWritersRaceTests(RoutingLockTestCase):
         """XR-REV-001: проба endpoint и включение WARP не возвращают config.json без клиента другого процесса."""
         self.run_race("warp-enable")
 
-        self.assertEqual(warp.current_catchall_tag(stored_config(self.root)), warp.WARP_OUTBOUND_TAG)
+        self.assertEqual(cascade_config.current_catchall_tag(stored_config(self.root)), warp_config.WARP_OUTBOUND_TAG)
 
     def test_bypass_disable_does_not_lose_client_added_while_choosing_route(self) -> None:
         """XR-REV-001: xray-set-bypass disable читает config.json под lock после выбора маршрута."""
@@ -741,17 +741,9 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
                 {"apply_route", "apply_config", "write_env", "_probe", "upsert_route", "set_enabled", "delete_route"},
                 ("_restore_records",),
             ),
-            "commands/warp.py": (
-                {
-                    "apply_config",
-                    "save_client_db_optional",
-                    "apply_endpoint_route",
-                    "apply_disabled_route",
-                    "probe_warp_disabled",
-                    "test_warp",
-                    "install_config_without_backup",
-                },
-                ("probe_warp_disabled", "test_warp"),
+            "routing/warp.py": (
+                {"apply_route_config", "apply_config_after_probe", "apply_endpoint_route", "apply_disabled_route", "probe_config"},
+                ("apply_endpoint_route", "apply_disabled_route"),  # Вызываются под lock в сценариях выше.
             ),
         }
         for name, (calls, skip_functions) in checks.items():

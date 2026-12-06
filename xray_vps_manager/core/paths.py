@@ -21,6 +21,8 @@ class Paths:
     activity_lock: Path
     db_backup_dir: Path
     warp_dir: Path
+    wgcf_bin: Path
+    hosts: Path
     caddy_random_tls_dir: Path
     caddy_random_tls_env: Path
     caddy_random_tls_lock: Path
@@ -62,6 +64,8 @@ class Paths:
             activity_lock=Path('/usr/local/etc/xray/activity.lock'),
             db_backup_dir=Path('/usr/local/etc/xray/manager-db-backups'),
             warp_dir=Path('/usr/local/etc/xray/warp'),
+            wgcf_bin=Path('/usr/local/bin/wgcf'),
+            hosts=Path('/etc/hosts'),
             caddy_random_tls_dir=Path('/usr/local/etc/xray/caddy-random-tls.d'),
             caddy_random_tls_env=Path('/usr/local/etc/xray/caddy-random-tls.env'),
             caddy_random_tls_lock=Path('/tmp/xray-caddy-random-tls.lock'),
@@ -89,6 +93,14 @@ class Paths:
             sshd_config=Path('/etc/ssh/sshd_config'),
             sshd_dropin_dir=Path('/etc/ssh/sshd_config.d'),
         )
+
+    @property
+    def wgcf_account(self) -> Path:
+        return self.warp_dir / 'wgcf-account.toml'
+
+    @property
+    def wgcf_profile(self) -> Path:
+        return self.warp_dir / 'wgcf-profile.conf'
 
     @property
     def caddy_site_roots(self) -> tuple[Path, ...]:

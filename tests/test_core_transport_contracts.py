@@ -5,7 +5,8 @@ import unittest
 from urllib.error import HTTPError, URLError
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.commands import manager_update, update, warp
+from xray_vps_manager.commands import manager_update, update
+from xray_vps_manager.routing import warp
 from xray_vps_manager.core import process
 
 

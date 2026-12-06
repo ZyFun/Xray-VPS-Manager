@@ -10,6 +10,7 @@ from pathlib import Path
 from xray_vps_manager.core.paths import CONFIG_PATH, paths
 from xray_vps_manager.core.systemd import MANAGER_UNITS
 from xray_vps_manager.core.terminal import green, red
+from xray_vps_manager.commands import warp
 from xray_vps_manager.commands.presenters import apply_error_text, backup_text, menu_error_boundary
 from xray_vps_manager.core.errors import ApplyConfigError
 from xray_vps_manager.routing import torrent as torrent_service
@@ -159,41 +160,13 @@ def rollback_manager(call: CommandRunner, confirm: ConfirmCallback) -> None:
         print("Откат отменён.")
 
 
-def warp_status(call: CommandRunner) -> None:
-    call(["xray-warp", "status"])
-
-
-def create_warp_outbound(call: CommandRunner) -> None:
-    call(["xray-warp", "create"])
-
-
-def recreate_warp_profile(call: CommandRunner, confirm: ConfirmCallback) -> None:
+def recreate_warp_profile(confirm: ConfirmCallback) -> None:
     print("Будет создан новый WARP-аккаунт и новый WireGuard profile.")
     print("Старые файлы wgcf-account.toml и wgcf-profile.conf будут заменены.")
     if not confirm("Пересоздать WARP профиль"):
         print("Действие отменено.")
         return
-    call(["xray-warp", "create", "--force"])
-
-
-def enable_warp(call: CommandRunner) -> None:
-    call(["xray-warp", "enable"])
-
-
-def disable_warp(call: CommandRunner) -> None:
-    call(["xray-warp", "disable"])
-
-
-def test_warp(call: CommandRunner) -> None:
-    call(["xray-warp", "test"])
-
-
-def remove_warp(call: CommandRunner) -> None:
-    call(["xray-warp", "remove"])
-
-
-def verify_warp_disabled(call: CommandRunner) -> None:
-    call(["xray-warp", "verify-disabled"])
+    warp.run_menu_action(warp.cmd_create, force=True)
 
 
 def block_torrents() -> None:

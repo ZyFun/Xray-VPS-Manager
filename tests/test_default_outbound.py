@@ -15,7 +15,8 @@ from unittest import mock
 
 from xray_vps_manager.routing import cascade as cascade_routing
 from xray_vps_manager.commands import menu_activity_actions
-from xray_vps_manager.commands import warp
+from xray_vps_manager.commands import warp as warp_cli
+from xray_vps_manager.xray import warp
 from xray_vps_manager.db import database
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
@@ -68,8 +69,8 @@ def add_bypass(config: dict, name: str = "ru", region: str = "RU") -> None:
 def enable_warp(config: dict) -> None:
     """Состояние после `xray-warp enable`: outbound warp-out и catch-all на него, без профиля wgcf."""
     config["outbounds"].append({"tag": warp.WARP_OUTBOUND_TAG, "protocol": "wireguard", "settings": {}})
-    warp.remove_managed_catchall_routes(config)
-    warp.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
+    cascade_config.remove_managed_catchall_routes(config)
+    cascade_config.append_catchall_route(config, warp.WARP_OUTBOUND_TAG)
 
 
 def outbound_tags(config: dict) -> list:
@@ -332,8 +333,8 @@ class WarpProbeOrderTests(unittest.TestCase):
         probe_configs = []
 
         probes = (
-            (warp.cmd_enable, "warp-test-1-socks", "warp-test-1"),
-            (warp.test_warp, warp.TEST_INBOUND_TAG, warp.WARP_OUTBOUND_TAG),
+            (warp_cli.cmd_enable, "warp-test-1-socks", "warp-test-1"),
+            (warp_cli.cmd_test, warp.TEST_INBOUND_TAG, warp.WARP_OUTBOUND_TAG),
         )
         for probe, inbound_tag, outbound_tag in probes:
             with self.subTest(probe=probe.__name__):

@@ -1,13 +1,17 @@
 """Конфигурация локальных SOCKS-входов для проб WARP."""
 
+import configparser
 from collections.abc import Iterator
 from copy import deepcopy
 import re
 
-from xray_vps_manager.core.errors import ConflictError
-from xray_vps_manager.xray import socks
+from xray_vps_manager.core.errors import ConflictError, ValidationError
+from xray_vps_manager.xray import client_routes, socks
+from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray.cascade import WARP_OUTBOUND_TAG
 from xray_vps_manager.xray.config import inbound_port_ranges
 
+TEST_INBOUND_TAG = "warp-test-socks"
 TEST_SOCKS_PORT = 10809
 VERIFY_SOCKS_PORT = 10819
 VERIFY_INBOUND_TAG = "warp-verify-disabled-socks"
@@ -135,3 +139,142 @@ def endpoint_probe_config(config: dict, outbound: dict, endpoints: list[str], po
         rules.append(_endpoint_rule(inbound_tag, outbound_tag))
     probe.setdefault("routing", {}).setdefault("rules", [])[0:0] = rules
     return probe
+
+
+def _split_csv(value: str) -> list[str]:
+    items = []
+    for part in value.split(","):
+        item = part.strip()
+        if item:
+            items.append(item)
+    return items
+
+
+def _parse_reserved(value: str) -> list[int]:
+    raw = value.strip().strip("[]")
+    if not raw:
+        return []
+    result = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not re.fullmatch(r"\d+", part):
+            return []
+        result.append(int(part, 10))
+    return result
+
+
+def parse_wgcf_profile(text: str, *, source: str) -> dict:
+    parser = configparser.ConfigParser(strict=False)
+    parser.optionxform = str
+    parser.read_string(text, source=source)
+    if "Interface" not in parser or "Peer" not in parser:
+        raise ValidationError(f"Invalid WireGuard profile: {source}")
+
+    interface = parser["Interface"]
+    peer = parser["Peer"]
+    private_key = interface.get("PrivateKey", "").strip()
+    public_key = peer.get("PublicKey", "").strip()
+    endpoint = peer.get("Endpoint", "").strip()
+    if not private_key or not public_key or not endpoint:
+        raise ValidationError("WireGuard profile must contain PrivateKey, PublicKey and Endpoint.")
+
+    addresses = _split_csv(interface.get("Address", ""))
+    if not addresses:
+        raise ValidationError("WireGuard profile must contain Address.")
+    allowed_ips = _split_csv(peer.get("AllowedIPs", "0.0.0.0/0"))
+    if not allowed_ips:
+        allowed_ips = ["0.0.0.0/0"]
+
+    settings = {
+        "secretKey": private_key,
+        "address": addresses,
+        "peers": [
+            {
+                "publicKey": public_key,
+                "endpoint": endpoint,
+                "keepAlive": 25,
+                "allowedIPs": allowed_ips,
+            }
+        ],
+        "mtu": int(interface.get("MTU", "1280").strip() or "1280"),
+        "noKernelTun": True,
+        "domainStrategy": "ForceIPv4",
+    }
+    reserved = _parse_reserved(peer.get("Reserved", ""))
+    if reserved:
+        settings["reserved"] = reserved
+    return settings
+
+
+def warp_outbound_from_profile(settings: dict) -> dict:
+    return {
+        "tag": WARP_OUTBOUND_TAG,
+        "protocol": "wireguard",
+        "settings": settings,
+    }
+
+
+def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, keep_order: bool = False) -> None:
+    # Temporary probe configs keep the live outbound order, so other clients keep their route during the probe.
+    outbounds = config.setdefault("outbounds", []) if keep_order else cascade_config.ensure_base_outbounds(config)
+    for index, item in enumerate(outbounds):
+        if item.get("tag") == WARP_OUTBOUND_TAG:
+            if replace:
+                outbounds[index] = outbound
+            return
+    outbounds.append(outbound)
+
+
+def enable_warp_route(config: dict, outbound: dict) -> None:
+    upsert_warp_outbound(config, outbound)
+    remove_temporary_warp_test_config(config)
+    client_routes.remove_all_client_route_config(config)
+    cascade_config.remove_managed_catchall_routes(config)
+    cascade_config.append_catchall_route(config, WARP_OUTBOUND_TAG)
+
+
+def disable_warp_route(config: dict) -> bool:
+    changed = remove_temporary_warp_test_config(config)
+    changed = cascade_config.remove_managed_catchall_routes(config) or changed
+    changed = cascade_config.ensure_direct_first(config) or changed
+    cascade_tag = cascade_config.first_cascade_tag(config)
+    if cascade_tag:
+        cascade_config.append_catchall_route(config, cascade_tag)
+        changed = True
+    return changed
+
+
+def remove_warp_outbound(config: dict) -> bool:
+    before = config.setdefault("outbounds", [])
+    after = [item for item in before if item.get("tag") != WARP_OUTBOUND_TAG]
+    config["outbounds"] = after
+    return len(after) != len(before)
+
+
+def _remove_inbound_routes(config: dict, tag: str) -> None:
+    rules = cascade_config.routing_rules(config)
+    kept = []
+    for rule in rules:
+        if tag in cascade_config.rule_values(rule, "inboundTag"):
+            continue
+        kept.append(rule)
+    config["routing"]["rules"] = kept
+
+
+def _remove_inbound(config: dict, tag: str) -> bool:
+    inbounds = config.setdefault("inbounds", [])
+    kept = [inbound for inbound in inbounds if inbound.get("tag") != tag]
+    config["inbounds"] = kept
+    return len(kept) != len(inbounds)
+
+
+def remove_temporary_warp_test_config(config: dict) -> bool:
+    changed = remove_endpoint_probe_artifacts(config)
+    for tag in (TEST_INBOUND_TAG, VERIFY_INBOUND_TAG):
+        if any(item.get("tag") == tag for item in config.get("inbounds", [])):
+            changed = _remove_inbound(config, tag) or changed
+        rules = config.get("routing", {}).get("rules", [])
+        if any(tag in cascade_config.rule_values(rule, "inboundTag") for rule in rules):
+            _remove_inbound_routes(config, tag)
+            changed = True
+    return changed

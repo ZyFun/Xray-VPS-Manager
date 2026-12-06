@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 import pwd
 import re
@@ -129,6 +130,7 @@ def replace_directory(source: Path, destination: Path, prepare: Optional[Callabl
 
 def replace_file(
     destination: Path, data: bytes, prepare: Optional[Callable[[Path], None]] = None, *, staging_mode: int = 0o666,
+    unique_staging: bool = False,
 ) -> None:
     """Replace ``destination`` with ``data`` using one rename.
 
@@ -136,21 +138,25 @@ def replace_file(
     runs on that copy before ``os.replace`` makes it live, so ``destination`` is always the complete
     old or the complete new file. Any error leaves ``destination`` untouched and removes the copy;
     a stale copy from an interrupted run is overwritten. Errors propagate as ``OSError``.
-    The staging mode applies at creation, subject to umask.
+    The staging mode applies at creation, subject to umask. Callers without a common lock can use
+    a per-call staging directory on the same filesystem.
     """
-    new_file = destination.with_name("." + destination.name + ".new")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    _remove_tree(new_file)
-    staging = open(new_file, "xb", opener=lambda name, flags: os.open(name, flags, staging_mode))
-    try:
-        with staging:
-            staging.write(data)
-        if prepare is not None:
-            prepare(new_file)
-        os.replace(new_file, destination)
-    except BaseException:
+    staging_dir = (TemporaryDirectory(prefix=f".{destination.name}.", dir=destination.parent)
+                   if unique_staging else nullcontext(destination.parent))
+    with staging_dir as directory:
+        new_file = Path(directory) / f".{destination.name}.new"
         _remove_tree(new_file)
-        raise
+        staging = open(new_file, "xb", opener=lambda name, flags: os.open(name, flags, staging_mode))
+        try:
+            with staging:
+                staging.write(data)
+            if prepare is not None:
+                prepare(new_file)
+            os.replace(new_file, destination)
+        except BaseException:
+            _remove_tree(new_file)
+            raise
 
 
 def create_file(destination: Path, data: bytes, prepare: Optional[Callable[[Path], None]] = None) -> None:
