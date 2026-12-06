@@ -335,10 +335,11 @@ def warning_source_outbound(
         outbound = bypass_outbound(config, str(route.get("tag") or ""))
         if outbound:
             return outbound
-    existing = outbound_by_tag(config, geoip_warning_tag(region_code))
-    matched_bypass = matching_bypass_outbound_for_warning(config, existing)
-    if matched_bypass:
-        return matched_bypass
+    if enabled_routes is None:
+        existing = outbound_by_tag(config, geoip_warning_tag(region_code))
+        matched_bypass = matching_bypass_outbound_for_warning(config, existing)
+        if matched_bypass:
+            return matched_bypass
     return current_catchall_source_outbound(config, fallback=source_outbound)
 
 
@@ -391,12 +392,19 @@ def disable_bypass_route(
     env_values: dict[str, str] | None = None,
 ) -> None:
     region = normalize_region_code(region_code)
-    remove_geoip_warning_route(config, region)
+    keep_warning = (env_values or {}).get("ACTIVITY_XRAY_GEOIP_WARNING_CODE", "").strip().upper() == region
+    if not keep_warning:
+        remove_geoip_warning_route(config, region)
     remove_direct_bypass_region_rules(config, region)
     if remove_outbound:
         remove_tagged_outbounds(config, tag)
     cascade_config.ensure_direct_first(config)
-    restore_geoip_domain_strategy_if_unused(config, env_values)
+    if keep_warning:
+        ensure_geoip_warning_outbound(config, region, current_catchall_source_outbound(config))
+        ensure_geoip_warning_rule(config, region)
+        ensure_geoip_domain_strategy(config, env_values)
+    else:
+        restore_geoip_domain_strategy_if_unused(config, env_values)
 
 
 def has_geoip_dependent_rules(config: dict[str, Any]) -> bool:
@@ -432,16 +440,29 @@ def restore_geoip_domain_strategy_if_unused(config: dict[str, Any], env_values: 
     return False
 
 
-def configured_bypass_for_warning(config: dict[str, Any], region_code: str) -> str:
+def configured_bypass_for_warning(
+    config: dict[str, Any],
+    region_code: str,
+    *,
+    enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """При известных метаданных совпадение настроек само по себе не означает включённый bypass."""
     warning = outbound_by_tag(config, geoip_warning_tag(region_code))
+    if enabled_routes is not None:
+        route = enabled_route_for_region(enabled_routes, region_code)
+        tag = str((route or {}).get("tag") or "")
+        return tag if outbounds_equivalent(bypass_outbound(config, tag), warning) else ""
     matched = matching_bypass_outbound_for_warning(config, warning)
     return str(matched.get("tag") or "") if matched else ""
 
 
-def bypass_event_risk(config: dict[str, Any], outbound_tag: str) -> str:
+def bypass_event_risk(
+    config: dict[str, Any], outbound_tag: str,
+    *, enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+) -> str:
     if not is_geoip_warning_tag(outbound_tag):
         return ""
     region = region_from_geoip_warning_tag(outbound_tag)
-    if configured_bypass_for_warning(config, region):
+    if configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
         return f"xray-bypass:{region}"
     return ""

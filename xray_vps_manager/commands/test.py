@@ -1010,6 +1010,15 @@ def check_geoip_warning_routing(diag):
         raise RuntimeError("old ACTIVITY_GEOIP_WARNING_CODE is still present in server.env")
     if not code and not outbound_tags and not rules:
         return "GeoIP routing warnings are disabled"
+    expected_tag = f"{GEOIP_WARNING_PREFIX}{code}"
+    expected_ip = f"geoip:{code.lower()}"
+    if code and (expected_tag not in outbound_tags or not any(
+        rule.get("outboundTag") == expected_tag and expected_ip in rule_values(rule, "ip")
+        for rule in rules
+    )):
+        raise RuntimeError(
+            f"ACTIVITY_XRAY_GEOIP_WARNING_CODE={code}, но маршрут/outbound отсутствует — включите GeoIP routing заново"
+        )
     strategy = config.get("routing", {}).get("domainStrategy", "")
     if strategy != "IPOnDemand":
         raise RuntimeError(f"GeoIP warning routing requires routing.domainStrategy=IPOnDemand, got {strategy or 'empty'}")
@@ -1025,8 +1034,6 @@ def check_geoip_warning_routing(diag):
             bypass_regions.append(region)
         return "GeoIP routing warnings disabled; bypass marker route(s): " + ", ".join(sorted(set(bypass_regions)))
 
-    expected_tag = f"{GEOIP_WARNING_PREFIX}{code}"
-    expected_ip = f"geoip:{code.lower()}"
     extra_tags = []
     for tag in sorted(outbound_tags):
         if tag == expected_tag:
@@ -1040,16 +1047,6 @@ def check_geoip_warning_routing(diag):
             extra_tags.append(tag)
     if extra_tags:
         raise RuntimeError("unexpected GeoIP warning outbound(s): " + ", ".join(extra_tags))
-    if expected_tag not in outbound_tags:
-        raise RuntimeError(f"missing GeoIP warning outbound: {expected_tag}")
-
-    matching_rules = [
-        rule
-        for rule in rules
-        if rule.get("outboundTag") == expected_tag and expected_ip in rule_values(rule, "ip")
-    ]
-    if not matching_rules:
-        raise RuntimeError(f"missing routing rule {expected_ip} -> {expected_tag}")
     return f"GeoIP routing warnings enabled for {code}"
 
 

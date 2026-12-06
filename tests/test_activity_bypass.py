@@ -45,7 +45,9 @@ class ActivityBypassTests(unittest.TestCase):
             "risks": ["xray-geoip:RU"],
         }
 
-        activity_bypass.append_bypass_risk(event, config=bypass_config_with_marker())
+        activity_bypass.append_bypass_risk(event, config=bypass_config_with_marker(), enabled_routes={
+            "bypass-ru": {"tag": "bypass-ru", "regionCode": "RU", "enabled": True},
+        })
 
         self.assertEqual(event["risks"], ["xray-geoip:RU", "xray-bypass:RU"])
 

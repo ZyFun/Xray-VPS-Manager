@@ -372,27 +372,26 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(("direct", "bypass-edge", "blocked", "geoip-warning-DE"))
         self.golden("bypass-default-access-separator")
 
-    def test_bypass_changes_delete_independent_warning_for_same_region(self):
-        """Текущее поведение, баг XR-REV-009: bypass удаляет GeoIP warning, включённый отдельно."""
+    def test_bypass_changes_preserve_independent_warning_for_same_region(self):
+        """VIREI-155 исправляет XR-REV-009: disable/remove/region сохраняют warning прежнего региона на catch-all."""
         for action, args, expected_tags in (
-            ("disable", (), ("direct", "bypass-edge", "blocked")),
-            ("remove", (), DIRECT),
-            ("region", ("DE",), ("direct", "bypass-edge", "blocked", "geoip-warning-DE")),
+            ("disable", (), ("direct", "bypass-edge", "blocked", "geoip-warning-RU")),
+            ("remove", (), (*DIRECT, "geoip-warning-RU")),
+            ("region", ("DE",), ("direct", "bypass-edge", "blocked", "geoip-warning-RU", "geoip-warning-DE")),
         ):
             with self.subTest(action=action):
-                self.menu("4", "1", "1", processes=(1, 1), backups=1)
+                # После исправления повторный выбор сохранённого warning — no-op без рестарта/бэкапа.
+                changed = int(action == "disable")
+                self.menu("4", "1", "1", processes=(1, changed), backups=changed)
                 self.assert_warning("RU", "direct")
                 self.add_bypass()
                 self.assert_warning("RU", "bypass-edge")
                 self.cli("bypass", action, "edge", *args, processes=(1, 1), backups=1)
                 self.assert_routes(expected_tags)
                 self.assertEqual(self.box.env()[WARNING_CODE], "RU")
-                rules = self.box.config()["routing"]["rules"]
-                self.assertFalse(any(rule.get("ip") == ["geoip:ru"] for rule in rules))
+                self.assert_warning("RU", "direct")
                 if action == "region":
                     self.assert_warning("DE", "bypass-edge")
-                else:
-                    self.assertEqual(self.box.config()["routing"]["domainStrategy"], "AsIs")
         self.assertEqual(self.telegram_messages(), [])
         self.golden("bypass-warning-conflict")
 

@@ -15,6 +15,7 @@ from xray_vps_manager.activity import parser
 from xray_vps_manager.activity.constants import ACCESS_LOG_PATH
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
+from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.db.repositories import clients as sqlite_clients
 
 
@@ -128,6 +129,7 @@ def run_backfill(
         retention_start = _retention_start()
         file_stats: list[dict[str, Any]] = []
         config = activity_bypass.load_config()
+        enabled_bypass_routes = sqlite_bypass.list_enabled_routes(connection)
         if apply:
             # Начинаем запись при первом подходящем событии, после чтения архива.
             database.enable_wal(connection)
@@ -140,7 +142,7 @@ def run_backfill(
                 end=end,
                 scan_stats=file_stats,
             ):
-                activity_bypass.append_bypass_risk(event, config=config)
+                activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes)
                 stats["matched"] += 1
                 stats["clients"][event.get("client") or ""] = stats["clients"].get(event.get("client") or "", 0) + 1
                 for risk in event.get("risks", []):
