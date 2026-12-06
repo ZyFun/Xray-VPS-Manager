@@ -140,7 +140,7 @@ xray-activity alert-retention 90
 
 `xray-activity suspicious` строится по `activity_alert_events`, а не по detailed `activity_events`. Поэтому сводка продолжает работать при `detail-mode off`. В неё попадают event-level риски `smtp`, `admin-port`, `blocked`, `torrent`, `xray-geoip:CODE`, а также window-level риски `burst`, `unique-hosts` и `unique-ports`; короткое состояние для rolling/bucket-порогов хранится в `manager.db` без полного raw-журнала адресов.
 
-Если для региона включён GeoIP bypass, access/activity всё равно сохраняет обычный trigger `xray-geoip:CODE` через outbound `geoip-warning-CODE`. Дополнительно detailed events, counters и отчёты могут показывать метку `xray-bypass:CODE`. Она означает ожидаемую маршрутизацию через bypass-сервер и сама по себе не считается suspicious alert.
+Если для региона включён GeoIP bypass, access/activity всё равно сохраняет обычный trigger `xray-geoip:CODE` через outbound `geoip-warning-CODE`. Дополнительно detailed events, counters и отчёты могут показывать метку `xray-bypass:CODE`. Она означает ожидаемую маршрутизацию через bypass-сервер и сама по себе не считается suspicious alert. При обработке новых событий метка `xray-bypass:CODE` добавляется только для включённого bypass того же региона. После отключения bypass или смены его региона обычные GeoIP-события прежнего региона сохраняют `xray-geoip:CODE` без новой bypass-метки. Уже сохранённые bypass-метки в истории не переписываются.
 
 Показать лёгкую статистику клиентов:
 

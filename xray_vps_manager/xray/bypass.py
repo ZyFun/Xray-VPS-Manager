@@ -456,10 +456,13 @@ def configured_bypass_for_warning(
     return str(matched.get("tag") or "") if matched else ""
 
 
-def bypass_event_risk(config: dict[str, Any], outbound_tag: str) -> str:
+def bypass_event_risk(
+    config: dict[str, Any], outbound_tag: str,
+    *, enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+) -> str:
     if not is_geoip_warning_tag(outbound_tag):
         return ""
     region = region_from_geoip_warning_tag(outbound_tag)
-    if configured_bypass_for_warning(config, region):
+    if configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
         return f"xray-bypass:{region}"
     return ""

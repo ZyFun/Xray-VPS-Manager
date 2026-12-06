@@ -174,6 +174,7 @@ def sync_activity(log: LogFunc) -> int:
         log_maintenance_result(log, maintenance)
         return 1
 
+    enabled_bypass_routes = activity_bypass.load_enabled_routes()
     for raw_line in data.decode("utf-8", errors="replace").splitlines():
         event = parser.parse_access_line(raw_line, clients)
         if not event:
@@ -183,7 +184,7 @@ def sync_activity(log: LogFunc) -> int:
                 foreign_names.add(foreign_event["client"])
                 foreign_lines += 1
             continue
-        activity_bypass.append_bypass_risk(event, config=config)
+        activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes)
         try:
             result = repository.record_pipeline_event_for_write(
                 event,
