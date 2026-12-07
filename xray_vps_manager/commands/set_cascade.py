@@ -271,6 +271,8 @@ def main():
             cmd_status()
         elif command in ("add", "set", "replace"):
             cmd_add(rest)
+        elif command == "--country":
+            cmd_add(args)
         elif command in ("use", "switch", "select"):
             cmd_use(rest)
         elif command in ("country", "set-country"):
@@ -284,7 +286,8 @@ def main():
         elif command in ("test-select", "select-test"):
             cmd_test([], choose=True)
         else:
-            cmd_add(args)
+            print_usage()
+            raise SystemExit(1)
     except ManagerError as exc:
         error_exit(exc)
 

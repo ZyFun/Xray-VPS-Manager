@@ -273,7 +273,10 @@ TARGET can be a domain, IP address, or http/https URL. Use "-" to clear the stor
 def main():
     bypass.check_config_exists()
     args = sys.argv[1:]
-    command = args[0] if args else ""
+    if not args:
+        cmd_add([])
+        return
+    command = args[0]
     handlers = {
         cmd_add: ("add", "set", "replace"),
         cmd_enable: ("enable",),
@@ -287,12 +290,15 @@ def main():
         print_usage()
     elif command in ("list", "status", "--list", "--status"):
         cmd_status()
+    elif command in ("--region", "--test-target", "--target", "--replace"):
+        cmd_add(args)
     else:
         for action, aliases in handlers.items():
             if command in aliases:
                 action(args[1:])
                 return
-        cmd_add(args)
+        print_usage()
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

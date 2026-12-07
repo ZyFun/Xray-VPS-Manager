@@ -1,16 +1,37 @@
 $ xray-set-cascade lst
 exit: 1
 stdout:
-Cascade country [lst]: Paste upstream VLESS link and press Enter:
+Usage:
+  xray-set-cascade                 Add/replace cascade interactively
+  xray-set-cascade add [NAME]      Add/replace named cascade; first cascade becomes active
+  xray-set-cascade list            Show configured cascades
+  xray-set-cascade use [NAME]      Select active cascade
+  xray-set-cascade country NAME COUNTRY
+  xray-set-cascade test [NAME]     Test active or named cascade
+  xray-set-cascade test-select     Select cascade from table and test it
+  xray-set-cascade remove [NAME]   Remove named cascade
+  xray-set-cascade --disable       Disable cascade routing, keep outbounds
+
 stderr:
-ERROR: Empty link.
 
 $ xray-set-bypass lst
 exit: 1
 stdout:
-Paste bypass VLESS link and press Enter:
+Usage:
+  xray-set-bypass list
+  xray-set-bypass add NAME --region CODE [--test-target TARGET] [--replace]
+  xray-set-bypass enable NAME [--test-target TARGET] [--replace]
+  xray-set-bypass region NAME CODE [--test-target TARGET] [--replace]
+  xray-set-bypass target NAME TARGET
+  xray-set-bypass disable NAME
+  xray-set-bypass test NAME [--test-target TARGET]
+  xray-set-bypass remove NAME
+  xray-set-bypass status
+
+If --region is omitted in an interactive add/region command, a numbered GeoIP list with search is shown.
+TARGET can be a domain, IP address, or http/https URL. Use "-" to clear the stored test target.
+
 stderr:
-ERROR: Empty link.
 
 $ xray-set-cascade --help
 exit: 0
