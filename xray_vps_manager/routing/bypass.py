@@ -4,12 +4,12 @@ from collections.abc import Callable
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
 from xray_vps_manager.activity.raw_logs import read_access_log_lines_since
+from xray_vps_manager.activity.settings import xray_geoip_warning_code
 from xray_vps_manager.core import clock, settings
 from xray_vps_manager.core.compensation import compensate
 from xray_vps_manager.core.errors import ManagerError
@@ -20,8 +20,10 @@ from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.routing import route_test
 from xray_vps_manager.telegram import bypass_notifications
 from xray_vps_manager.xray import bypass as bypass_config
+from xray_vps_manager.xray.bypass import ForeignRoute
 from xray_vps_manager.xray import config as xray_config
 from xray_vps_manager.xray import outbound_links, socks
+from xray_vps_manager.xray.accesslog import parse_access_line
 from xray_vps_manager.xray.apply import ApplyResult, apply_config, restore_config_backup
 from xray_vps_manager.xray.config import ensure_api_rule_first
 
@@ -490,20 +492,21 @@ def _access_log_offset(log_path: Path | None = None) -> int:
         return 0
 
 
-def route_outbound_from_access_line(line: str) -> str:
-    marker = f"[{ROUTE_TEST_INBOUND_TAG} -> "
-    if marker not in line:
-        return ""
-    return line.split(marker, 1)[1].split("]", 1)[0].strip()
-
-
-def _access_log_line_for_host(offset: int, host: str, port: int, timeout: float = 2.0, *, log_path: Path | None = None) -> str:
+def _access_log_outbound_for_host(
+    offset: int, host: str, port: int, timeout: float = 2.0, *, log_path: Path | None = None,
+) -> str:
     deadline = time.monotonic() + timeout
-    pattern = f"tcp:{host}:{port}".lower()
     while True:
         for line in read_access_log_lines_since(offset, log_path):
-            if ROUTE_TEST_INBOUND_TAG in line and pattern in line.lower():
-                return line
+            event = parse_access_line(line)
+            if (
+                event is not None
+                and event.status == "accepted"
+                and event.inbound == ROUTE_TEST_INBOUND_TAG
+                and bypass_config.matches_access_log_destination(event.target, host, port)
+                and event.outbound
+            ):
+                return event.outbound
         if time.monotonic() >= deadline:
             return ""
         time.sleep(0.2)
@@ -544,13 +547,17 @@ def _test_forced_bypass_outbound(tag: str, progress: Report) -> bool:
     return ok
 
 
-def test_route_split(region: str, target_url: str, progress: Report, *, log_path: Path | None = None) -> bool:
+def test_route_split(
+    region: str, target_url: str, progress: Report, *,
+    config: dict, routes: dict[str, dict], log_path: Path | None = None,
+) -> bool:
     if not region:
         progress("WARN: Route split test skipped: bypass region is not configured.")
         return True
     if not target_url:
         progress("WARN: Route split test skipped: expected bypass test target is not configured.")
         return True
+    warning_region = xray_geoip_warning_code(settings.read_env())
     proxy = f"socks5h://{socks.SOCKS_HOST}:{ROUTE_TEST_SOCKS_PORT}"
     expected_region_outbound = bypass_config.geoip_warning_tag(region)
     progress(
@@ -565,32 +572,42 @@ def test_route_split(region: str, target_url: str, progress: Report, *, log_path
         status = result.stdout.strip()
         error = result.stderr.strip()
         detail = status if result.returncode == 0 else error or status or f"curl exited with {result.returncode}"
-        host, port = route_test_destination(url)
-        line = _access_log_line_for_host(offset, host, port, log_path=log_path)
-        results.append((label, url, result.returncode, detail, line))
+        destination = route_test_destination(url)
+        outbound = _access_log_outbound_for_host(offset, *destination, log_path=log_path)
+        results.append((label, url, result.returncode, detail, outbound, destination))
     ok = True
-    for label, url, returncode, detail, line in results:
-        outbound = route_outbound_from_access_line(line)
+    for label, url, returncode, detail, outbound, destination in results:
         if label == "TARGET":
             route_ok = outbound == expected_region_outbound
+            route_detail = outbound or "no access.log route"
         else:
-            route_ok = outbound and outbound != expected_region_outbound and not bypass_config.is_bypass_tag(outbound)
+            verdict = bypass_config.classify_foreign_route(
+                config, routes, outbound, expected_region_outbound, warning_region, destination,
+            )
+            route_ok = verdict is ForeignRoute.ORDINARY
+            route_detail = {
+                ForeignRoute.ORDINARY: outbound,
+                ForeignRoute.MISSING: "no access.log route",
+                ForeignRoute.BYPASS: f"unexpected bypass route: {outbound}",
+                ForeignRoute.UNVERIFIED_WARNING: f"unverified GeoIP warning route: {outbound}",
+                ForeignRoute.UNVERIFIED_OUTBOUND: f"unverified outbound route: {outbound}",
+            }[verdict]
         curl_ok = returncode == 0 and detail not in ("000", "")
         if route_ok and curl_ok:
             progress(f"OK route {label} {url} -> {outbound}; HTTP {detail}")
         else:
             ok = False
-            route_detail = outbound or "no access.log route"
             status_detail = detail or f"curl exited with {returncode}"
             progress(f"FAIL route {label} {url} -> {route_detail}; {status_detail}")
     return ok
 
 
-def _probe(tag: str, region: str, test_target: str, progress: Report, report_error: Report) -> None:
-    original_text = paths().config.read_text()
-    config = json.loads(original_text)
+def _probe(
+    config: dict, routes: dict[str, dict], tag: str, test_target: str, progress: Report, report_error: Report,
+) -> None:
     if not bypass_config.bypass_outbound(config, tag):
         raise BypassError(f"Bypass outbound is not configured: {tag}")
+    region = active_region_for_tag(config, routes, tag)
     test_config = deepcopy(config)
     add_test_inbounds(test_config, tag)
     with route_test.probe_config(test_config, _test_inbound_tags()) as log_path:
@@ -598,7 +615,7 @@ def _probe(tag: str, region: str, test_target: str, progress: Report, report_err
         progress(f"Temporary route-test SOCKS inbound: {socks.SOCKS_HOST}:{ROUTE_TEST_SOCKS_PORT}")
         time.sleep(0.5)
         forced_ok = _test_forced_bypass_outbound(tag, progress)
-        route_ok = test_route_split(region, test_target, progress, log_path=log_path)
+        route_ok = test_route_split(region, test_target, progress, config=config, routes=routes, log_path=log_path)
         if not forced_ok or not route_ok:
             report_error("ERROR: GeoIP bypass test failed.")
             raise route_test.ProbeFailed()
@@ -617,4 +634,4 @@ def test(
         config, routes = status(read_only=True)
         if target is None:
             target = record_test_target(routes.get(tag))
-        _probe(tag, active_region_for_tag(config, routes, tag), target, progress, report_error)
+        _probe(config, routes, tag, target, progress, report_error)

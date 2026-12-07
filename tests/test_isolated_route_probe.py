@@ -437,14 +437,16 @@ class IsolatedProbeTests(TestCase):
             host = 'target.example' if 'target' in argv[-1] else 'example.com'
             outbound = 'geoip-warning-RU' if host.startswith('target') else 'direct'
             with access_log(self.box).open('a') as handle:
-                handle.write(f'tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n')
+                handle.write(f'2026/06/26 14:22:33 accepted tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n')
             return self.box.processes.ok('200')
         self.box.processes.script_program('curl', response)
         before = self.snapshot()
         config = deepcopy(self.config)
         bypass.add_test_inbounds(config, 'bypass-ru')
         with route_test.probe_config(config, ['bypass-test-socks', 'bypass-route-test-socks']) as log:
-            self.assertTrue(bypass.test_route_split('RU', 'https://target.example/', lambda _: None, log_path=log))
+            self.assertTrue(bypass.test_route_split(
+                'RU', 'https://target.example/', lambda _: None, config=config, routes={}, log_path=log,
+            ))
         self.assert_clean(before)
 
     def test_each_menu_probe_warns_and_decline_has_no_side_effects(self):

@@ -141,39 +141,165 @@ class BypassManagementTests(unittest.TestCase):
             self.assertEqual(box.paths.config.read_bytes(), original)
             self.assertEqual(box.processes.calls, [])
 
-    def test_route_log_outbound_parser(self) -> None:
-        line = "2026/06/26 14:22:33 from tcp:127.0.0.1:35454 accepted tcp:ya.ru:443 [bypass-route-test-socks -> geoip-warning-RU]"
-
-        self.assertEqual(bypass.route_outbound_from_access_line(line), "geoip-warning-RU")
-
-    def test_route_split_uses_configured_target_for_region(self) -> None:
+    def test_route_split_matches_configured_target_and_test_inbound(self) -> None:
         with Sandbox() as box:
-            box.paths.access_log.unlink(missing_ok=True)
+            box.paths.access_log.write_text(
+                "2026/06/26 14:22:32 accepted tcp:bank.kz:443 [bypass-route-test-socks -> blocked]\n"
+            )
 
             def fake_curl(argv, **_kwargs):
                 url = argv[-1]
                 destinations = {
-                    "https://bank.kz/": ("bank.kz", "geoip-warning-KZ"),
+                    "https://bank.kz/": ("BANK.KZ", "geoip-warning-KZ"),
                     "https://example.com/": ("example.com", "cascade-main"),
                 }
                 host, outbound = destinations[url]
+                source = "2026/06/26 14:22:33 from tcp:127.0.0.1:35454"
                 with box.paths.access_log.open("a") as log:
-                    log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n")
+                    log.write(
+                        f"{source} accepted tcp:{host}:4430 [bypass-route-test-socks -> blocked]\n"
+                        f"{source} accepted tcp:other.example:443 [bypass-route-test-socks -> blocked]\n"
+                        f"{source} accepted tcp:{host}:443 [other-bypass-route-test-socks -> blocked]\n"
+                        f"{source} rejected tcp:{host}:443 [bypass-route-test-socks -> blocked]\n"
+                        f"{source} accepted udp:{host}:443 [bypass-route-test-socks -> blocked]\n"
+                        f"{source} accepted tcp:{host}:443 [bypass-route-test-socks -> {outbound}]\n"
+                    )
                 return box.processes.ok("200")
 
             box.processes.script_program("curl", fake_curl)
-            self.assertTrue(bypass.test_route_split("KZ", "https://bank.kz/", io.StringIO().write))
+            self.assertTrue(bypass.test_route_split(
+                "KZ", "https://bank.kz/", io.StringIO().write, config=box.config(), routes={},
+            ))
 
         calls = [argv[-1] for argv in box.processes.calls if argv[0] == "curl"]
         self.assertIn("https://bank.kz/", calls)
         self.assertIn(bypass.DEFAULT_FOREIGN_ROUTE_TEST_URL, calls)
         self.assertNotIn("https://ya.ru/", calls)
 
+    def test_route_split_checks_default_foreign_outbound(self) -> None:
+        ipv6_url = "https://[2001:db8::1]/"
+        expanded_url = "https://[2001:0db8:0000:0000:0000:0000:0000:0001]/"
+        for target_url, foreign_outbound, ok, expected in (
+            (ipv6_url, "direct", True, "OK route FOREIGN https://example.com/ -> direct; HTTP 200"),
+            (expanded_url, "direct", True, "OK route FOREIGN https://example.com/ -> direct; HTTP 200"),
+            (ipv6_url, "bypass-ru", False, "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: bypass-ru; 200"),
+            (ipv6_url, "geoip-warning-RU", False,
+             "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-RU; 200"),
+            (ipv6_url, "", False, "FAIL route FOREIGN https://example.com/ -> no access.log route; 200"),
+        ):
+            with self.subTest(target_url=target_url, foreign_outbound=foreign_outbound), Sandbox() as box:
+                def fake_curl(argv, **_kwargs):
+                    if argv[-1] == bypass.DEFAULT_FOREIGN_ROUTE_TEST_URL:
+                        host, outbound = "example.com", foreign_outbound
+                    else:
+                        host, outbound = "[2001:db8::1]", "geoip-warning-RU"
+                    if outbound:
+                        with box.paths.access_log.open("a") as log:
+                            log.write(
+                                f"2026/06/26 14:22:33 accepted tcp:{host}:443 "
+                                f"[bypass-route-test-socks >> {outbound}]\n"
+                            )
+                    return box.processes.ok("200")
+
+                box.processes.script_program("curl", fake_curl)
+                messages = []
+                with (
+                    mock.patch.object(bypass.time, "monotonic", side_effect=range(100)),
+                    mock.patch.object(bypass.time, "sleep"),
+                ):
+                    result = bypass.test_route_split(
+                        "RU", target_url, messages.append, config=box.config(), routes={},
+                    )
+                self.assertIs(result, ok)
+                self.assertIn(f"OK route TARGET {target_url} -> geoip-warning-RU; HTTP 200", messages)
+                self.assertIn(expected, messages)
+
     def test_normalize_test_target_accepts_domain_ip_and_url(self) -> None:
         self.assertEqual(bypass.normalize_test_target("ya.ru"), "https://ya.ru/")
         self.assertEqual(bypass.normalize_test_target("http://192.0.2.10:8080/check"), "http://192.0.2.10:8080/check")
         with self.assertRaises(ValueError):
             bypass.normalize_test_target("example.com:bad")
+
+    def test_unresolved_foreign_marker_proxy_path_is_unverified(self) -> None:
+        """159-R07: разрывы, циклы и транспорт VLESS не подтверждают прямой выход запроса."""
+        config = base_config()
+        marker_tag = "geoip-warning-US"
+        destination = ("example.com", 443)
+        upstream, _ = outbound_links.parse_vless_outbound(VLESS_LINK, "office-upstream")
+        upstream["settings"]["vnext"][0]["address"] = "office.example"
+        upstream["streamSettings"]["sockopt"] = {"dialerProxy": "direct"}
+        config["outbounds"].extend([
+            bypass_outbound("edge"),
+            {"tag": "loop", "protocol": "freedom", "proxySettings": {"tag": marker_tag}},
+        ])
+        for options in (
+            {"proxySettings": {"tag": "bypass-missing"}},
+            {"proxySettings": {"tag": "loop"}},
+            {"proxySettings": {"tag": "bypass-edge"}, "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
+            {"settings": {"redirect": "192.0.2.1:443"}, "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
+        ):
+            with self.subTest(options=options):
+                candidate = {**config, "outbounds": [
+                    *config["outbounds"], {"tag": marker_tag, "protocol": "freedom", **options},
+                ]}
+                self.assertEqual(
+                    bypass_config.classify_foreign_route(candidate, {}, marker_tag, "geoip-warning-RU", "", destination),
+                    bypass_config.ForeignRoute.UNVERIFIED_WARNING,
+                )
+        # У неатрибутированной копии VLESS dialerProxy соединяется с peer, а не с исходной целью.
+        config["outbounds"].append({**upstream, "tag": marker_tag})
+        self.assertEqual(
+            bypass_config.classify_foreign_route(config, {}, marker_tag, "geoip-warning-RU", "", destination),
+            bypass_config.ForeignRoute.UNVERIFIED_WARNING,
+        )
+        config["outbounds"].append({
+            "tag": "regional-relay", "protocol": "freedom", "proxySettings": {"tag": "bypass-missing"},
+        })
+        self.assertEqual(
+            bypass_config.classify_foreign_route(config, {}, "regional-relay", "geoip-warning-RU", "", destination),
+            bypass_config.ForeignRoute.UNVERIFIED_OUTBOUND,
+        )
+
+    def test_foreign_route_compares_effective_redirect_destination(self) -> None:
+        verdict = bypass_config.ForeignRoute
+        marker = "geoip-warning-US"
+        for original, redirects, expected in (
+            (("example.com", 443), [":0"], verdict.ORDINARY),
+            (("example.com", 443), ["0.0.0.0:0", "[::]:443"], verdict.ORDINARY),
+            (("example.com.", 443), ["EXAMPLE.COM:0"], verdict.ORDINARY),
+            (("example.com", 443), [" example.com :443"], verdict.ORDINARY),
+            (("example.com", 443), ["   :443"], verdict.UNVERIFIED_WARNING),
+            (("example.com", 443), ["example.com: 443"], verdict.UNVERIFIED_WARNING),
+            (("2001:db8::1", 443), ["[2001:0DB8:0000:0:0:0:0:1]:0"], verdict.ORDINARY),
+            (("example.com", 443), ["other.example:8443", "EXAMPLE.COM.:0", ":443"], verdict.ORDINARY),
+            (("example.com", 443), ["other.example:443", ":443"], verdict.UNVERIFIED_WARNING),
+            (("example.com", 443), ["example.com:8443", "example.com:0"], verdict.UNVERIFIED_WARNING),
+            (("example.com", 443), ["bad:port", "example.com:443"], verdict.UNVERIFIED_WARNING),
+            (("example.com", 443), ["::1:443"], verdict.UNVERIFIED_WARNING),
+            (("example.com", 443), ["example.com:65536"], verdict.UNVERIFIED_WARNING),
+        ):
+            with self.subTest(original=original, redirects=redirects):
+                nodes = []
+                for i, redirect in enumerate(redirects):
+                    node = {
+                        "tag": marker if i == 0 else f"relay-{i}", "protocol": "freedom", "settings": {"redirect": redirect},
+                    }
+                    if i + 1 < len(redirects):
+                        node["proxySettings"] = {"tag": f"relay-{i + 1}"}
+                    nodes.append(node)
+                config = {"outbounds": nodes}
+                self.assertEqual(
+                    bypass_config.classify_foreign_route(config, {}, marker, "geoip-warning-RU", "", original), expected,
+                )
+
+    def test_foreign_direct_rejects_invalid_freedom_setting_types(self) -> None:
+        for settings in (False, [], "", {"redirect": False}, {"redirect": 0}, {"redirect": []}):
+            with self.subTest(settings=settings):
+                config = {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": settings}]}
+                self.assertEqual(
+                    bypass_config.classify_foreign_route(config, {}, "direct", "geoip-warning-RU", "", ("example.com", 443)),
+                    bypass_config.ForeignRoute.UNVERIFIED_OUTBOUND,
+                )
 
     def configure_sandbox(self, box, config):
         config["api"] = box.config()["api"]
