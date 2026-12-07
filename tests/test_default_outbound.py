@@ -340,13 +340,9 @@ class WarpProbeOrderTests(unittest.TestCase):
                 probe_configs.clear()
                 (root / "config.json").write_text(json.dumps(live))
 
-                def restart() -> None:
-                    config = json.loads((root / "config.json").read_text())
-                    if any(inbound.get("tag") == inbound_tag for inbound in config.get("inbounds", [])):
-                        probe_configs.append(config)
-
-                with routing_lock_tests.routing_patches(root, restart=restart), redirect_stdout(StringIO()):
+                with routing_lock_tests.routing_patches(root) as box, redirect_stdout(StringIO()):
                     probe()
+                    probe_configs[:] = box.processes.probes
 
                 self.assertEqual(len(probe_configs), 1)
                 config = probe_configs[0]

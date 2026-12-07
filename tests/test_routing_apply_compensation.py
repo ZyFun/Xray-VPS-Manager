@@ -1,5 +1,6 @@
 """VIREI-125: временные пробы, точечная компенсация и порядок блокировок."""
 
+from tests.support.route_probe import script_probe, access_log
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import json
@@ -24,6 +25,7 @@ from xray_vps_manager.xray import apply
 
 @contextmanager
 def runtime(box):
+    script_probe(box)
     box.processes.script({
         (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): box.processes.ok(),
         (str(box.paths.xray_bin), 'run', '-test', '-config', str(box.paths.config)): box.processes.ok(),

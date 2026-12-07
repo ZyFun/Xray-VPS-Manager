@@ -23,10 +23,10 @@ from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, Manage
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.routing.cascade import apply_route_config, load_route_db
-from xray_vps_manager.routing.route_test import ProbeFailed, add_forced_inbound, curl_probe, probe_config, wait_for_tcp
+from xray_vps_manager.routing.route_test import ProbeFailed, add_forced_inbound, curl_probe, probe_config
 from xray_vps_manager.xray import cascade as cascade_config, client_routes, config as xray_config
 from xray_vps_manager.xray import warp as warp_config
-from xray_vps_manager.xray.apply import ApplyResult, apply_config_after_probe
+from xray_vps_manager.xray.apply import ApplyResult, apply_config
 from xray_vps_manager.xray.config import ensure_api_rule_first
 from xray_vps_manager.xray.socks import SOCKS_HOST
 from xray_vps_manager.xray.warp import (
@@ -97,18 +97,13 @@ def apply_disabled_route(config: dict, db) -> tuple[ApplyResult, tuple[bool, str
     trace_result = (False, "No trace result.", False)
 
     def apply(candidate: dict) -> ApplyResult:
-        def finalize() -> dict:
-            nonlocal trace_result
-            trace_result = trace_normal_route()
-            return candidate
-
-        def probe_failed(error: ApplyConfigError) -> dict:
-            nonlocal trace_result
-            trace_result = (False, f"Temporary Xray did not start: {error.detail}", False)
-            return candidate
-
-        return apply_config_after_probe(disabled_probe_config(candidate), finalize,
-                                        on_probe_start_failure=probe_failed, reason="WARP disable")
+        nonlocal trace_result
+        try:
+            with probe_config(disabled_probe_config(candidate), [warp_config.VERIFY_INBOUND_TAG]):
+                trace_result = trace_normal_route()
+        except (ApplyConfigError, ConflictError) as error:
+            trace_result = (False, f"Temporary Xray did not start: {error.detail or error}", False)
+        return apply_config(candidate, reason="WARP disable")
 
     return apply_route_config(config, db, apply=apply), trace_result
 
@@ -152,7 +147,10 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
         ensure_api_rule_first(config)
         return config
 
-    applied = apply_config_after_probe(probe, finalize, reason="WARP endpoint")
+    with probe_config(probe, [item["tag"] for item in probe["inbounds"]
+                              if item.get("port") in ports]):
+        finalize()
+    applied = apply_config(config, reason="WARP endpoint")
     return selected, applied
 
 
@@ -478,7 +476,7 @@ def disable(*, progress: Report) -> tuple[bool, str, bool]:
         else:
             progress("Catch-all traffic restored to default direct outbound.")
         progress(f"Backup: {applied.backup}")
-        progress("Verifying normal Xray route without forcing warp-out...")
+        progress("Disabled configuration was probed in temporary Xray without forcing warp-out.")
         return verification
 
 
@@ -498,15 +496,16 @@ def remove(*, progress: Report) -> None:
 
 
 def verify_disabled(*, progress: Report) -> tuple[bool, str, bool]:
-    progress("Verifying normal Xray route without forcing warp-out...")
+    """Проверить маршрут config.json отдельным процессом, не трафик живой службы."""
+    progress("Verifying config.json routing in temporary Xray without forcing warp-out...")
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="verify-disabled"):
         test_config = disabled_probe_config(_load_config())
         try:
-            with probe_config(test_config):
+            with probe_config(test_config, [warp_config.VERIFY_INBOUND_TAG]):
                 return trace_normal_route()
         except ApplyConfigError as exc:
-            if exc.stage == "verify" and exc.restored and exc.exit_code != 130:
-                return False, f"Temporary Xray did not start: {exc.detail}", False
+            if exc.stage in ("start", "verify") and exc.exit_code != 130:
+                return False, f"Temporary Xray did not start: {exc.detail or exc}", False
             raise
 
 
@@ -518,17 +517,14 @@ def test(*, progress: Report, report_failure: Report) -> None:
         outbound = read_profile_outbound()
         warp_config.upsert_warp_outbound(test_config, outbound, replace=False, keep_order=True)
         add_forced_inbound(test_config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, WARP_OUTBOUND_TAG)
-        with probe_config(test_config):
+        with probe_config(test_config, [TEST_INBOUND_TAG], ready_timeout=8.0):
             _test_endpoints(progress, report_failure)
-        progress("Test finished. Original config restored.")
+        progress("Test finished. Working Xray was not changed.")
 
 
 def _test_endpoints(progress: Report, report_failure: Report) -> None:
     proxy = f"socks5h://{SOCKS_HOST}:{TEST_SOCKS_PORT}"
     progress(f"Temporary SOCKS inbound: {SOCKS_HOST}:{TEST_SOCKS_PORT}")
-    if not wait_for_tcp(SOCKS_HOST, TEST_SOCKS_PORT, timeout=8.0, interval=0.2, clock=time.time):
-        report_failure("Temporary SOCKS inbound did not become ready.")
-        raise ProbeFailed()
     time.sleep(0.5)
 
     tests = [

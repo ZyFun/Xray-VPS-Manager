@@ -399,3 +399,58 @@ class BypassManagementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BypassDiagnosticReadOnlyTests(unittest.TestCase):
+    """158-R03: диагностика читает старую поддерживаемую схему, не мигрируя её."""
+
+    def setUp(self):
+        import sqlite3
+        from xray_vps_manager.db import schema
+        from tests.test_default_outbound import legacy_config
+        self.box = self.enterContext(Sandbox(db=None))
+        self.path = self.box.paths.manager_db
+        self.path.unlink()  # Sandbox создал пустую актуальную БД; нужна настоящая схема7.
+        with closing(sqlite3.connect(self.path, autocommit=True)) as connection:
+            schema.configure_connection(connection)
+            for migration in schema.MIGRATIONS:
+                if migration.version <= 7:
+                    schema.apply_migration(connection, migration)
+            sqlite_bypass.upsert_route(connection, 'bypass-ru', {
+                'tag': 'bypass-ru', 'name': 'ru', 'regionCode': 'RU', 'enabled': True,
+            })
+        self.box.paths.config.write_text(json.dumps(legacy_config()))
+        self.before = self.path.read_bytes()
+        self.neighbours = sorted(p.name for p in self.path.parent.iterdir() if p.name != "manager.lock")
+
+    def assert_unchanged(self):
+        import sqlite3
+        with closing(sqlite3.connect(self.path)) as connection:
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 7)
+            self.assertIsNone(connection.execute('SELECT version FROM schema_migrations WHERE version=8').fetchone())
+        self.assertEqual(self.path.read_bytes(), self.before)
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir() if p.name != "manager.lock"), self.neighbours)
+        self.box.assert_restarted(0)
+
+    def test_cancel_before_selecting_route_keeps_schema_and_bytes(self):
+        from xray_vps_manager.core.errors import Cancelled
+        def cancel(_config, routes):
+            self.assertIn('bypass-ru', routes)
+            raise Cancelled('Выбор отменён.')
+        with self.assertRaises(Cancelled):
+            bypass.test(cancel, lambda _: '', progress=lambda _: None, report_error=lambda _: None)
+        self.assert_unchanged()
+        self.assertEqual(self.box.processes.calls, [])
+
+    def test_both_reads_of_successful_probe_are_read_only_without_migration(self):
+        from tests.test_routing_apply_compensation import runtime
+        from tests.test_routing_apply_characterization import curl
+        with runtime(self.box):
+            for url in bypass.FORCED_TEST_URLS:
+                self.box.processes.script({curl(10809, url, bypass=True): self.box.processes.ok('192.0.2.1')})
+            with mock.patch.object(database, 'connect', wraps=database.connect) as opened:
+                bypass.test(lambda _config, _routes: 'bypass-ru', lambda _: '',
+                            progress=lambda _: None, report_error=self.fail)
+            self.assertEqual(opened.call_count, 2)
+            self.assertTrue(all(call.kwargs.get('read_only') for call in opened.call_args_list))
+        self.assert_unchanged()

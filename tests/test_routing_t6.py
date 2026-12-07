@@ -9,6 +9,7 @@ import re
 from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
+from tests.support.route_probe import access_log, script_xray_state
 from tests.test_connection_menu_characterization import ACTION_END, ACTION_START, normalize_output
 from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_routing_apply_characterization import TRACE, curl
@@ -147,7 +148,7 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(config["routing"]["domainStrategy"], "IPOnDemand")
 
     def assert_probe(self, tag, port, target):
-        temporary = json.loads(self.restarts[-2])
+        temporary = self.processes.probes[-1]
         self.assertEqual(
             [(entry["protocol"], entry["listen"], entry["port"])
              for entry in temporary["inbounds"] if entry.get("tag") == tag],
@@ -160,7 +161,6 @@ class RoutingT6Tests(TestCase):
         )
 
     def assert_restored(self, original):
-        self.assertEqual(self.restarts[-1], original)
         self.assertEqual(self.path.read_bytes(), original)
         self.assertFalse(self.candidate.exists())
 
@@ -168,18 +168,18 @@ class RoutingT6Tests(TestCase):
         self.assert_probe("bypass-test-socks", 10809, "bypass-edge")
         self.assert_probe("bypass-route-test-socks", 18109, None)
         working = json.loads(original)
-        temporary = json.loads(self.restarts[-2])
+        temporary = self.processes.probes[-1]
         forced_rule = {"type": "field", "inboundTag": ["bypass-test-socks"], "outboundTag": "bypass-edge"}
         self.assertEqual(temporary["outbounds"], working["outbounds"])
         self.assertEqual(temporary["routing"], {
-            **working["routing"], "rules": [forced_rule, *working["routing"]["rules"]],
+            **working["routing"], "rules": [forced_rule, *[r for r in working["routing"]["rules"] if r.get("outboundTag") != "api"]],
         })
 
     def assert_warp_normal_route_probe(self, working):
         self.assert_probe("warp-verify-disabled-socks", 10819, None)
-        temporary = json.loads(self.restarts[-2])
+        temporary = self.processes.probes[-1]
         self.assertEqual(temporary["outbounds"], working["outbounds"])
-        self.assertEqual(temporary["routing"], working["routing"])
+        self.assertEqual(temporary["routing"], {**working["routing"], "rules": [r for r in working["routing"]["rules"] if r.get("outboundTag") != "api"]})
 
     def add_cascade(self, name, link=CASCADE_LINK, *options):
         return self.cli("cascade", "add", name, *options, stdin=f"{link}\n", processes=(1, 1), backups=1)
@@ -214,17 +214,17 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(active_tags, "cascade-west")
         original = self.path.read_bytes()
         probe_offset = len(self.processes.calls)
-        self.cli("cascade", "test", "north", processes=(1, 2))
+        self.cli("cascade", "test", "north", processes=(0, 0))
         probe_calls = [
             call for call in self.processes.calls[probe_offset:]
             if call == RESTART or call[0] == "curl"
         ]
-        self.assertEqual(probe_calls, [RESTART, *(curl(10808, url) for url in IP_URLS), RESTART])
+        self.assertEqual(probe_calls, [curl(10808, url) for url in IP_URLS])
         self.assert_probe("cascade-test-socks", 10808, "cascade-north")
-        temporary_rules = json.loads(self.restarts[-2])["routing"]["rules"]
+        temporary_rules = self.processes.probes[-1]["routing"]["rules"]
         self.assertEqual(temporary_rules, [
             {"type": "field", "inboundTag": ["cascade-test-socks"], "outboundTag": "cascade-north"},
-            *json.loads(original)["routing"]["rules"],
+            *[r for r in json.loads(original)["routing"]["rules"] if r.get("outboundTag") != "api"],
         ])
         self.assert_restored(original)
         self.assert_routes(active_tags, "cascade-west")
@@ -304,7 +304,7 @@ class RoutingT6Tests(TestCase):
 
         def reply(line):
             def probe(*_args, **_kwargs):
-                with log.open("a", encoding="utf-8") as handle:
+                with access_log(self.box).open("a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
                 return self.processes.ok("200")
             return probe
@@ -339,7 +339,7 @@ class RoutingT6Tests(TestCase):
         self.cli("bypass", "status")
         self.assert_routes(enabled_tags, "cascade-north")
         self.script_bypass_split()
-        self.cli("bypass", "test", "edge", processes=(1, 2))
+        self.cli("bypass", "test", "edge", processes=(0, 0))
         self.assert_bypass_probe(original)
         self.assert_restored(original)
         self.assert_routes(enabled_tags, "cascade-north")
@@ -367,11 +367,11 @@ class RoutingT6Tests(TestCase):
         self.cli("bypass", "target", "edge", TARGET_URL)
         self.script_bypass_split(default_separator=True)
         original = self.path.read_bytes()
-        result = self.cli("bypass", "test", "edge", code=1, processes=(1, 2))
+        result = self.cli("bypass", "test", "edge", code=1, processes=(0, 0))
         self.assertIn("OK route TARGET", result.stdout)
         self.assertIn("FAIL route FOREIGN https://example.com/ -> no access.log route; 200", result.stdout)
         self.assertIn("GeoIP bypass test failed.", result.stderr)
-        self.assertIn("[bypass-route-test-socks >> direct]", self.box.paths.access_log.read_text())
+        self.assertIn("no access.log route", result.stdout)
         self.assert_bypass_probe(original)
         self.assert_restored(original)
         self.assert_routes(("direct", "bypass-edge", "blocked", "geoip-warning-DE"))
@@ -454,7 +454,7 @@ class RoutingT6Tests(TestCase):
         asset_url = self.script_wgcf_download()
         self.cli("warp", "status")
         self.assert_routes(DIRECT)
-        self.cli("warp", "create", processes=(2, 2), backups=1)
+        self.cli("warp", "create", processes=(1, 1), backups=1)
         self.assertEqual([url for url, *_ in self.box.http.calls], [
             "https://api.github.com/repos/ViRb3/wgcf/releases/latest", asset_url,
         ])
@@ -476,12 +476,12 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(warp_tags)
 
         original = self.path.read_bytes()
-        self.cli("warp", "test", processes=(1, 2))
+        self.cli("warp", "test", processes=(0, 0))
         self.assert_probe("warp-test-socks", 10809, "warp-out")
         self.assert_restored(original)
         self.assert_routes(warp_tags)
 
-        self.cli("warp", "enable", processes=(2, 2), backups=1)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
         self.assert_routes(warp_tags, "warp-out")
         self.cli("warp", "status")
         self.assert_routes(warp_tags, "warp-out")
@@ -489,20 +489,22 @@ class RoutingT6Tests(TestCase):
         original = self.path.read_bytes()
         normal_trace = curl(10819, TRACE)
         self.processes.script({normal_trace: self.processes.ok("ip=192.0.2.20\nwarp=on\n")})
-        result = self.cli("warp", "verify-disabled", code=1, processes=(1, 2))
-        self.assertIn("Normal Xray route still uses WARP", result.stderr)
-        self.assert_warp_normal_route_probe(json.loads(original))
+        script_xray_state(self.box, ActiveState='active', SubState='running', MainPID='4321')
+        probes = len(self.processes.probes)
+        result = self.cli("warp", "verify-disabled", code=1, processes=(0, 0))
+        self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+        self.assertEqual(len(self.processes.probes), probes)
         self.assert_restored(original)
         self.assert_routes(warp_tags, "warp-out")
 
         self.processes.script({normal_trace: self.processes.ok("ip=192.0.2.10\nwarp=off\n")})
-        self.cli("warp", "disable", processes=(2, 2), backups=1)
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
         self.assert_warp_normal_route_probe(self.box.config())
         self.assert_routes(warp_tags)
 
         original = self.path.read_bytes()
-        result = self.cli("warp", "verify-disabled", processes=(1, 2))
-        self.assertIn("OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off", result.stdout)
+        result = self.cli("warp", "verify-disabled", processes=(0, 0))
+        self.assertIn("OK configured route in temporary Xray does not use WARP -> ip=192.0.2.10 warp=off", result.stdout)
         self.assert_warp_normal_route_probe(json.loads(original))
         self.assert_restored(original)
         self.assert_routes(warp_tags)
@@ -524,9 +526,9 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(tags, "cascade-west")
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
-        self.cli("warp", "enable", processes=(2, 2), backups=1)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
         self.assert_routes((*tags, "warp-out"), "warp-out")
-        self.cli("warp", "disable", processes=(2, 2), backups=1)
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
         self.assert_routes((*tags, "warp-out"), "cascade-north")
         self.golden("warp-previous-cascade")
 
@@ -559,7 +561,7 @@ class RoutingT6Tests(TestCase):
         self.add_cascade("north")
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
-        self.cli("warp", "enable", processes=(2, 2), backups=1)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
         tags = ("direct", "cascade-north", "blocked", "warp-out")
         self.assert_routes(tags, "warp-out")
 

@@ -1,5 +1,8 @@
 """Конфигурация локального SOCKS-входа для проб маршрутизации."""
 
+from xray_vps_manager.core.errors import ConflictError
+from xray_vps_manager.xray.cascade import referenced_outbound_tags
+
 SOCKS_HOST = "127.0.0.1"
 
 
@@ -18,3 +21,31 @@ def add_inbound(config: dict, tag: str, port: int, *, udp: bool = True) -> None:
     inbounds = [item for item in config.get("inbounds", []) if item.get("tag") != tag]
     inbounds.append(inbound(tag, port, udp=udp))
     config["inbounds"] = inbounds
+
+
+def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> dict:
+    """Копия маршрута с тестовыми входами и отдельными журналами, без служб API."""
+    from copy import deepcopy
+    probe = deepcopy(config)
+    probe['inbounds'] = [item for item in probe.get('inbounds', []) if item.get('tag') in inbound_tags]
+    api_tag = probe.get('api', {}).get('tag')
+    if api_tag:
+        routing = probe.get('routing', {})
+        routing['rules'] = [rule for rule in routing.get('rules', []) if rule.get('outboundTag') != api_tag]
+    portals = {item.get('tag') for item in probe.get('reverse', {}).get('portals', [])
+               if isinstance(item.get('tag'), str)}
+    routing = probe.get('routing', {})
+    references = referenced_outbound_tags(probe)
+    references.update(rule.get('outboundTag') for rule in routing.get('rules', []))
+    selectors = tuple(selector for balancer in routing.get('balancers', [])
+                      for selector in balancer.get('selector', []) if isinstance(selector, str))
+    required_portals = portals & references | {tag for tag in portals if tag.startswith(selectors)}
+    if required_portals:
+        raise ConflictError(
+            f"Cannot probe routing that references reverse portals: {', '.join(sorted(required_portals))}. "
+            "Temporary Xray cannot reuse the live reverse connection; it was not started."
+        )
+    for key in ('api', 'stats', 'metrics', 'reverse'):
+        probe.pop(key, None)
+    probe['log'] = {'access': access_log, 'error': access_log + '.error', 'loglevel': 'warning'}
+    return probe

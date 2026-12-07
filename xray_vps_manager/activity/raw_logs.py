@@ -36,10 +36,10 @@ XRAY_ERROR_RE = re.compile(
 RAW_LOG_TIME_RE = re.compile(r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
 
 
-def read_access_log_lines_since(offset: int) -> list[str]:
+def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[str]:
     """Прочитать текущий access.log с байтового смещения временной пробы."""
     try:
-        with paths().access_log.open("rb") as handle:
+        with (path or paths().access_log).open("rb") as handle:
             handle.seek(offset)
             return handle.read().decode("utf-8", errors="replace").splitlines()
     except FileNotFoundError:

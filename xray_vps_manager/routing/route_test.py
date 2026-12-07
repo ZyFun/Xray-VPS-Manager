@@ -1,29 +1,41 @@
 """Временная проверка маршрута под блокировкой менеджера."""
 
-from collections.abc import Callable
 from contextlib import contextmanager
 from os import devnull
-import socket
-from subprocess import CompletedProcess
-import time
+from subprocess import CalledProcessError, CompletedProcess
 
-from xray_vps_manager.core import process
-from xray_vps_manager.core.errors import ManagerError
+from xray_vps_manager.core import process, systemd
+from xray_vps_manager.core.errors import Cancelled, ConflictError, ManagerError
 from xray_vps_manager.core.locks import manager_lock
-from xray_vps_manager.xray import cascade as cascade_config, socks
-from xray_vps_manager.xray.apply import temporary_config
+from xray_vps_manager.xray import cascade as cascade_config, socks, warp
+from xray_vps_manager.xray.apply import isolated_probe
 
 
 class ProbeFailed(ManagerError):
     def __init__(self) -> None:
-        # Ошибка уже показана до возврата конфига; при сбое возврата сохраняем «Проба: 1».
+        # Текст ошибки уже показан интерфейсом; наружу передаётся только код.
         super().__init__(str(self.exit_code))
 
 
 @contextmanager
-def probe_config(config):
-    with manager_lock(purpose="route probe"), temporary_config(config):
-        yield
+def probe_config(config, inbound_tags, *, ready_timeout=10.0):
+    with manager_lock(purpose="route probe"):
+        tags = set(inbound_tags)
+        if warp.routed_wireguard_identities(config, tags):
+            limitation = (
+                "WireGuard probe requires xray.service to be confirmed stopped: "
+                "the live service's WireGuard identities cannot be verified. Temporary Xray was not started."
+            )
+            try:
+                stopped = systemd.xray_is_stopped()
+            except Cancelled:
+                raise
+            except (ManagerError, CalledProcessError, OSError) as error:
+                raise ConflictError(limitation, detail=str(error)) from error
+            if not stopped:
+                raise ConflictError(limitation)
+        with isolated_probe(config, tags, ready_timeout=ready_timeout) as access_log:
+            yield access_log
 
 
 def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> None:
@@ -34,25 +46,6 @@ def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> 
     ]
     rules.insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": outbound_tag})
     config["routing"]["rules"] = rules
-
-
-def wait_for_tcp(
-    host: str, port: int, *, timeout: float = 10.0, interval: float = 0.25,
-    clock: Callable[[], float] | None = None, report_error: Callable[[str], None] | None = None,
-) -> bool:
-    now = time.monotonic if clock is None else clock
-    deadline = now() + timeout
-    last_error = None
-    while now() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                return True
-        except OSError as exc:
-            last_error = exc
-            time.sleep(interval)
-    if last_error and report_error is not None:
-        report_error(f"ERROR: {host}:{port} did not open in time: {last_error}")
-    return False
 
 
 def curl_probe(proxy: str, url: str, *, bypass: bool = False, capture_body: bool = True) -> CompletedProcess[str]:

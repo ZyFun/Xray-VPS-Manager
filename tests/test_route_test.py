@@ -1,4 +1,4 @@
-"""Контракт временной SOCKS-пробы и восстановления конфигурации каскада."""
+"""XR-REV-028: отказ пробы каскада не требует возврата рабочего конфига."""
 
 import json
 from unittest import TestCase, mock
@@ -10,18 +10,7 @@ from xray_vps_manager.routing import route_test
 
 
 class RouteTestTests(TestCase):
-    def test_wait_reports_last_tcp_error_with_default_interval(self):
-        report = mock.Mock()
-        with mock.patch("time.monotonic", side_effect=(10.0, 10.0, 10.2, 20.0)), \
-                mock.patch("socket.create_connection", side_effect=(OSError("first"), OSError("last"))) as connect, \
-                mock.patch("time.sleep") as pause:
-            self.assertFalse(route_test.wait_for_tcp("127.0.0.1", 10808, report_error=report))
-
-        self.assertEqual(connect.call_args_list, [mock.call(("127.0.0.1", 10808), timeout=0.5)] * 2)
-        self.assertEqual(pause.call_args_list, [mock.call(0.25)] * 2)
-        report.assert_called_once_with("ERROR: 127.0.0.1:10808 did not open in time: last")
-
-    def test_cascade_reports_failed_probes_and_restores_original_bytes(self):
+    def test_cascade_reports_failed_probes_without_restart_or_restore(self):
         urls = ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.amazonaws.com")
         for rollback_failed in (False, True):
             with self.subTest(rollback_failed=rollback_failed), Sandbox() as box, runtime(box):
@@ -45,10 +34,5 @@ class RouteTestTests(TestCase):
                      *(f"FAIL {url} -> connection failed" for url in urls)],
                 )
                 error = "ERROR: No test endpoint succeeded through cascade.\n"
-                if rollback_failed:
-                    self.assertTrue(result.stderr.startswith(
-                        error + "ERROR: Не удалось восстановить Xray после временной пробы\nПроба: 1\nВозврат:"
-                    ), result.stderr)
-                else:
-                    self.assertEqual(result.stderr, error)
-                box.assert_restarted(3 if rollback_failed else 2)
+                self.assertEqual(result.stderr, error)
+                box.assert_restarted(0)

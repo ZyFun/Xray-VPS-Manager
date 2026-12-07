@@ -78,11 +78,12 @@ def cmd_verify_disabled():
 
 
 def report_warp_disabled(ok, detail, warp_active):
+    print("Probe scope: configured routing in temporary Xray; live xray.service traffic was not checked.")
     if not ok:
-        fail(f"Could not verify that WARP is disabled: {detail}")
+        fail(f"Could not verify the configured route in temporary Xray: {detail}")
     if warp_active:
-        fail(f"Normal Xray route still uses WARP: {detail}")
-    message = f"OK normal Xray route does not use WARP -> {detail}"
+        fail(f"Configured route in temporary Xray still uses WARP: {detail}")
+    message = f"OK configured route in temporary Xray does not use WARP -> {detail}"
     print(green(message) if sys.stdout.isatty() else message)
 
 

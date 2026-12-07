@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
+from tests.support.route_probe import script_probe
 from tests.test_apply_characterization import running_xray
 from tests.test_routing_apply_characterization import curl, TRACE
 from tests import test_routing_manager_lock as routing_lock_tests
@@ -317,6 +318,7 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         fixture = Path(tmp)
         routing_lock_tests.make_routing_sandbox(fixture)
         self.box = self.enterContext(Sandbox(config=fixture / "config.json", db=None))
+        script_probe(self.box)
         self.root = self.box.paths.config_dir
         self.box.paths.manager_db.write_bytes((fixture / "manager.db").read_bytes())
         write_warp_profile(self.root / "warp/wgcf-profile.conf")

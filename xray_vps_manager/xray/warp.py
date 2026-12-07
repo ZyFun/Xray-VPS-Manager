@@ -8,7 +8,7 @@ import re
 from xray_vps_manager.core.errors import ConflictError, ValidationError
 from xray_vps_manager.xray import client_routes, socks
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.cascade import WARP_OUTBOUND_TAG
+from xray_vps_manager.xray.cascade import WARP_OUTBOUND_TAG, referenced_outbound_tags as _referenced_outbound_tags
 from xray_vps_manager.xray.config import inbound_port_ranges
 
 TEST_INBOUND_TAG = "warp-test-socks"
@@ -57,13 +57,68 @@ def _balancer_selectors(config: dict) -> tuple[str, ...]:
     )
 
 
-def _referenced_outbound_tags(config: dict) -> set[str]:
-    tags = {item.get("fallbackTag") for item in (config.get("routing", {}).get("balancers") or ())}
-    for outbound in config.get("outbounds", []):
-        tags.add((outbound.get("proxySettings") or {}).get("tag"))
-        sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
-        tags.add(sockopt.get("dialerProxy"))
-    return {tag for tag in tags if isinstance(tag, str)}
+def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
+    """Возможные WireGuard-пиры маршрута: ключ клиента и ключ удалённого пира.
+
+    Для обычного входа учитываем все правила и балансеры консервативно: без
+    GeoIP/DNS Xray нельзя заранее исключить условную ветку. Безусловное первое
+    правило тестового входа позволяет ограничить корень заданным outbound.
+    Фоновые observer и DNS имеют собственные корни, не ограниченные SOCKS-правилом.
+    Неиспользуемый сохранённый профиль не считается активным маршрутом.
+    """
+    outbounds = config.get("outbounds", [])
+    by_tag = {item.get("tag"): item for item in outbounds}
+    rules = config.get("routing", {}).get("rules", [])
+    normal = {item.get("outboundTag") for item in rules}
+    normal.update(item.get("fallbackTag") for item in config.get("routing", {}).get("balancers", []))
+    selectors = _balancer_selectors(config)
+    normal.update(tag for tag in by_tag if isinstance(tag, str) and tag.startswith(selectors))
+    if outbounds:
+        normal.add(outbounds[0].get("tag"))
+    roots = set()
+    observer_selectors = tuple(
+        selector for key in ('observatory', 'burstObservatory')
+        for selector in ((config.get(key) or {}).get('subjectSelector') or ()) if isinstance(selector, str)
+    )
+    roots.update(tag for tag in by_tag if isinstance(tag, str) and tag.startswith(observer_selectors))
+    source_tags = set(inbound_tags or ())
+    dns = config.get('dns') or {}
+    for server in dns.get('servers') or ():
+        tag = (server.get('tag') if isinstance(server, dict) else None) or dns.get('tag') or ''
+        source_tags.add(tag)
+    for tag in source_tags:
+        for rule in rules:
+            sources = cascade_config.rule_values(rule, "inboundTag")
+            if sources and tag not in sources:
+                continue
+            if (tag in sources and rule.get("type") == "field" and rule.get("outboundTag")
+                    and set(rule) <= {"type", "inboundTag", "outboundTag"}):
+                roots.add(rule["outboundTag"])
+            else:
+                roots.update(normal)
+            break
+        else:
+            roots.update(normal)
+    if inbound_tags is None:
+        roots.update(normal)
+    seen = set()
+    identities = set()
+    while roots:
+        tag = roots.pop()
+        if tag in seen:
+            continue
+        seen.add(tag)
+        outbound = by_tag.get(tag)
+        if not outbound:
+            continue
+        roots.update(_referenced_outbound_tags({"outbounds": [outbound]}))
+        if outbound.get("protocol") == "wireguard":
+            settings = outbound.get("settings", {})
+            key = settings.get("secretKey")
+            for peer in settings.get("peers", []):
+                if key and peer.get("publicKey"):
+                    identities.add((key, peer["publicKey"]))
+    return identities
 
 
 def remove_endpoint_probe_artifacts(config: dict) -> bool:
@@ -215,7 +270,7 @@ def warp_outbound_from_profile(settings: dict) -> dict:
 
 
 def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, keep_order: bool = False) -> None:
-    # Temporary probe configs keep the live outbound order, so other clients keep their route during the probe.
+    # Проба копирует порядок outbound, чтобы маршрут по умолчанию совпал с рабочим.
     outbounds = config.setdefault("outbounds", []) if keep_order else cascade_config.ensure_base_outbounds(config)
     for index, item in enumerate(outbounds):
         if item.get("tag") == WARP_OUTBOUND_TAG:
