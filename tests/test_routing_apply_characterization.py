@@ -1,7 +1,10 @@
-"""T3. VIREI-127: одна серия проб WARP и переход к итоговому конфигу за два рестарта."""
+"""VIREI-158: изолированные пробы без рестартов; постоянное изменение применяет Xray."""
 
+from tests.support.route_probe import script_probe, script_xray_state, access_log
 import base64
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import socket
 from subprocess import TimeoutExpired
 import sys
@@ -29,6 +32,7 @@ def curl(port, url, *, bypass=False):
 class RoutingApplyTests(unittest.TestCase):
     def setUp(self):
         self.box = self.enterContext(Sandbox())
+        script_probe(self.box)
         self.path = self.box.paths.config
         self.restarts = []
         processes = self.box.processes
@@ -86,22 +90,27 @@ class RoutingApplyTests(unittest.TestCase):
 
     def test_menu_warp_enable_and_verify_share_the_cli_scenarios(self):
         processes = self.box.processes
+        def activate_after_restart(*args, **kwargs):
+            script_xray_state(self.box, ActiveState='active', SubState='running', MainPID='4321')
+            self.restarts.append(self.path.read_bytes())
+            return processes.ok()
         processes.script({
             "/usr/local/bin/xray version": processes.ok("Xray 26.1.1\n"),
-            curl(10819, TRACE): [processes.ok(state) for state in ("warp=on", "warp=off", "warp=off")],
+            ('systemctl', 'restart', 'xray'): activate_after_restart,
+            curl(10819, TRACE): [processes.ok(state) for state in ("warp=off", "warp=off")],
         })
-        result = self.box.run_menu(("3", "2", "3", "n", "4", "8", "5", "8", "1", "0", "0", "0"))
+        result = self.box.run_menu(("3", "2", "3", "n", "4", "8", "y", "5", "8", "y", "1", "0", "0", "0"))
 
         self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertIn("Действие отменено.", result.stdout)
         self.assertIn("WARP is enabled for Xray outbound traffic.", result.stdout)
         self.assertIn("config endpoint", result.stdout)
-        self.assertIn("OK normal Xray route does not use WARP", result.stdout)
-        self.assertEqual(result.stderr, "ERROR: Normal Xray route still uses WARP: ip=? warp=on\n")
-        self.assertEqual(len(self.restarts), 8)
-        self.assertEqual(current_catchall_tag(json.loads(self.restarts[1])), "warp-out")
+        self.assertIn("OK configured route in temporary Xray does not use WARP", result.stdout)
+        self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+        self.assertEqual(len(self.restarts), 2)
+        self.assertEqual(current_catchall_tag(json.loads(self.restarts[0])), "warp-out")
         self.assertEqual(current_catchall_tag(self.box.config()), "")
-        self.assertEqual(self.restarts[-1], self.restarts[5])
+        self.assertEqual(self.restarts[-1], self.path.read_bytes())
         self.assertFalse(any(argv[0] == "xray-warp" for argv in self.box.processes.calls))
 
     def test_wgcf_registration_retries_keep_argv_input_and_failure_output(self):
@@ -133,65 +142,28 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(self.restarts, [])
 
-    def test_menu_reports_restart_failure_when_cancelled_while_returning_original_config(self):
-        self.cli("warp", "enable")
+    def test_warp_test_waits_eight_seconds_without_working_file_changes(self):
+        """XR-REV-028: таймаут временного SOCKS не требует восстановления Xray."""
         original = self.path.read_bytes()
-        backups = self.backups()
-        processes = self.box.processes
-        self.restarts.clear()
-
-        def record_restart(*args, **kwargs):
-            self.restarts.append(self.path.read_bytes())
-            return processes.ok()
-
-        def interrupt(*args, **kwargs):
-            record_restart(*args, **kwargs)
-            raise KeyboardInterrupt()
-
-        processes.script({
-            "/usr/local/bin/xray version": processes.ok("Xray 26.1.1\n"),
-            "systemctl restart xray": [record_restart, interrupt],
-        })
-        with mock.patch.dict("os.environ", {"XRAY_MANAGER_DEBUG": "0"}):
-            result = self.box.run_menu(("3", "2", "4"))
-
-        self.assertEqual(result.exit_code, 130)
-        self.assertIn("Отменено", result.stdout)
-        self.assertEqual(result.stderr, "ERROR: Не удалось применить конфигурацию Xray (WARP endpoint)\nKeyboardInterrupt\n")
-        temporary, restored = self.restarts
-        self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
-        self.assertEqual(restored, original)
-        self.assertEqual(self.path.read_bytes(), original)
-        self.assertEqual(self.backups(), backups)
-
-    def test_warp_test_waits_eight_seconds_and_restores_config(self):
-        original = self.path.read_bytes()
-        with (
-            mock.patch("xray_vps_manager.core.process.tcp_endpoint_open", return_value=True),
-            mock.patch("socket.create_connection", side_effect=OSError("unavailable")) as connect,
-            mock.patch("time.time", side_effect=(100.0, 100.0, 107.999, 108.0)) as wall_clock,
-            mock.patch("time.sleep") as pause,
-        ):
+        with mock.patch("xray_vps_manager.core.process.tcp_endpoint_open", return_value=False), \
+                mock.patch("time.monotonic", side_effect=(100.0, 100.0, 107.999, 108.0)), \
+                mock.patch("time.sleep"):
             result = self.box.run_cli("warp", "test")
-
         self.assertEqual(result.exit_code, 1)
-        self.assertEqual(result.stderr, "ERROR: Temporary SOCKS inbound did not become ready.\n")
-        self.assertEqual(wall_clock.call_count, 4)
-        self.assertEqual(connect.call_args_list, [mock.call(("127.0.0.1", 10809), timeout=0.5)] * 2)
-        self.assertEqual(pause.call_args_list, [mock.call(0.2)] * 2)
-        self.assertFalse(any(argv[0] == "curl" for argv in self.box.processes.calls))
-        temporary, restored = self.restarts
-        self.assert_probe(temporary, "warp-test-socks", 10809, "warp-out")
-        self.assertEqual(restored, original)
+        self.assertIn("Temporary SOCKS inbound did not become ready", result.stderr)
+        self.assertEqual(self.restarts, [])
         self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(any(cmd[0] == 'curl' for cmd in self.box.processes.calls))
 
     def test_warp_enable_and_disable(self):
-        """XR-REV-019 d исправлен: проба и чистый итог, без отдельного рестарта для возврата."""
+        """XR-REV-028: пробы изолированы; enable и disable применяют только чистый итог."""
         original = self.path.read_bytes().rstrip() + b"\n\n"
         self.path.write_bytes(original)
         self.cli("warp", "enable")
+        script_xray_state(self.box, ActiveState='active', SubState='running', MainPID='4321')
         enabled = self.path.read_bytes()
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
         self.assertEqual(current_catchall_tag(json.loads(temporary)), "")
         self.assertEqual(applied, enabled)
@@ -203,13 +175,14 @@ class RoutingApplyTests(unittest.TestCase):
         start = len(self.box.processes.calls)
         output = self.cli("warp", "disable")
         disabled = self.path.read_bytes()
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assertEqual(applied, disabled)
         self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
         restart = ("systemctl", "restart", "xray")
         trace = curl(10819, TRACE)
         probe_calls = [cmd for cmd in self.box.processes.calls[start:] if cmd in (restart, trace)]
-        self.assertEqual(probe_calls, [restart, trace, restart])
+        self.assertEqual(probe_calls, [trace, restart])
         self.assertIn("warp=off", output)
         self.assert_clean_config(disabled)
         self.assertCountEqual(self.backups().values(), [original, enabled])
@@ -219,7 +192,7 @@ class RoutingApplyTests(unittest.TestCase):
             self.assertEqual(config["outbounds"][0]["tag"], "direct")
 
     def test_warp_enable_four_ipv4_candidates(self):
-        """XR-REV-019 d исправлен: пять кандидатов в одном запуске, затем один итоговый рестарт."""
+        """XR-REV-028: пять кандидатов в отдельном процессе, один итоговый рестарт."""
         candidates = [f"192.0.2.{n}:2408" for n in range(1, 5)]
         processes = self.box.processes
         for port in range(10809, 10813):
@@ -231,7 +204,8 @@ class RoutingApplyTests(unittest.TestCase):
         with mock.patch("socket.getaddrinfo", return_value=addresses):
             self.cli("warp", "enable")
 
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         outbounds = {item["tag"]: item for item in json.loads(temporary)["outbounds"]}
         for index, endpoint in enumerate([PROFILE_ENDPOINT, *candidates], 1):
             tag = f"warp-test-{index}"
@@ -261,7 +235,8 @@ class RoutingApplyTests(unittest.TestCase):
         original = self.path.read_bytes()
         with mock.patch("ssl.create_default_context"):
             output = self.cli("warp", "create", "--no-pin-hosts")
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
         self.assert_clean_config(applied)
         self.assertIn("No working WARP endpoint found", output)
@@ -276,7 +251,8 @@ class RoutingApplyTests(unittest.TestCase):
         fallback = [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("192.0.2.1", 2408))]
         with mock.patch("socket.getaddrinfo", return_value=fallback):
             self.cli("warp", "enable")
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
         self.assert_probe(temporary, "warp-test-2-socks", 10811, "warp-test-2")
         self.assertEqual([cmd for cmd in self.box.processes.calls if cmd[0] == "curl"], [curl(10809, TRACE)])
@@ -291,7 +267,8 @@ class RoutingApplyTests(unittest.TestCase):
         self.path.write_text(json.dumps(stale))
         stale_bytes = self.path.read_bytes()
         self.cli("warp", "enable")
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
         self.assertNotIn(b"warp-test-1", applied)
         self.assertIn(b"warp-test-7", applied)
@@ -307,22 +284,26 @@ class RoutingApplyTests(unittest.TestCase):
         })
         self.path.write_text(json.dumps(referenced))
         self.cli("warp", "enable")
-        temporary, applied = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        applied, = self.restarts
         self.assert_probe(temporary, "warp-test-2-socks", 10809, "warp-test-2")
         self.assertIn(b"warp-test-1", applied)
         self.assertNotIn(b"warp-test-2", applied)
         self.assertEqual(self.box.config()["routing"]["balancers"], referenced["routing"]["balancers"])
 
-    def test_enable_with_same_config_does_not_create_second_backup(self):
+    def test_enable_with_same_active_profile_does_not_probe_or_create_second_backup(self):
+        """158-R01: повторный enable не открывает второй туннель с активным ключом."""
         self.cli("warp", "enable")
+        script_xray_state(self.box, ActiveState='active', SubState='running', MainPID='4321')
         enabled = self.path.read_bytes()
         backups = self.backups()
+        probes = len(self.box.processes.probes)
         self.restarts.clear()
-        self.cli("warp", "enable")
-        temporary, restored = self.restarts
-        self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
-        self.assertEqual(current_catchall_tag(json.loads(temporary)), "warp-out")
-        self.assertEqual(restored, enabled)
+        result = self.box.run_cli("warp", "enable")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+        self.assertEqual(len(self.box.processes.probes), probes)
+        self.assertEqual(self.restarts, [])
         self.assertEqual(self.path.read_bytes(), enabled)
         self.assertEqual(self.backups(), backups)
 
@@ -337,7 +318,9 @@ class RoutingApplyTests(unittest.TestCase):
                 self.box.processes.script({curl(10809, TRACE): response})
                 result = self.box.run_cli("warp", "enable")
                 self.assertEqual(result.exit_code, code, result.stderr)
-                temporary, restored = self.restarts
+                temporary = json.dumps(self.box.processes.probes[-1]).encode()
+                restored = self.path.read_bytes()
+                self.assertEqual(self.restarts, [])
                 self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
                 self.assertEqual(restored, original)
                 self.assertEqual(self.path.read_bytes(), original)
@@ -350,7 +333,8 @@ class RoutingApplyTests(unittest.TestCase):
         self.restarts.clear()
         result = self.box.run_cli("warp", "disable")
         self.assertEqual(result.exit_code, 1)
-        temporary, disabled = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        disabled, = self.restarts
         self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
         self.assert_clean_config(disabled)
         self.assertEqual(current_catchall_tag(json.loads(disabled)), "")
@@ -361,7 +345,9 @@ class RoutingApplyTests(unittest.TestCase):
         self.restarts.clear()
         result = self.box.run_cli("warp", "disable")
         self.assertEqual(result.exit_code, 1)
-        temporary, restored = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        restored = self.path.read_bytes()
+        self.assertEqual(self.restarts, [])
         self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
         self.assertEqual(restored, disabled)
         self.assertEqual(self.path.read_bytes(), disabled)
@@ -382,7 +368,8 @@ class RoutingApplyTests(unittest.TestCase):
 
                 self.cli("warp", "disable")
 
-                temporary, applied = self.restarts
+                temporary = json.dumps(self.box.processes.probes[-1]).encode()
+                applied, = self.restarts
                 self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
                 for snapshot in self.restarts:
                     self.assertEqual(json.loads(snapshot)["outbounds"][0]["tag"], "direct")
@@ -394,7 +381,7 @@ class RoutingApplyTests(unittest.TestCase):
         processes = self.box.processes
 
         def status(*args, **kwargs):
-            state = "ActiveState=failed\nSubState=failed" if len(self.restarts) == 2 else "ActiveState=active\nSubState=running"
+            state = "ActiveState=failed\nSubState=failed" if len(self.restarts) == 1 else "ActiveState=active\nSubState=running"
             return processes.ok(f"{state}\nNRestarts=0\n")
 
         processes.script({"systemctl show --property=ActiveState,SubState,NRestarts xray": status})
@@ -402,60 +389,60 @@ class RoutingApplyTests(unittest.TestCase):
         result = self.box.run_cli("warp", "enable")
         self.assertEqual(result.exit_code, 1)
         self.assertIn("did not start", result.stderr)
-        temporary, failed_final, restored = self.restarts
+        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        failed_final, restored = self.restarts
         self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
         self.assert_clean_config(failed_final)
         self.assertEqual(restored, original)
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(list(self.backups().values()), [original])
 
-    def test_disable_applies_clean_config_if_diagnostic_restart_fails(self):
+    def test_disable_applies_clean_config_if_diagnostic_start_fails(self):
         self.cli("warp", "enable")
-        enabled = self.path.read_bytes()
         self.restarts.clear()
-        processes = self.box.processes
-        show = "systemctl show --property=ActiveState,SubState,NRestarts xray"
-        failed = processes.ok("ActiveState=failed\nSubState=failed\nNRestarts=0\n")
-        ready = processes.ok("ActiveState=active\nSubState=running\nNRestarts=0\n")
-        processes.script({show: lambda *_a, **_kw: failed if len(self.restarts) == 1 else ready})
+        from tests.support.sandbox import FakeBackground
+        script_probe(self.box, lambda *_a, **_k: FakeBackground(returncode=1))
         result = self.box.run_cli("warp", "disable")
         self.assertEqual(result.exit_code, 1)
         self.assertIn("Temporary Xray did not start", result.stderr)
-        temporary, disabled = self.restarts
-        self.assert_probe(temporary, "warp-verify-disabled-socks", 10819)
-        self.assert_clean_config(disabled)
-        self.assertEqual(self.path.read_bytes(), disabled)
-        self.assertEqual(current_catchall_tag(json.loads(disabled)), "")
-        self.assertIn(enabled, self.backups().values())
-        self.assertNotIn(curl(10819, TRACE), processes.calls)
+        self.assertEqual(self.restarts, [self.path.read_bytes()])
+        self.assert_clean_config(self.path.read_bytes())
+        self.assertEqual(current_catchall_tag(self.box.config()), "")
 
-    def test_disable_applies_clean_config_if_diagnostic_validation_fails(self):
-        processes = self.box.processes
-        candidate = self.path.with_suffix(".json.tmp")
-        check = (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate))
-        for timeout in (False, True):
-            with self.subTest(timeout=timeout):
-                self.cli("warp", "enable")
+    def test_disable_applies_clean_route_when_temporary_preparation_fails(self):
+        """158-R05: недоступный tmp-каталог не блокирует постоянное отключение WARP."""
+        for operation in ('directory', 'candidate'):
+            with self.subTest(operation=operation):
+                self.cli('warp', 'enable')
+                enabled = self.path.read_bytes()
                 self.restarts.clear()
-                marker = "diagnostic fixture: temporary candidate rejected"
-
-                def validate(command, **_kwargs):
-                    if b"warp-verify-disabled-socks" not in candidate.read_bytes():
-                        return processes.ok()
-                    if timeout:
-                        raise TimeoutExpired(command, 30, stderr=marker)
-                    return processes.result(1, stderr=marker)
-
-                processes.script({check: validate})
-                result = self.box.run_cli("warp", "disable")
+                children = len(self.box.processes.children)
+                created = []
+                def temporary(*args, **kwargs):
+                    if operation == 'directory':
+                        raise OSError('fixture tmp volume full')
+                    result = TemporaryDirectory(*args, **kwargs)
+                    created.append(Path(result.name))
+                    return result
+                write_text = Path.write_text
+                def write(path, *args, **kwargs):
+                    if path.name == 'config.json' and path.parent.name.startswith('xray-route-probe-'):
+                        raise OSError('fixture temporary candidate write failed')
+                    return write_text(path, *args, **kwargs)
+                with mock.patch('xray_vps_manager.xray.apply.TemporaryDirectory', side_effect=temporary), \
+                        mock.patch.object(Path, 'write_text', write):
+                    result = self.box.run_cli('warp', 'disable')
                 self.assertEqual(result.exit_code, 1)
-                self.assertIn(marker, result.stderr)
+                self.assertIn('fixture tmp volume full' if operation == 'directory' else 'fixture temporary candidate write failed', result.stderr)
+                self.assertEqual(current_catchall_tag(self.box.config()), '')
                 self.assertEqual(self.restarts, [self.path.read_bytes()])
+                self.assertIn(enabled, self.backups().values())
                 self.assert_clean_config(self.path.read_bytes())
-                self.assertEqual(current_catchall_tag(self.box.config()), "")
+                self.assertEqual(len(self.box.processes.children), children)
+                self.assertTrue(all(not path.exists() for path in created))
 
-    def test_route_probes_restore_original_after_two_restarts(self):
-        """Текущее поведение, баг XR-REV-028: проба и возврат рабочего конфига рвут сессии."""
+    def test_route_probes_leave_original_without_restarts(self):
+        """XR-REV-028 исправлен: отдельный Xray; вместо двух рестартов живого — ноль."""
         self.path.write_text(json.dumps(legacy_config()))
         for argv, tag, port, target in (
             (("warp", "test"), "warp-test-socks", 10809, "warp-out"),
@@ -466,40 +453,23 @@ class RoutingApplyTests(unittest.TestCase):
                 self.restarts.clear()
                 original = self.path.read_bytes()
                 self.cli(*argv)
-                self.assertEqual(len(self.restarts), 2)
-                self.assert_probe(self.restarts[0], tag, port, target)
+                self.assertEqual(self.restarts, [])
+                temporary = json.dumps(self.box.processes.probes[-1]).encode()
+                self.assert_probe(temporary, tag, port, target)
                 if argv[0] == "bypass":
-                    self.assert_probe(self.restarts[0], "bypass-route-test-socks", 18109)
-                self.assertEqual(self.restarts[1], original)
+                    self.assert_probe(temporary, "bypass-route-test-socks", 18109)
                 self.assertEqual(self.path.read_bytes(), original)
 
-    def test_bypass_probe_reports_failure_before_restore_failure(self):
+    def test_bypass_probe_failure_needs_no_live_restore(self):
         self.path.write_text(json.dumps(legacy_config()))
         original = self.path.read_bytes()
         processes = self.box.processes
-        stderr_at_restore = []
-
-        def restart(_argv, **_kwargs):
-            if self.path.read_bytes() != original:
-                return processes.ok()
-            stderr_at_restore.append(sys.stderr.getvalue())
-            return processes.result(1, stderr="restore restart failed")
-
-        processes.script({
-            "systemctl restart xray": restart,
-            **{curl(10809, url, bypass=True): processes.result(1, stderr="probe failed")
-               for url in ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.amazonaws.com")},
-        })
+        processes.script({curl(10809, url, bypass=True): processes.result(1, stderr="probe failed")
+                          for url in ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.amazonaws.com")})
         result = self.box.run_cli("bypass", "test", "ru")
-
-        diagnostic = "ERROR: GeoIP bypass test failed."
         self.assertEqual(result.exit_code, 1)
-        self.assertEqual(stderr_at_restore, [diagnostic + "\n"] * 2)
-        self.assertEqual(result.stderr.splitlines()[:3], [
-            diagnostic,
-            "ERROR: Не удалось восстановить Xray после временной пробы",
-            "Проба: 1",
-        ])
+        self.assertEqual(result.stderr, "ERROR: GeoIP bypass test failed.\n")
+        self.assertEqual(self.restarts, [])
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_routing_commands_persist_direct_first(self):

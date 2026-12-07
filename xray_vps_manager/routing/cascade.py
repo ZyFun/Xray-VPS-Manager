@@ -315,9 +315,9 @@ def test(tag: str | None, *, progress: Report, report_error: Report) -> None:
         config = load_config()
         selected_tag = _select_probe_tag(config, tag)
         route_test.add_forced_inbound(config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, selected_tag)
-        with route_test.probe_config(config):
+        with route_test.probe_config(config, [TEST_INBOUND_TAG]):
             _probe(selected_tag, progress, report_error)
-        progress("Test finished. Original config restored.")
+        progress("Test finished. Working Xray was not changed.")
 
 
 def _probe(tag: str, progress: Report, report_error: Report) -> None:
@@ -325,9 +325,6 @@ def _probe(tag: str, progress: Report, report_error: Report) -> None:
     port = TEST_SOCKS_PORT
     proxy = f"socks5h://{host}:{port}"
     progress(f"Temporary SOCKS inbound: {host}:{port}")
-    if not route_test.wait_for_tcp(host, port, report_error=report_error):
-        report_error("ERROR: Temporary SOCKS inbound did not become ready.")
-        raise route_test.ProbeFailed()
     time.sleep(0.5)
     progress(f"Testing outbound through Xray cascade: {tag}")
     ok = False

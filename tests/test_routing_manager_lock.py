@@ -1,5 +1,7 @@
 """Регрессия XR-REV-001: каскады, bypass, WARP и меню подключений пишут config.json и client-DB под manager.lock."""
 
+from tests.support.route_probe import script_probe, access_log
+from tests.support.sandbox import FakeBackground
 import ast
 import base64
 import fcntl
@@ -154,6 +156,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
     with ExitStack() as stack:
         enter = stack.enter_context
         box = enter(Sandbox(existing_config_dir=root))
+        script_probe(box, lambda *_a, **_k: (record("probe", "isolated Xray"), FakeBackground())[1])
         client_lock_tests.script_apply(box, restart=restart, record=record)
         enter(mock.patch.object(systemd, "time", FakeClock()))
         enter(mock.patch("socket.create_connection", return_value=FakeSocket()))
@@ -188,7 +191,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
                 rule["outboundTag"] for rule in json.loads(config_path.read_text())["routing"]["rules"]
                 if str(rule.get("outboundTag", "")).startswith("geoip-warning-"))
             box.paths.access_log.parent.mkdir(parents=True, exist_ok=True)
-            with box.paths.access_log.open("a") as log:
+            with access_log(box).open("a") as log:
                 log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
             return box.processes.ok("200")
         for url in ("https://ya.ru/", "https://example.org/", "https://example.com/"):

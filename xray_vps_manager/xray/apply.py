@@ -2,16 +2,18 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
+import time
 from subprocess import CalledProcessError, TimeoutExpired
 
 from xray_vps_manager.core import clock, fs, paths, process, systemd
-from xray_vps_manager.core.errors import ApplyConfigError
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError
 
 CONFIG_BACKUP_KEEP = 20
 
@@ -354,3 +356,101 @@ def save_config(config: dict, path: Path) -> Path:
     os.chmod(tmp, 0o640)
     tmp.replace(path)
     return backup
+
+
+def _probe_log_detail(root: Path) -> str:
+    fragments = []
+    for name in ('process.log', 'access.log.error'):
+        try:
+            with (root / name).open('rb') as log:
+                fragment = log.read(4096).decode('utf-8', errors='replace').strip()
+        except OSError:
+            continue
+        if fragment:
+            fragments.append(fragment)
+    return '\n'.join('\n'.join(fragments).splitlines()[:12])
+
+
+@contextmanager
+def isolated_probe(config: dict, inbound_tags: set[str], *, ready_timeout: float = 10.0):
+    """Запустить временный Xray, не записывая и не перезапуская установленный.
+
+    Все файлы, включая access/error log, закрыты каталогом 0700. Готовность
+    проверяется только после запуска принадлежащего нам процесса; занятый порт
+    отвергается заранее. Рабочие outbound, balancer, DNS и порядок правил копируются.
+    """
+    from xray_vps_manager.xray import socks
+    with process.cancellation_signals():
+        resources = ExitStack()
+        try:
+            with process.defer_cancellation():
+                directory = resources.enter_context(TemporaryDirectory(prefix='xray-route-probe-'))
+            root = Path(directory)
+            access_log = root / 'access.log'
+            probe = socks.isolated_config(config, inbound_tags, str(access_log))
+            inbounds = probe['inbounds']
+            if not inbounds or {item.get('tag') for item in inbounds} != inbound_tags:
+                raise ConflictError('Temporary SOCKS inbound is missing.')
+            for item in inbounds:
+                if item.get('listen') != socks.SOCKS_HOST or item.get('protocol') != 'socks':
+                    raise ConflictError('Temporary inbound must be local SOCKS.')
+                if process.tcp_port_in_use(item['port'], socks.SOCKS_HOST):
+                    raise ConflictError(f"Temporary SOCKS port conflict: {item['port']}")
+            try:
+                identity = systemd.xray_execution_identity()
+                command = identity.command([str(paths.paths().xray_bin), 'run', '-config', str(root / 'config.json')])
+            except Cancelled:
+                raise
+            except (ManagerError, CalledProcessError, OSError) as error:
+                raise ApplyConfigError('Cannot reproduce xray.service execution identity', stage='start',
+                                       detail=_detail(error)) from error
+            candidate = root / 'config.json'
+            candidate.write_text(json.dumps(probe, indent=2, ensure_ascii=False) + '\n')
+            try:
+                fs.set_owner_mode(root, uid=identity.uid, gid=identity.gid, mode=0o700)
+                fs.set_owner_mode(candidate, uid=identity.uid, gid=identity.gid, mode=0o600)
+                for name in ('access.log', 'access.log.error', 'process.log'):
+                    log = root / name
+                    log.touch(mode=0o600)
+                    fs.set_owner_mode(log, uid=identity.uid, gid=identity.gid, mode=0o600)
+            except OSError as error:
+                raise ApplyConfigError('Cannot prepare private Xray probe files for service user', stage='start',
+                                       detail=str(error)) from error
+            env = {**os.environ, 'XRAY_LOCATION_ASSET': str(paths.paths().asset_dir)}
+            try:
+                with (root / 'process.log').open('wb') as output:
+                    with process.background(command, output=output, env=env) as child:
+                        deadline = time.monotonic() + ready_timeout
+                        pending = {item['port'] for item in inbounds}
+                        while pending:
+                            returncode = child.poll()
+                            if returncode is not None:
+                                raise ApplyConfigError('Temporary Xray did not start', stage='verify',
+                                                       detail=f'Xray exit code: {returncode}')
+                            pending = {port for port in pending if not (
+                                process.tcp_listener_owned_by(child.pid, socks.SOCKS_HOST, port)
+                                and process.tcp_endpoint_open(socks.SOCKS_HOST, port)
+                            )}
+                            if not pending:
+                                returncode = child.poll()
+                                if returncode is not None:
+                                    raise ApplyConfigError('Temporary Xray exited during startup', stage='verify',
+                                                           detail=f'Xray exit code: {returncode}')
+                                break
+                            if time.monotonic() >= deadline:
+                                raise ApplyConfigError('Temporary SOCKS inbound did not become ready.', stage='verify',
+                                                       detail=f'SOCKS ports {sorted(pending)} not ready after {ready_timeout:g}s; '
+                                                              f'listener ownership by PID {child.pid} was not confirmed')
+                            time.sleep(0.2)
+                        yield access_log
+            except ApplyConfigError as error:
+                error.detail = '\n'.join(filter(None, (error.detail, _probe_log_detail(root))))
+                raise
+            except OSError as error:
+                raise ApplyConfigError('Temporary Xray did not start', stage='start', detail=str(error)) from error
+        except OSError as error:
+            raise ApplyConfigError('Cannot prepare temporary Xray probe', stage='start',
+                                   detail=str(error)) from error
+        finally:
+            with process.defer_cancellation():
+                resources.close()

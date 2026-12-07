@@ -58,6 +58,16 @@ def rule_values(rule: dict[str, Any], key: str) -> list[Any]:
     return []
 
 
+def referenced_outbound_tags(config: dict) -> set[str]:
+    """Зависимости outbound и запасные маршруты балансеров."""
+    tags = {item.get("fallbackTag") for item in (config.get("routing", {}).get("balancers") or ())}
+    for outbound in config.get("outbounds", []):
+        tags.add((outbound.get("proxySettings") or {}).get("tag"))
+        sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
+        tags.add(sockopt.get("dialerProxy"))
+    return {tag for tag in tags if isinstance(tag, str)}
+
+
 def is_catchall_rule(rule: dict[str, Any], tag: str | None = None) -> bool:
     if rule.get("type") != "field":
         return False

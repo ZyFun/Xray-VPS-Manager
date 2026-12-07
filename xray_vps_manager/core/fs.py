@@ -25,6 +25,12 @@ class LineBatch:
     partial_through: int | None = None
 
 
+def set_owner_mode(path: Path, *, uid: int, gid: int, mode: int) -> None:
+    """Назначить владельца и права уже созданному приватному runtime-файлу/каталогу."""
+    os.chown(path, uid, gid)
+    os.chmod(path, mode)
+
+
 def read_line_batch(
     path: Path, *, inode: int | None, offset: int, limit: int, sealed: bool = False,
     previous_extent: tuple[int, int] | None = None,

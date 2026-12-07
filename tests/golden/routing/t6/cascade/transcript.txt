@@ -63,7 +63,7 @@ Testing outbound through Xray cascade: cascade-north
 OK https://ifconfig.me/ip -> 192.0.2.10
 OK https://icanhazip.com -> 192.0.2.10
 OK https://checkip.amazonaws.com -> 192.0.2.10
-Test finished. Original config restored.
+Test finished. Working Xray was not changed.
 stderr:
 
 $ xray-set-cascade remove west

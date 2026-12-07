@@ -176,7 +176,7 @@ class MenuXrayActionsTests(unittest.TestCase):
             box.processes.script({"/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n")})
 
             # Маршрутизация → Каскад: список, выбор backup, проба main, удаление main.
-            result = box.run_menu(("3", "1", "1", "3", "2", "5", "2", "6", "2", "0", "0", "0"))
+            result = box.run_menu(("3", "1", "1", "3", "2", "5", "y", "2", "6", "2", "0", "0", "0"))
             self.assertEqual(result.exit_code, 0, result.stderr)
             self.assertEqual(result.stderr, "")
             self.assertIn("Current catch-all route: cascade-main", result.stdout)
@@ -184,7 +184,7 @@ class MenuXrayActionsTests(unittest.TestCase):
             self.assertIn("Testing outbound through Xray cascade: cascade-main", result.stdout)
             self.assertIn("Cascade removed: main (cascade-main)", result.stdout)
             self.assertFalse(any(argv[0] == "xray-set-cascade" for argv in box.processes.calls))
-            box.assert_restarted(6)
+            box.assert_restarted(4)
 
     def test_manager_menu_reads_remaining_pipe_commands_after_exec(self) -> None:
         answers = "9\n3\n2\n9\n3\n4\n0\n0\n0\n"

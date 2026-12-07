@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 from importlib import import_module
 import inspect
 import io
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -135,6 +136,32 @@ class ProcessResult:
     stderr: str = ''
 
 
+class FakeBackground:
+    """Управляемый процесс пробы; завершение и ожидание доступны проверкам."""
+    _pids = count(1000000)
+
+    def __init__(self, returncode=None):
+        self.pid = next(self._pids)
+        self.returncode = returncode
+        self.events = []
+
+    def poll(self):
+        self.events.append('poll')
+        return self.returncode
+
+    def terminate(self):
+        self.events.append('terminate')
+        self.returncode = -15
+
+    def kill(self):
+        self.events.append('kill')
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        self.events.append(('wait', timeout))
+        return self.returncode
+
+
 class FakeProcesses:
     """Точные argv → ответ или конечная последовательность ответов; журнал всех попыток."""
     def __init__(self):
@@ -144,6 +171,9 @@ class FakeProcesses:
         self.executables = {}
         self._scripts = {}
         self._programs = {}
+        self._backgrounds = {}
+        self.children = []
+        self.listeners = {}
 
     def _reject(self, message):
         self.unexpected.append(message)
@@ -172,6 +202,23 @@ class FakeProcesses:
     def script_program(self, executable, handler):
         """Обработчик argv конкретного исполняемого файла внутри Sandbox."""
         self._programs[executable] = handler
+
+    def tcp_listener_owned_by(self, pid, host, port):
+        return self.listeners.get((host, port)) == pid
+
+    def script_background(self, executable, handler):
+        self._backgrounds[str(executable)] = handler
+
+    def start(self, args, **kwargs):
+        key = tuple(map(str, args))
+        self.calls.append(key)
+        self.requests.append((key, dict(kwargs)))
+        handler = self._backgrounds.get(key[0])
+        if handler is None:
+            self._reject('Не задан фоновый процесс: '+shlex.join(key))
+        child = handler(list(args), **kwargs)
+        self.children.append(child)
+        return child
 
     def run(self, args, *positional, **kwargs):
         if isinstance(args, (str, bytes)) or kwargs.get('shell') or positional:
