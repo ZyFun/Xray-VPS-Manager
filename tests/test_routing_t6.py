@@ -255,16 +255,14 @@ class RoutingT6Tests(TestCase):
         )}, {"cascade-north": "north", "cascade-west": "west", "cascade-south": "south"})
         self.golden("cascade-country-defaults")
 
-    def test_unknown_cascade_and_bypass_subcommands_prompt_for_links(self):
-        """Текущее поведение, баг XR-REV-035: опечатка в команде открывает сценарий add."""
+    def test_unknown_cascade_and_bypass_subcommands_show_usage(self):
+        """Исправлено в VIREI-157, XR-REV-035: опечатка печатает usage с кодом 1 вместо add."""
         original = self.path.read_bytes()
-        cascade = self.cli("cascade", "lst", stdin=InteractiveInput("\n\n"), code=1)
-        bypass = self.cli("bypass", "lst", stdin=InteractiveInput("\n"), code=1)
-        self.assertIn("Cascade country", cascade.stdout)
-        self.assertIn("Paste bypass VLESS link", bypass.stdout)
+        cascade = self.cli("cascade", "lst", code=1)
+        bypass = self.cli("bypass", "lst", code=1)
         for result in (cascade, bypass):
-            self.assertIn("Empty link", result.stderr)
-            self.assertNotIn("Usage:", result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertTrue(result.stdout.startswith("Usage:\n"))
         self.cli("cascade", "--help")
         self.cli("bypass", "--help")
         self.assertEqual(self.path.read_bytes(), original)
