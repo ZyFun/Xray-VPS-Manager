@@ -192,7 +192,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
                 if str(rule.get("outboundTag", "")).startswith("geoip-warning-"))
             box.paths.access_log.parent.mkdir(parents=True, exist_ok=True)
             with access_log(box).open("a") as log:
-                log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
+                log.write(f"2026/06/26 14:22:33 accepted tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
             return box.processes.ok("200")
         for url in ("https://ya.ru/", "https://example.org/", "https://example.com/"):
             command = (*curl(18109, url, bypass=True)[:-1], "-o", "/dev/null", "-w", "%{http_code}", url)

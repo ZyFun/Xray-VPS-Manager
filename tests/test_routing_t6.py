@@ -19,7 +19,10 @@ from xray_vps_manager.clients import routes as client_routes
 from xray_vps_manager.core import settings
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.telegram import settings as telegram_settings
+from xray_vps_manager.xray import bypass as bypass_config
+from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray.invariants import validate
 
 
@@ -184,9 +187,9 @@ class RoutingT6Tests(TestCase):
     def add_cascade(self, name, link=CASCADE_LINK, *options):
         return self.cli("cascade", "add", name, *options, stdin=f"{link}\n", processes=(1, 1), backups=1)
 
-    def add_bypass(self, region="RU"):
-        return self.cli("bypass", "add", "edge", "--region", region,
-                        stdin=f"{VLESS_LINK}\n", processes=(1, 1), backups=1)
+    def add_bypass(self, region="RU", *, name="edge", link=VLESS_LINK):
+        return self.cli("bypass", "add", name, "--region", region,
+                        stdin=f"{link}\n", processes=(1, 1), backups=1)
 
     def bypass_record(self):
         with database.session() as connection:
@@ -296,9 +299,12 @@ class RoutingT6Tests(TestCase):
         return [json.loads(call[call.index("-d") + 1])
                 for call in self.processes.calls if call[-1] == TELEGRAM_URL]
 
-    def script_bypass_split(self, *, default_separator=False):
+    def script_bypass_split(self, *, default_separator=False, target_region="DE", foreign_outbound=None):
         target, explicit_foreign, default_foreign = (FIXTURES / "bypass-access.log").read_text().splitlines()
-        foreign = default_foreign if default_separator else explicit_foreign
+        target = target.replace("geoip-warning-DE]", f"geoip-warning-{target_region}]")
+        foreign, fixture_outbound = (default_foreign, "direct") if default_separator else (explicit_foreign, "cascade-north")
+        if foreign_outbound is not None:
+            foreign = foreign.replace(f" {fixture_outbound}]", f" {foreign_outbound}]")
         log = self.box.paths.access_log
         log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -361,21 +367,433 @@ class RoutingT6Tests(TestCase):
         self.assertTrue(all(message["disable_web_page_preview"] for message in messages))
         self.golden("bypass", **{"telegram.json": json.dumps(messages, ensure_ascii=False, indent=2) + "\n"})
 
-    def test_bypass_foreign_route_with_default_separator_fails(self):
-        """Текущее поведение, баг XR-REV-004: bypass test не читает маршрут с разделителем >>."""
+    def test_bypass_foreign_route_with_default_separator_passes(self):
+        """VIREI-159 исправляет XR-REV-004: T6 теперь ожидает успех для FOREIGN через `>> direct`."""
         self.add_bypass("DE")
         self.cli("bypass", "target", "edge", TARGET_URL)
         self.script_bypass_split(default_separator=True)
         original = self.path.read_bytes()
-        result = self.cli("bypass", "test", "edge", code=1, processes=(0, 0))
+        result = self.cli("bypass", "test", "edge", processes=(0, 0))
         self.assertIn("OK route TARGET", result.stdout)
-        self.assertIn("FAIL route FOREIGN https://example.com/ -> no access.log route; 200", result.stdout)
-        self.assertIn("GeoIP bypass test failed.", result.stderr)
-        self.assertIn("no access.log route", result.stdout)
+        self.assertIn("OK route FOREIGN https://example.com/ -> direct; HTTP 200", result.stdout)
+        self.assertEqual(result.stderr, "")
         self.assert_bypass_probe(original)
         self.assert_restored(original)
         self.assert_routes(("direct", "bypass-edge", "blocked", "geoip-warning-DE"))
         self.golden("bypass-default-access-separator")
+
+    def test_bypass_foreign_marker_uses_config_and_active_routes(self):
+        """159-SR-001/002: после disable исход проверки зависит от различимости обычного выхода и bypass."""
+        self.add_cascade("north", VLESS_LINK)
+        self.add_bypass("RU")
+        self.add_bypass("DE", name="de")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        geoip_warning.enable_region("DE")
+        self.assert_warning("DE", "bypass-de")
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-DE")
+        original = self.path.read_bytes()
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-DE; 200", failed.stdout,
+        )
+        self.assertIn("GeoIP bypass test failed.", failed.stderr)
+
+        # Каскад использует ту же ссылку, поэтому настройки маркера не изменились.
+        self.cli("bypass", "disable", "de", processes=(1, 0))
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assert_warning("DE", "cascade-north")
+        passed = self.cli("bypass", "test", "edge")
+        self.assertIn("OK route TARGET", passed.stdout)
+        self.assertIn("OK route FOREIGN https://example.com/ -> geoip-warning-DE; HTTP 200", passed.stdout)
+        self.assertEqual(passed.stderr, "")
+
+        # При другом catch-all настройки маркера подходят и к сохранённому каскаду, и к bypass.
+        # Отключённая запись DE не хранит, из какого выхода был скопирован этот маркер.
+        config = self.box.config()
+        cascade_config.remove_managed_catchall_routes(config)
+        cascade_config.append_catchall_route(config, "direct")
+        config["outbounds"].append(bypass_config.clone_outbound_with_tag(
+            bypass_config.bypass_outbound(config, "bypass-de"), "bypass-legacy",
+        ))
+        self.path.write_text(json.dumps(config))
+        self.assert_warning("DE", "cascade-north")
+        ambiguous = self.cli("bypass", "test", "edge", code=1)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unverified GeoIP warning route: geoip-warning-DE; 200",
+            ambiguous.stdout,
+        )
+
+        # Если настройки прежнего обычного выхода отличаются от всех bypass, копия различима.
+        cascade = bypass_config.outbound_by_tag(config, "cascade-north")
+        cascade["settings"]["vnext"][0]["address"] = "ordinary.example"
+        bypass_config.ensure_geoip_warning_outbound(config, "DE", cascade)
+        self.path.write_text(json.dumps(config))
+        passed = self.cli("bypass", "test", "edge")
+        self.assertIn("OK route FOREIGN https://example.com/ -> geoip-warning-DE; HTTP 200", passed.stdout)
+        self.assertEqual(passed.stderr, "")
+
+    def test_bypass_foreign_marker_fails_before_and_after_restoring_sqlite_route(self):
+        """159-R01: сохранение цели старого bypass не меняет фактический маршрут."""
+        self.add_bypass("RU")
+        self.add_bypass("US", name="us")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        config = self.box.config()
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
+        self.path.write_text(json.dumps(config))
+        self.assert_warning("US", "bypass-us")
+        with database.write_session() as connection:
+            self.assertTrue(bypass_db.delete_route(connection, "bypass-us"))
+        original = self.path.read_bytes()
+        self.script_bypass_split(default_separator=True, target_region="RU", foreign_outbound="geoip-warning-US")
+
+        for metadata_restored in (False, True):
+            with self.subTest(metadata_restored=metadata_restored):
+                if metadata_restored:
+                    self.cli("bypass", "target", "us", FOREIGN_URL, "--region", "US")
+                    with database.session() as connection:
+                        record = bypass_db.get_route(connection, "bypass-us")
+                    self.assertEqual(record["regionCode"], "US")
+                    self.assertEqual(record["testTarget"], FOREIGN_URL)
+                    self.assertFalse(record["enabled"])
+                    self.assert_restored(original)
+                original_routes = self.box.db_rows("bypass_routes")
+
+                failed = self.cli("bypass", "test", "edge", code=1)
+
+                self.assertIn("OK route TARGET", failed.stdout)
+                self.assertIn(
+                    "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-US; 200",
+                    failed.stdout,
+                )
+                self.assertIn("GeoIP bypass test failed.", failed.stderr)
+                self.assert_restored(original)
+                self.assertEqual(self.box.db_rows("bypass_routes"), original_routes)
+
+    def test_bypass_foreign_marker_still_fails_after_adding_same_bypass_for_new_region(self):
+        """159-R03: прежний маркер всё ещё использует bypass, заявленный для другого региона."""
+        self.add_bypass("US")
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.assertEqual(self.bypass_record()["regionCode"], "RU")
+        self.assert_warning("US", "bypass-edge")
+        self.assert_warning("RU", "bypass-edge")
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-US; 200", failed.stdout,
+        )
+        self.assertIn("GeoIP bypass test failed.", failed.stderr)
+        self.assert_restored(original)
+
+    def test_bypass_foreign_marker_matching_inactive_cascade_still_uses_bypass(self):
+        """159-R04: сохранённая копия той же ссылки не меняет назначение маркера US."""
+        self.add_cascade("north", VLESS_LINK)
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.add_bypass("US")
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.assert_warning("US", "cascade-north")
+        self.assert_warning("US", "bypass-edge")
+        config = self.box.config()
+        self.assertFalse(cascade_config.current_catchall_tag(config))
+        self.assertEqual(cascade_config.default_outbound(config)["tag"], "direct")
+        self.assertFalse(self.box.env().get(WARNING_CODE))
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-US; 200", failed.stdout,
+        )
+        self.assert_restored(original)
+
+    def test_standalone_foreign_warning_is_ambiguous_after_moving_its_bypass(self):
+        """159-R04: после двух add прежняя копия bypass совпадает с отключённым каскадом."""
+        self.add_cascade("north", VLESS_LINK)
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("US")
+        self.assert_warning("US", "direct")
+
+        self.add_bypass("US")
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.assertEqual(self.box.env()[WARNING_CODE], "US")
+        self.assert_warning("US", "bypass-edge")
+        self.assert_warning("US", "cascade-north")
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unverified GeoIP warning route: geoip-warning-US; 200",
+            failed.stdout,
+        )
+        self.assert_restored(original)
+
+    def test_standalone_foreign_warning_keeps_previous_custom_egress(self):
+        """159-R04: самостоятельное предупреждение сохранило прежний пользовательский выход."""
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        config = self.box.config()
+        config["outbounds"].append({
+            "tag": "office-egress", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"},
+        })
+        cascade_config.append_catchall_route(config, "office-egress")
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("US")
+        self.assertEqual(self.box.env()[WARNING_CODE], "US")
+        self.assert_warning("US", "office-egress")
+
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if not cascade_config.is_catchall_rule(rule, "office-egress")
+        ]
+        cascade_config.append_catchall_route(config, "direct")
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        passed = self.cli("bypass", "test", "edge")
+
+        self.assertIn("OK route TARGET", passed.stdout)
+        self.assertIn("OK route FOREIGN https://example.com/ -> geoip-warning-US; HTTP 200", passed.stdout)
+        self.assert_restored(original)
+
+    def test_imported_foreign_warning_uses_outbound_selected_by_domain(self):
+        """159-R05–R07: доменное правило может выбрать bypass, цепочку freedom или неподтверждённый выход."""
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        config = self.box.config()
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.bypass_outbound(config, "bypass-edge"))
+        config["routing"]["rules"].append({
+            "type": "field", "domain": ["full:example.com"], "outboundTag": "geoip-warning-US",
+        })
+        self.path.write_text(json.dumps(config))
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+        original = self.path.read_bytes()
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unexpected bypass route: geoip-warning-US; 200", failed.stdout,
+        )
+        self.assert_restored(original)
+
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-US")
+        marker["settings"]["vnext"][0]["address"] = "unknown.example"
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+
+        unverified = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unverified GeoIP warning route: geoip-warning-US; 200",
+            unverified.stdout,
+        )
+        self.assert_restored(original)
+
+        config["outbounds"].extend([
+            {"tag": "office", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
+            {"tag": "office-relay", "protocol": "freedom", "proxySettings": {"tag": "office"}},
+            {"tag": "regional-relay", "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": "bypass-edge"}}},
+        ])
+        for options, expected in (
+            ({"settings": {"domainStrategy": "UseIPv4"}}, ""),
+            ({"settings": {"redirect": "EXAMPLE.COM.:0"}}, ""),
+            ({"settings": {"redirect": "192.0.2.1:443"}}, "unverified GeoIP warning route"),
+            ({"streamSettings": {"sockopt": {"dialerProxy": "direct"}}}, ""),
+            ({"streamSettings": {"sockopt": {"dialerProxy": "office-relay"}}}, ""),
+            ({"proxySettings": {"tag": "bypass-edge"}}, "unexpected bypass route"),
+            ({"streamSettings": {"sockopt": {"dialerProxy": "bypass-edge"}}}, "unexpected bypass route"),
+            ({"proxySettings": {"tag": "regional-relay"}}, "unexpected bypass route"),
+        ):
+            with self.subTest(freedom=options):
+                marker.clear()
+                marker.update({"tag": "geoip-warning-US", "protocol": "freedom", **options})
+                self.path.write_text(json.dumps(config))
+                original = self.path.read_bytes()
+
+                result = self.cli("bypass", "test", "edge", code=1 if expected else 0)
+
+                if expected:
+                    self.assertIn(
+                        f"FAIL route FOREIGN {FOREIGN_URL} -> {expected}: geoip-warning-US; 200", result.stdout,
+                    )
+                else:
+                    self.assertIn(f"OK route FOREIGN {FOREIGN_URL} -> geoip-warning-US; HTTP 200", result.stdout)
+                self.assert_restored(original)
+
+    def test_foreign_direct_accepts_null_freedom_settings(self):
+        """159-SR-005: настройки freedom и его redirect допускают JSON null для обычного >> direct."""
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.script_bypass_split(default_separator=True, target_region="RU")
+        config = self.box.config()
+        direct = bypass_config.outbound_by_tag(config, "direct")
+        for settings in (None, {"redirect": None}):
+            with self.subTest(settings=settings):
+                direct["settings"] = settings
+                self.path.write_text(json.dumps(config))
+                original = self.path.read_bytes()
+
+                result = self.cli("bypass", "test", "edge")
+
+                self.assertIn(f"OK route FOREIGN {FOREIGN_URL} -> direct; HTTP 200", result.stdout)
+                self.assert_restored(original)
+
+    def test_foreign_marker_checks_redirect_in_intermediate_outbound(self):
+        """159-QA-003: обычный выход после redirect не подтверждает маршрут к исходной цели FOREIGN."""
+        self.add_bypass("RU")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        config = self.box.config()
+        marker_tag = "geoip-warning-US"
+        relay = {"tag": "office-relay", "protocol": "freedom"}
+        marker = {"tag": marker_tag, "protocol": "freedom", "proxySettings": {"tag": "office-relay"}}
+        config["outbounds"].extend([relay, marker])
+        rule = {"type": "field", "domain": ["full:example.com"]}
+        config["routing"]["rules"].insert(1, rule)
+        for tag, first, second, next_tag, problem in (
+            (marker_tag, "", "", "direct", ""),
+            (marker_tag, "", "192.0.2.1:443", "direct", "unverified GeoIP warning route"),
+            (marker_tag, "", "192.0.2.1:443", "bypass-edge", "unexpected bypass route"),
+            (marker_tag, "192.0.2.1:8443", "example.com:443", "direct", ""),
+            ("office-relay", "", "example.com:443", "direct", ""),
+            ("office-relay", "", "example.net:443", "direct", "unverified outbound route"),
+            ("office-relay", "", "example.com:8443", "direct", "unverified outbound route"),
+        ):
+            with self.subTest(tag=tag, first=first, second=second, next_tag=next_tag):
+                rule["outboundTag"] = tag
+                marker["settings"] = {"redirect": first}
+                relay["settings"] = {"redirect": second}
+                relay["streamSettings"] = {"sockopt": {"dialerProxy": next_tag}}
+                self.path.write_text(json.dumps(config))
+                original = self.path.read_bytes()
+                self.script_bypass_split(target_region="RU", foreign_outbound=tag)
+
+                result = self.cli("bypass", "test", "edge", code=1 if problem else 0)
+
+                self.assertIn("OK route TARGET", result.stdout)
+                if problem:
+                    self.assertIn(f"FAIL route FOREIGN {FOREIGN_URL} -> {problem}: {tag}; 200", result.stdout)
+                else:
+                    self.assertIn(f"OK route FOREIGN {FOREIGN_URL} -> {tag}; HTTP 200", result.stdout)
+                self.assert_restored(original)
+
+    def test_foreign_route_checks_outbound_selected_by_domain(self):
+        """159-SR-004: явный relay ведёт в обычный или управляемый выход при любом исходном теге."""
+        self.add_bypass("RU")
+        self.add_bypass("US", name="us")
+        self.add_bypass("DE", name="old", link=CASCADE_LINK)
+        self.cli("bypass", "disable", "old", processes=(1, 1), backups=1)
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        config = self.box.config()
+        # Прямо выбранный office-upstream имеет те же настройки, что и отключённый bypass.
+        old = bypass_config.bypass_outbound(config, "bypass-old")
+        old["streamSettings"]["sockopt"] = {"dialerProxy": "direct"}
+        config["outbounds"].extend([
+            bypass_config.clone_outbound_with_tag(old, "office-upstream"),
+            {"tag": "office-relay", "protocol": "freedom", "proxySettings": {"tag": "direct"}},
+            {"tag": "regional-relay", "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": "bypass-edge"}}},
+            {"tag": "marker-relay", "protocol": "freedom", "proxySettings": {"tag": "geoip-warning-US"}},
+            {"tag": "geoip-warning-CA", "protocol": "freedom", "proxySettings": {"tag": "office-upstream"}},
+        ])
+        domain_rule = {"type": "field", "domain": ["full:example.com"]}
+        config["routing"]["rules"].insert(1, domain_rule)
+        for tag, ok in (
+            ("office-relay", True), ("regional-relay", False), ("marker-relay", False),
+            ("office-upstream", True), ("geoip-warning-CA", True),
+        ):
+            with self.subTest(tag=tag):
+                domain_rule["outboundTag"] = tag
+                self.path.write_text(json.dumps(config))
+                original = self.path.read_bytes()
+                self.script_bypass_split(target_region="RU", foreign_outbound=tag)
+
+                result = self.cli("bypass", "test", "edge", code=0 if ok else 1)
+
+                self.assertIn("OK route TARGET", result.stdout)
+                if ok:
+                    self.assertIn(f"OK route FOREIGN {FOREIGN_URL} -> {tag}; HTTP 200", result.stdout)
+                else:
+                    self.assertIn(f"FAIL route FOREIGN {FOREIGN_URL} -> unexpected bypass route: {tag}; 200", result.stdout)
+                self.assert_restored(original)
+
+    def test_bypass_foreign_marker_remains_unverified_after_changing_both_region_and_link(self):
+        self.add_bypass("US")
+        self.assert_warning("US", "bypass-edge")
+        old_marker = bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-US")
+
+        self.add_bypass("RU", link=CASCADE_LINK)
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.assert_warning("RU", "bypass-edge")
+        config = self.box.config()
+        self.assertEqual(bypass_config.outbound_by_tag(config, "geoip-warning-US"), old_marker)
+        with database.session() as connection:
+            self.assertIsNone(bypass_db.active_route_for_region(connection, "US"))
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unverified GeoIP warning route: geoip-warning-US; 200",
+            failed.stdout,
+        )
+        self.assertIn("GeoIP bypass test failed.", failed.stderr)
+        self.assert_restored(original)
+
+        config["outbounds"].append(bypass_config.clone_outbound_with_tag(old_marker, "custom-egress"))
+        cascade_config.append_catchall_route(config, "custom-egress")
+        self.path.write_text(json.dumps(config))
+        self.assert_warning("US", "custom-egress")
+
+        passed = self.cli("bypass", "test", "edge")
+
+        self.assertIn("OK route FOREIGN https://example.com/ -> geoip-warning-US; HTTP 200", passed.stdout)
+        self.assertEqual(passed.stderr, "")
+
+    def test_bypass_foreign_marker_with_enabled_route_drift_requires_matching_outbound(self):
+        self.add_bypass("RU")
+        self.add_bypass("US", name="us", link=CASCADE_LINK)
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.assert_warning("US", "bypass-us")
+        config = self.box.config()
+        source = bypass_config.bypass_outbound(config, "bypass-us")
+        source["settings"]["vnext"][0]["address"] = "updated.example.com"
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
+
+        failed = self.cli("bypass", "test", "edge", code=1)
+
+        self.assertIn("OK route TARGET", failed.stdout)
+        self.assertIn(
+            "FAIL route FOREIGN https://example.com/ -> unverified GeoIP warning route: geoip-warning-US; 200",
+            failed.stdout,
+        )
+        self.assertIn("GeoIP bypass test failed.", failed.stderr)
+        self.assert_restored(original)
+
+        bypass_config.ensure_geoip_warning_outbound(config, "US", cascade_config.default_outbound(config))
+        self.path.write_text(json.dumps(config))
+        self.assert_warning("US", "direct")
+
+        passed = self.cli("bypass", "test", "edge")
+
+        self.assertIn("OK route FOREIGN https://example.com/ -> geoip-warning-US; HTTP 200", passed.stdout)
+        self.assertEqual(passed.stderr, "")
 
     def test_bypass_changes_preserve_independent_warning_for_same_region(self):
         """VIREI-155 исправляет XR-REV-009: disable/remove/region сохраняют warning прежнего региона на catch-all."""

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+from enum import Enum, auto
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
 import re
 from typing import Any, Iterable
@@ -466,3 +468,174 @@ def bypass_event_risk(
     if configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
         return f"xray-bypass:{region}"
     return ""
+
+
+class ForeignRoute(Enum):
+    """Результат сопоставления наблюдаемого маршрута FOREIGN с настройками Xray."""
+
+    ORDINARY = auto()
+    BYPASS = auto()
+    MISSING = auto()
+    UNVERIFIED_WARNING = auto()
+    UNVERIFIED_OUTBOUND = auto()
+
+
+def _route_host(host: str) -> str | IPv4Address | IPv6Address:
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return host.removesuffix(".").lower()
+    if isinstance(address, IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def matches_access_log_destination(target: str, host: str, port: int) -> bool:
+    network, _, endpoint = target.partition(":")
+    logged_host, _, logged_port = endpoint.rpartition(":")
+    if network.lower() != "tcp" or logged_port != str(port):
+        return False
+    if ":" in logged_host and logged_host.startswith("[") and logged_host.endswith("]"):
+        logged_host = logged_host[1:-1]
+    return _route_host(logged_host) == _route_host(host)
+
+
+def _redirect_destination(destination: tuple[str, int], settings: object) -> tuple[str, int] | None:
+    """Применить freedom.redirect к текущему назначению; None означает некорректный override."""
+    if settings is None:
+        return destination
+    if not isinstance(settings, dict):
+        return None
+    redirect = settings.get("redirect")
+    if redirect is None or redirect == "":
+        return destination
+    if not isinstance(redirect, str):
+        return None
+    match = re.fullmatch(r"(?:\[([^\[\]]*)\]|([^:\[\]]*)):([0-9]+)", redirect)
+    if not match:
+        return None
+    host = match[1] or match[2] or ""
+    digits = match[3].lstrip("0") or "0"
+    if len(digits) > 5:
+        return None
+    port = int(digits)
+    if port > 65535:
+        return None
+    if host:
+        host = host.strip()
+        if not host:
+            return None
+        address = _route_host(host)
+        if not isinstance(address, str) and address.is_unspecified:
+            host = ""
+    return host or destination[0], port or destination[1]
+
+
+def _matches_ordinary_outbound(candidate: dict | None, warning: dict) -> bool:
+    tag = (candidate or {}).get("tag")
+    return (
+        not is_bypass_tag(tag)
+        and not is_geoip_warning_tag(tag)
+        and outbounds_equivalent(candidate, warning)
+    )
+
+
+def _marker_region(tag: str) -> str:
+    try:
+        region = region_from_geoip_warning_tag(tag)
+    except ValueError:
+        return ""
+    return region if region and tag == geoip_warning_tag(region) else ""
+
+
+def _foreign_outbound_path(config: dict, tag: str) -> tuple[list[dict], bool]:
+    """Проследить явные ссылки freedom до выхода запроса. Ссылки VLESS относятся к его upstream."""
+    path = []
+    seen = set()
+    while tag not in seen:
+        node = outbound_by_tag(config, tag)
+        if not node:
+            break
+        path.append(node)
+        seen.add(tag)
+        if node.get("protocol") != "freedom":
+            return path, True
+        proxies = cascade_config.referenced_outbound_tags({"outbounds": [node]}) - {""}
+        if not proxies:
+            return path, True
+        if len(proxies) != 1:
+            break
+        tag = proxies.pop()
+    return path, False
+
+
+def _copied_warning_uses_bypass(
+    config: dict, routes: dict[str, dict], warning: dict, region: str, warning_region: str,
+) -> bool | None:
+    """Определить назначение копии по её настройкам. None означает неподтверждённый источник."""
+    # Канонический поиск catch-all заполняет defaults в routing; диагностика читает снимок.
+    routing = dict(config.get("routing", {}))
+    catchall_tag = cascade_config.current_catchall_tag({"routing": routing})
+    current = (
+        outbound_by_tag(config, catchall_tag)
+        if catchall_tag else cascade_config.default_outbound(config)
+    )
+    if _matches_ordinary_outbound(current, warning):
+        return False
+    matched_bypass = matching_bypass_outbound_for_warning(config, warning)
+    standalone = (
+        region == warning_region
+        and not enabled_route_for_region(routes, region)
+        and any(
+            is_geoip_warning_rule_for_region(rule, region)
+            for rule in routing.get("rules", [])
+        )
+    )
+    if standalone and any(_matches_ordinary_outbound(item, warning) for item in config.get("outbounds", [])):
+        # При общем endpoint сохранённые выходы не позволяют определить источник копии.
+        return None if matched_bypass else False
+    return True if matched_bypass else None
+
+
+def classify_foreign_route(
+    config: dict, routes: dict[str, dict], outbound: str, expected_marker: str, warning_region: str,
+    destination: tuple[str, int],
+) -> ForeignRoute:
+    """Определить исход FOREIGN по тегу журнала, снимку маршрутов и исходному назначению запроса."""
+    if not outbound:
+        return ForeignRoute.MISSING
+    if outbound == expected_marker or is_bypass_tag(outbound):
+        return ForeignRoute.BYPASS
+    path, complete = _foreign_outbound_path(config, outbound)
+    is_marker = bool(_marker_region(outbound))
+    if not path and not is_marker:
+        # Нет описания прямо зафиксированного обычного тега и явных указаний на bypass.
+        return ForeignRoute.ORDINARY
+    unverified = not complete
+    effective: tuple[str, int] | None = destination
+    for node in path:
+        tag = node["tag"]
+        if tag == expected_marker or is_bypass_tag(tag):
+            return ForeignRoute.BYPASS
+        freedom = node.get("protocol") == "freedom"
+        if freedom and effective is not None:
+            effective = _redirect_destination(effective, node.get("settings"))
+        node_region = _marker_region(tag)
+        if not node_region:
+            continue
+        if configured_bypass_for_warning(config, node_region, enabled_routes=routes):
+            return ForeignRoute.BYPASS
+        if freedom:
+            # Назначение freedom и явный следующий outbound известны из самого пути.
+            continue
+        uses_bypass = _copied_warning_uses_bypass(config, routes, node, node_region, warning_region)
+        if uses_bypass:
+            return ForeignRoute.BYPASS
+        if uses_bypass is None:
+            unverified = True
+    if (
+        unverified or effective is None
+        or effective[1] != destination[1] or _route_host(effective[0]) != _route_host(destination[0])
+    ):
+        return ForeignRoute.UNVERIFIED_WARNING if is_marker else ForeignRoute.UNVERIFIED_OUTBOUND
+    return ForeignRoute.ORDINARY
