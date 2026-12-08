@@ -35,7 +35,7 @@ from xray_vps_manager.routing import bypass
 from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
-MENU_UPDATED = "2026-12-06 13:34 UTC"
+MENU_UPDATED = "2026-12-08 09:31 UTC"
 
 
 class RestartMenu(Exception):
@@ -186,6 +186,7 @@ def cascade_menu_actions():
         ("5", "Проверить выбранный каскад"),
         ("6", "Удалить каскад"),
         ("7", "Отключить каскадный маршрут"),
+        ("8", "Изменить страну каскада"),
         ("0", "Назад"),
     ]
 
@@ -377,7 +378,7 @@ def warp_menu_actions():
         ("5", "Отключить WARP"),
         ("6", "Проверить WARP"),
         ("7", "Удалить WARP из config.json"),
-        ("8", "Проверить, что WARP отключен"),
+        ("8", "Проверить отключение WARP в конфигурации"),
         ("0", "Назад"),
     ]
 
@@ -703,15 +704,25 @@ def reality_menu_handlers():
     }
 
 
+def confirm_route_probe(action):
+    print("Проверка запустит отдельный временный Xray и отправит сетевые запросы через выбранный маршрут.")
+    print("Рабочий Xray и его настройки не изменяются.")
+    if confirm("Запустить проверку?"):
+        action()
+    else:
+        print("Действие отменено.")
+
+
 def cascade_menu_handlers():
     return {
         "1": ("Показать каскады", lambda: set_cascade.run_menu_action(set_cascade.cmd_status)),
         "2": ("Добавить/заменить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_add, [])),
         "3": ("Выбрать активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_use, [])),
-        "4": ("Проверить активный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [])),
-        "5": ("Проверить выбранный каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [], choose=True)),
+        "4": ("Проверить активный каскад", lambda: confirm_route_probe(lambda: set_cascade.run_menu_action(set_cascade.cmd_test, []))),
+        "5": ("Проверить выбранный каскад", lambda: confirm_route_probe(lambda: set_cascade.run_menu_action(set_cascade.cmd_test, [], choose=True))),
         "6": ("Удалить каскад", lambda: set_cascade.run_menu_action(set_cascade.cmd_remove, [])),
         "7": ("Отключить каскадный маршрут", lambda: set_cascade.run_menu_action(set_cascade.cmd_disable)),
+        "8": ("Изменить страну каскада", lambda: set_cascade.run_menu_action(set_cascade.cmd_country, [], choose=True)),
     }
 
 
@@ -722,9 +733,9 @@ def warp_menu_handlers():
         "3": ("Пересоздать WARP профиль", lambda: menu_xray_actions.recreate_warp_profile(confirm)),
         "4": ("Включить WARP для Xray", lambda: warp.run_menu_action(warp.cmd_enable)),
         "5": ("Отключить WARP", lambda: warp.run_menu_action(warp.cmd_disable)),
-        "6": ("Проверить WARP", lambda: warp.run_menu_action(warp.cmd_test)),
+        "6": ("Проверить WARP", lambda: confirm_route_probe(lambda: warp.run_menu_action(warp.cmd_test))),
         "7": ("Удалить WARP из config.json", lambda: warp.run_menu_action(warp.cmd_remove)),
-        "8": ("Проверить, что WARP отключен", lambda: warp.run_menu_action(warp.cmd_verify_disabled)),
+        "8": ("Проверить отключение WARP в конфигурации", lambda: confirm_route_probe(lambda: warp.run_menu_action(warp.cmd_verify_disabled))),
     }
 
 
@@ -779,7 +790,7 @@ def geoip_bypass_menu_handlers():
         "4": ("Изменить тестовую цель", lambda: run_bypass_menu_action(set_bypass.cmd_target, [])),
         "5": ("Включить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_enable, [])),
         "6": ("Отключить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_disable, [])),
-        "7": ("Проверить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_test, [])),
+        "7": ("Проверить bypass", lambda: confirm_route_probe(lambda: run_bypass_menu_action(set_bypass.cmd_test, []))),
         "8": ("Удалить bypass", lambda: run_bypass_menu_action(set_bypass.cmd_remove, [])),
     }
 

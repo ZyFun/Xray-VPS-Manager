@@ -33,7 +33,7 @@ from xray_vps_manager.traffic import history as traffic_history
 from xray_vps_manager.xray import blocklist as xray_blocklist
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.config import xhttp_request_target
+from xray_vps_manager.xray.config import json_field, json_string_field, xhttp_request_target
 from xray_vps_manager.caddy import model as caddy_model
 from xray_vps_manager.caddy import service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
@@ -939,6 +939,15 @@ def check_torrent_policy(diag):
     return "BitTorrent traffic is allowed by current settings"
 
 
+def _has_vless_endpoint(outbound):
+    settings = json_field(outbound, "settings")
+    server = settings
+    if json_field(settings, "address") is None:
+        vnext = json_field(settings, "vnext")
+        server = vnext[0] if isinstance(vnext, list) and vnext else None
+    return bool(json_field(server, "address") and json_field(server, "port"))
+
+
 def check_cascade_config(diag):
     config = diag.context["config"]
     outbounds = cascade_config.cascade_outbounds(config)
@@ -949,8 +958,7 @@ def check_cascade_config(diag):
         tag = outbound.get("tag") or "cascade-unknown"
         if outbound.get("protocol") != "vless":
             raise RuntimeError(f"{tag} must use protocol=vless")
-        vnext = outbound.get("settings", {}).get("vnext", [])
-        if not vnext or not vnext[0].get("address") or not vnext[0].get("port"):
+        if not _has_vless_endpoint(outbound):
             raise RuntimeError(f"{tag} has incomplete vnext settings")
     active = cascade_config.active_cascade_tag(config)
     catchall = cascade_config.current_catchall_tag(config)
@@ -961,25 +969,13 @@ def check_cascade_config(diag):
     return f"Cascade config is present but not active; configured: {len(outbounds)}"
 
 
-def is_catchall_rule(rule, tag):
-    if rule.get("type") != "field" or rule.get("outboundTag") != tag:
-        return False
-    if rule.get("network") != "tcp,udp":
-        return False
-    for key in ("domain", "ip", "protocol", "inboundTag", "port", "source", "sourcePort", "attrs"):
-        if key in rule:
-            return False
-    return True
-
-
 def check_warp_config(diag):
     config = diag.context["config"]
     outbound = next((item for item in config.get("outbounds", []) if item.get("tag") == WARP_OUTBOUND_TAG), None)
-    route = any(is_catchall_rule(rule, WARP_OUTBOUND_TAG) for rule in routing_rules(config))
-    if not outbound and not route:
-        return "WARP outbound is not configured"
     if not outbound:
-        raise RuntimeError("WARP route is enabled, but warp-out outbound is missing")
+        if any(rule.get("outboundTag") == WARP_OUTBOUND_TAG for rule in routing_rules(config)):
+            raise RuntimeError("WARP rule points to missing outbound: warp-out")
+        return "WARP outbound is not configured"
     if outbound.get("protocol") != "wireguard":
         raise RuntimeError("warp-out must use protocol=wireguard")
     settings = outbound.get("settings", {})
@@ -988,7 +984,7 @@ def check_warp_config(diag):
     peer = settings.get("peers", [{}])[0]
     if not peer.get("endpoint") or not peer.get("publicKey"):
         raise RuntimeError("warp-out peer must include endpoint and publicKey")
-    if route:
+    if cascade_config.effective_catchall_tag(config) == WARP_OUTBOUND_TAG:
         return "WARP config is present and enabled as catch-all"
     return "WARP config is present but disabled"
 
@@ -997,36 +993,64 @@ def is_geoip_warning_tag(tag):
     return str(tag or "").startswith(GEOIP_WARNING_PREFIX)
 
 
+def _bypass_routes_snapshot(diag):
+    if "bypass_routes" not in diag.context:
+        connection = sqlite_connection()
+        try:
+            diag.context["bypass_routes"] = sqlite_bypass.list_routes(connection)
+        finally:
+            connection.close()
+    return diag.context["bypass_routes"]
+
+
+def _has_active_bypass_marker(diag, region):
+    routes = _bypass_routes_snapshot(diag)
+    owner = bypass_config.enabled_route_for_region(routes, region)
+    return owner is not None and bypass_config.target_warning_matches_bypass(
+        diag.context["config"], routes, owner["tag"], region, "",
+    )
+
+
 def check_geoip_warning_routing(diag):
     config = diag.context["config"]
     env = diag.context.get("server_env", {})
     old_code = (env.get("ACTIVITY_GEOIP_WARNING_CODE") or "").strip()
     code = (env.get("ACTIVITY_XRAY_GEOIP_WARNING_CODE") or "").strip().upper()
-    outbounds = config.get("outbounds", [])
-    outbound_tags = {item.get("tag") for item in outbounds if is_geoip_warning_tag(item.get("tag"))}
-    rules = [rule for rule in routing_rules(config) if is_geoip_warning_tag(rule.get("outboundTag"))]
+    outbound_tags = {
+        tag for item in json_field(config, "outbounds") or ()
+        if is_geoip_warning_tag(tag := json_string_field(item, "tag"))
+    }
+    rules = bypass_config.effective_routing_field(config, "rules") or []
+    rule_tags = {
+        tag for rule in rules if is_geoip_warning_tag(tag := json_string_field(rule, "outboundTag"))
+    }
 
     if old_code:
         raise RuntimeError("old ACTIVITY_GEOIP_WARNING_CODE is still present in server.env")
-    if not code and not outbound_tags and not rules:
+    if not code and not outbound_tags and not rule_tags:
         return "GeoIP routing warnings are disabled"
-    strategy = config.get("routing", {}).get("domainStrategy", "")
+    expected_tag = f"{GEOIP_WARNING_PREFIX}{code}"
+    if code and (expected_tag not in outbound_tags or not any(
+        bypass_config.is_geoip_warning_rule_for_region(rule, code) for rule in rules
+    )):
+        raise RuntimeError(
+            f"ACTIVITY_XRAY_GEOIP_WARNING_CODE={code}, но маршрут/outbound отсутствует — включите GeoIP routing заново"
+        )
+    strategy = bypass_config.effective_routing_field(config, "domainStrategy", "")
     if strategy != "IPOnDemand":
         raise RuntimeError(f"GeoIP warning routing requires routing.domainStrategy=IPOnDemand, got {strategy or 'empty'}")
     if not code:
         bypass_regions = []
-        for tag in sorted(outbound_tags | {rule.get("outboundTag") for rule in rules}):
+        for tag in sorted(outbound_tags | rule_tags):
             try:
                 region = bypass_config.region_from_geoip_warning_tag(tag)
             except ValueError:
                 continue
-            if not bypass_config.configured_bypass_for_warning(config, region):
+            if not _has_active_bypass_marker(diag, region):
                 raise RuntimeError("geoip-warning route/outbound exists, but ACTIVITY_XRAY_GEOIP_WARNING_CODE is empty")
             bypass_regions.append(region)
         return "GeoIP routing warnings disabled; bypass marker route(s): " + ", ".join(sorted(set(bypass_regions)))
 
-    expected_tag = f"{GEOIP_WARNING_PREFIX}{code}"
-    expected_ip = f"geoip:{code.lower()}"
     extra_tags = []
     for tag in sorted(outbound_tags):
         if tag == expected_tag:
@@ -1036,45 +1060,33 @@ def check_geoip_warning_routing(diag):
         except ValueError:
             extra_tags.append(tag)
             continue
-        if not bypass_config.configured_bypass_for_warning(config, region):
+        if not _has_active_bypass_marker(diag, region):
             extra_tags.append(tag)
     if extra_tags:
         raise RuntimeError("unexpected GeoIP warning outbound(s): " + ", ".join(extra_tags))
-    if expected_tag not in outbound_tags:
-        raise RuntimeError(f"missing GeoIP warning outbound: {expected_tag}")
-
-    matching_rules = [
-        rule
-        for rule in rules
-        if rule.get("outboundTag") == expected_tag and expected_ip in rule_values(rule, "ip")
-    ]
-    if not matching_rules:
-        raise RuntimeError(f"missing routing rule {expected_ip} -> {expected_tag}")
     return f"GeoIP routing warnings enabled for {code}"
 
 
 def check_bypass_config(diag):
     config = diag.context["config"]
-    connection = sqlite_connection()
-    try:
-        routes = sqlite_bypass.list_routes(connection)
-        enabled_routes = sqlite_bypass.list_enabled_routes(connection)
-    finally:
-        connection.close()
-    diag.context["bypass_routes"] = routes
+    routes = _bypass_routes_snapshot(diag)
+    enabled_routes = {tag: record for tag, record in routes.items() if record["enabled"]}
 
     issues = []
-    outbounds = bypass_config.bypass_outbounds(config)
-    for outbound in outbounds:
-        tag = outbound.get("tag") or "bypass-unknown"
-        if outbound.get("protocol") != "vless":
+    rules = bypass_config.effective_routing_field(config, "rules") or []
+    outbounds = {
+        tag: outbound for outbound in json_field(config, "outbounds") or ()
+        if bypass_config.is_bypass_tag(tag := json_string_field(outbound, "tag"))
+    }
+    for tag, outbound in outbounds.items():
+        if json_string_field(outbound, "protocol").lower() != "vless":
             issues.append(f"{tag} must use protocol=vless")
             continue
-        vnext = outbound.get("settings", {}).get("vnext", [])
-        if not vnext or not vnext[0].get("address") or not vnext[0].get("port"):
+        if not _has_vless_endpoint(outbound):
             issues.append(f"{tag} has incomplete vnext settings")
 
     enabled_by_region = {}
+    target_index = bypass_config.RoutingTargetIndex(config) if enabled_routes else None
     for tag, record in enabled_routes.items():
         try:
             region = bypass_config.normalize_region_code(str(record.get("regionCode") or ""))
@@ -1082,38 +1094,38 @@ def check_bypass_config(diag):
             issues.append(f"{tag}: invalid SQLite bypass region: {record.get('regionCode') or '-'}")
             continue
         enabled_by_region[region] = record
-        source = bypass_config.bypass_outbound(config, tag)
+        source = outbounds.get(tag)
         if not source:
             issues.append(f"enabled bypass route has missing outbound: {tag}")
             continue
         warning_tag = bypass_config.geoip_warning_tag(region)
-        warning_outbound = bypass_config.outbound_by_tag(config, warning_tag)
+        warning_outbound = bypass_config.diagnostic_outbound_by_tag(config, warning_tag)
         if not warning_outbound:
             issues.append(f"{tag}: missing notification outbound {warning_tag}")
-        elif not bypass_config.outbounds_equivalent(warning_outbound, source):
+        elif not bypass_config.diagnostic_outbounds_equivalent(warning_outbound, source):
             issues.append(f"{tag}: {warning_tag} does not duplicate bypass outbound")
 
-        marker_indexes = [
-            index
-            for index, rule in enumerate(routing_rules(config))
-            if bypass_config.is_geoip_warning_rule_for_region(rule, region)
-        ]
-        if not marker_indexes:
+        if not any(bypass_config.is_geoip_warning_rule_for_region(rule, region) for rule in rules):
             issues.append(f"{tag}: missing routing rule geoip:{region.lower()} -> {warning_tag}")
-        direct_indexes = [
-            index
-            for index, rule in enumerate(routing_rules(config))
-            if bypass_config.is_direct_bypass_region_rule(rule, region)
-        ]
-        if direct_indexes:
-            issues.append(f"{tag}: direct geoip:{region.lower()} -> bypass-* rule competes with notification marker")
-        if marker_indexes and direct_indexes and min(direct_indexes) < min(marker_indexes):
-            issues.append(f"{tag}: direct bypass rule is ordered before {warning_tag}")
+        if conflict := bypass_config.shadowing_region_rule(config, region, index=target_index):
+            targets = bypass_config.region_shadow_targets(conflict)
+            if targets["tcp"] == targets["udp"] and len(targets["tcp"]) == 1:
+                rule = conflict["tcp"][0]
+                outbound_tag = json_string_field(rule, "outboundTag")
+                kind = "direct" if outbound_tag else "balanced"
+                target = outbound_tag or json_string_field(rule, "balancerTag")
+                issues.append(f"{tag}: {kind} geoip:{region.lower()} -> {target} rule shadows {warning_tag}")
+            else:
+                issues.append(
+                    f"{tag}: geoip:{region.lower()} rules shadow {warning_tag} "
+                    f"({bypass_config.region_shadow_summary(conflict)})"
+                )
 
     active_bypass_marker_regions = set()
     reported_marker_drifts = set()
-    for rule in routing_rules(config):
-        warning_tag = str(rule.get("outboundTag") or "")
+    standalone_region = (diag.context.get("server_env", {}).get("ACTIVITY_XRAY_GEOIP_WARNING_CODE") or "").strip().upper()
+    for rule in rules:
+        warning_tag = json_string_field(rule, "outboundTag")
         if not bypass_config.is_geoip_warning_tag(warning_tag):
             continue
         try:
@@ -1122,24 +1134,31 @@ def check_bypass_config(diag):
             continue
         if not bypass_config.is_geoip_warning_rule_for_region(rule, region):
             continue
-        warning_outbound = bypass_config.outbound_by_tag(config, warning_tag)
-        matched_bypass = bypass_config.matching_bypass_outbound_for_warning(config, warning_outbound)
-        if not matched_bypass:
+        warning_outbound = bypass_config.diagnostic_outbound_by_tag(config, warning_tag)
+        record = enabled_by_region.get(region)
+        if not record and region == standalone_region and bypass_config.warning_matches_active_ordinary_outbound(
+            config, warning_outbound,
+        ):
+            continue
+        matched_tag = next(
+            (tag for tag, source in outbounds.items() if bypass_config.diagnostic_outbounds_equivalent(source, warning_outbound)),
+            "",
+        )
+        if not matched_tag:
             continue
         active_bypass_marker_regions.add(region)
         marker_key = (warning_tag, region)
         if marker_key in reported_marker_drifts:
             continue
         reported_marker_drifts.add(marker_key)
-        matched_tag = str(matched_bypass.get("tag") or "")
-        record = enabled_by_region.get(region)
         if not record:
             issues.append(f"{warning_tag}: bypass-backed marker route has no enabled SQLite bypass_routes row")
-        elif str(record.get("tag") or "") != matched_tag:
+        elif not _has_active_bypass_marker(diag, region):
             issues.append(f"{warning_tag}: SQLite route {record.get('tag')} does not match config bypass outbound {matched_tag}")
 
-    if (enabled_routes or active_bypass_marker_regions) and config.get("routing", {}).get("domainStrategy") != "IPOnDemand":
-        issues.append("active GeoIP bypass requires routing.domainStrategy=IPOnDemand")
+    if enabled_routes or active_bypass_marker_regions:
+        if bypass_config.effective_routing_field(config, "domainStrategy") != "IPOnDemand":
+            issues.append("active GeoIP bypass requires routing.domainStrategy=IPOnDemand")
 
     if issues:
         raise RuntimeError("; ".join(issues[:8]))

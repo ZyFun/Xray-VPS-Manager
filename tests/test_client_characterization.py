@@ -369,6 +369,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("enforce-limits", "--sync")
 
     def test_routes(self):
+        """VIREI-156 / XR-REV-027: пустые страны и подписи по именам вместо Германия/США."""
         self.check(self.routes)
 
     def routes(self, box, run):

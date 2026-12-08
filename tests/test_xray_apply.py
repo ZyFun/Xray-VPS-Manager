@@ -16,7 +16,9 @@ from tests.support.sandbox import Sandbox
 from xray_vps_manager.core import clock, fs, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, ConfigInvariantError
 from xray_vps_manager.xray import apply as apply_module
+from xray_vps_manager.xray import cascade
 from xray_vps_manager.xray.apply import apply_config
+from xray_vps_manager.xray.config import ensure_api_rule_first
 from xray_vps_manager.xray.invariants import validate
 
 
@@ -29,6 +31,89 @@ SHOW = "systemctl show --property=ActiveState,SubState,NRestarts xray"
 class InvariantTests(unittest.TestCase):
     def config(self):
         return json.loads(FIXTURE.read_text())
+
+    def test_api_order_and_rule_destinations_use_effective_fields(self):
+        config = self.config()
+        api = {"type": "field", "InboundTag": ["api"], "OutboundTag": "api"}
+        allow = {"type": "field", "domain": ["domain:allowed.example"], "OutboundTag": "", "BalancerTag": "operator"}
+        block = {"type": "field", "inboundTag": ["api"], "InboundTag": ["vless-reality"],
+                 "outboundTag": "api", "OutboundTag": "blocked"}
+        config["outbounds"][1]["Tag"] = None
+        rules = [api, allow, block]
+        config["routing"] = {"Rules": list(rules), "balancers": [{"tag": "operator", "selector": ["direct"]}]}
+        self.assertFalse(ensure_api_rule_first(config))
+        self.assertEqual(config["routing"]["Rules"], rules)
+        validate(config)
+        allow["BalancerTag"] = "missing"
+        self.rejected(config)
+
+    def test_udp_api_rule_does_not_displace_the_unconditional_api_route(self):
+        config = self.config()
+        api = config["routing"]["rules"][0]
+        udp = {"type": "field", "InboundTag": ["api"], "OutboundTag": "api", "network": "udp"}
+        block = {"type": "field", "inboundTag": ["api"], "outboundTag": "blocked"}
+        config["routing"]["rules"] = [udp, block, api]
+        self.rejected(config)
+        self.assertTrue(ensure_api_rule_first(config))
+        self.assertEqual(config["routing"]["rules"], [api, udp, block])
+        validate(config)
+
+    def test_existing_restricted_api_is_preserved_only_without_unconditional_rule(self):
+        previous = self.config()
+        original = previous["routing"]["rules"][0]
+        old = {**original, "domain": ["domain:operator.example"]}
+        previous["routing"]["rules"][0] = old
+        candidate = deepcopy(previous)
+        validate(candidate, previous_config=previous)
+        self.rejected(candidate)
+        previous["routing"]["rules"].append(original)
+        with self.assertRaises(ConfigInvariantError):
+            validate(candidate, previous_config=previous)
+
+    def test_absent_inbound_requires_an_unchanged_rule_and_previously_absent_source(self):
+        for field in ("inboundTag", "InboundTag"):
+            with self.subTest(field=field):
+                previous = self.config()
+                rule = {"type": "field", field: ["future-vpn"], "outboundTag": "direct"}
+                previous["routing"]["rules"].append(rule)
+                candidate = deepcopy(previous)
+                validate(candidate, previous_config=previous)
+                self.rejected(candidate)
+                candidate["routing"]["rules"].append(dict(rule))
+                with self.assertRaises(ConfigInvariantError):
+                    validate(candidate, previous_config=previous)
+                candidate["routing"]["rules"].pop()
+                candidate["routing"]["rules"][-1][field] = ["other-vpn"]
+                with self.assertRaises(ConfigInvariantError):
+                    validate(candidate, previous_config=previous)
+                candidate = deepcopy(previous)
+                previous["inbounds"].append({"tag": "future-vpn"})
+                with self.assertRaises(ConfigInvariantError):
+                    validate(candidate, previous_config=previous)
+
+    def test_dns_global_and_per_server_tags_are_routing_sources(self):
+        previous = self.config()
+        previous["DNS"] = {"Tag": "dns-global", "servers": ["localhost", {"address": "192.0.2.52", "Tag": "dns-server"}]}
+        for source in ("dns-global", "dns-server"):
+            with self.subTest(source=source):
+                candidate = deepcopy(previous)
+                candidate["routing"]["rules"].append({"type": "field", "InboundTag": source, "outboundTag": "direct"})
+                validate(candidate)
+                old = deepcopy(candidate)
+                del candidate["DNS"]
+                with self.assertRaises(ConfigInvariantError):
+                    validate(candidate, previous_config=old)
+
+    def test_loopback_can_supply_a_rule_source_until_it_is_removed(self):
+        config = self.config()
+        config["outbounds"].append({"Tag": "return-to-routing", "Protocol": "loopback",
+                                    "Settings": {"InboundTag": "second-pass"}})
+        config["routing"]["rules"].append({"type": "field", "inboundTag": ["second-pass"], "outboundTag": "direct"})
+        validate(config)
+        without_loopback = deepcopy(config)
+        without_loopback["outbounds"].pop()
+        with self.assertRaises(ConfigInvariantError):
+            validate(without_loopback, previous_config=config)
 
     def rejected(self, config):
         before = deepcopy(config)
@@ -109,6 +194,33 @@ class InvariantTests(unittest.TestCase):
                 if tag == "warp-out":
                     candidate["outbounds"].append({"tag": tag, "protocol": "wireguard"})
             self.rejected(candidate)
+
+    def test_client_routes_require_the_first_global_rule_to_select_a_cascade(self):
+        config = self.routed_config()
+        config["outbounds"].append({"tag": "office", "protocol": "freedom"})
+        client_rule = config["routing"]["rules"][-2]
+        office = {"network": ["tcp", "udp"], "outboundTag": "office", "user": []}
+        config["routing"]["rules"].append(office)
+        validate(config)
+        config["routing"]["rules"].remove(office)
+        config["routing"]["rules"].insert(-1, office)
+        self.rejected(config)
+        config["routing"]["rules"].remove(client_rule)
+        self.rejected(config)
+
+    def test_empty_user_does_not_remove_other_routing_conditions(self):
+        rule = {"type": "field", "network": "udp,tcp", "outboundTag": "direct", "user": []}
+        self.assertTrue(cascade.is_xray_catchall_rule(rule))
+        self.assertTrue(cascade.is_xray_catchall_rule({**rule, "user": None, "domain": [], "attrs": {}}))
+        for key, value in (
+            ("user", "alice"), ("user", ["alice"]), ("user", ""), ("user", [""]),
+            ("domain", ["example.com"]), ("domains", ["example.com"]), ("sourceIP", ["192.0.2.1"]),
+            ("port", 0), ("sourcePort", "1000-2000"), ("localIP", ["127.0.0.1"]), ("localPort", 443),
+            ("vlessRoute", 1), ("attrs", {"path": "internal"}), ("inboundTag", ["api"]),
+            ("process", ["curl"]), ("localOS", ["linux"]), ("unknownFilter", []),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(cascade.is_xray_catchall_rule({**rule, key: value}))
 
     def test_protection_rules_precede_warning_when_present(self):
         for field, value in (("protocol", "bittorrent"), ("ip", "geoip:private")):
@@ -355,6 +467,92 @@ class ApplyTests(unittest.TestCase):
                 self.assertEqual(box.paths.config.read_bytes(), original)
                 self.assertEqual(len(box.processes.calls), 1)
                 self.assert_clean(box)
+
+    def test_apply_preserves_an_existing_future_vpn_rule_and_rejects_a_new_reference(self):
+        with Sandbox() as box:
+            config = box.config()
+            future = {"type": "field", "InboundTag": ["future-vpn"], "outboundTag": "direct"}
+            config["routing"]["rules"].append(future)
+            box.paths.config.write_text(json.dumps(config))
+            original = self.script_test(box)
+            candidate = self.candidate(box)
+            result = apply_config(candidate, restart=False)
+            self.assertEqual(result.backup.read_bytes(), original)
+            installed = box.paths.config.read_bytes()
+            self.assertIn(future, json.loads(installed)["routing"]["rules"])
+            candidate["routing"]["rules"][-1]["InboundTag"] = ["unconfigured"]
+            prepared = []
+            with self.assertRaises(ApplyConfigError) as failure:
+                apply_config(candidate, restart=False, before_install=lambda: prepared.append(True))
+            self.assertEqual(failure.exception.stage, "invariants")
+            self.assertFalse(prepared)
+            self.assertEqual(box.paths.config.read_bytes(), installed)
+
+    def test_apply_preserves_an_external_edit_during_validation(self):
+        with Sandbox() as box:
+            self.script_test(box)
+            candidate = self.candidate(box)
+            external = box.config()
+            external["log"]["loglevel"] = "none"
+            edited = json.dumps(external).encode()
+            with self.assertRaises(ApplyConfigError) as raised:
+                apply_config(candidate, restart=False, before_install=lambda: box.paths.config.write_bytes(edited))
+            self.assertEqual(raised.exception.stage, "write")
+            self.assertFalse(raised.exception.restored)
+            self.assertEqual(box.paths.config.read_bytes(), edited)
+            self.assert_clean(box)
+
+    def test_duplicate_fields_abort_log_change_and_probes_before_any_side_effect(self):
+        with Sandbox() as box:
+            original = box.config()
+            original["routing"]["rules"].append("DUPLICATE_RULE")
+            index = len(original["routing"]["rules"]) - 1
+            raw = json.dumps(original).replace('"DUPLICATE_RULE"', (
+                '{"type":"field","inboundTag":["api"],"InboundTag":["vless-reality"],'
+                '"inboundTag":["future-vpn"],"outboundTag":"blocked"}')).encode()
+            box.paths.config.write_bytes(raw)
+            collapsed = json.loads(raw)
+            collapsed["log"]["loglevel"] = "debug"
+            prepared = mock.Mock()
+            for action in ("apply", "temporary", "after_probe"):
+                with self.subTest(action=action), self.assertRaises(ApplyConfigError) as raised:
+                    if action == "apply":
+                        apply_config(collapsed, before_install=prepared)
+                    elif action == "temporary":
+                        with apply_module.temporary_config(collapsed):
+                            self.fail("проба запущена")
+                    else:
+                        apply_module.apply_config_after_probe(collapsed, prepared)
+                self.assertIn(f"routing.rules[{index}]", raised.exception.detail)
+                self.assertIn('"inboundTag"', raised.exception.detail)
+            prepared.assert_not_called()
+            self.assertEqual(box.processes.calls, [])
+            self.assertEqual(box.paths.config.read_bytes(), raw)
+            self.assertFalse(list(box.paths.config_dir.glob("config.json.bak.*")))
+            self.assert_clean(box)
+
+    def test_foreign_edit_survives_backup_rotation_and_failed_restart(self):
+        for moment in ("rotation", "restart"):
+            with self.subTest(moment=moment), Sandbox() as box:
+                original = self.script_test(box)
+                external = box.config()
+                external["log"]["loglevel"] = "none"
+                edited = json.dumps(external).encode()
+
+                def edit(*args, **kwargs):
+                    box.paths.config.write_bytes(edited)
+                    if moment == "restart":
+                        raise OSError("restart failed")
+
+                owner, method = (fs, "prune_backups") if moment == "rotation" else (systemd, "restart_unit")
+                with mock.patch.object(owner, method, side_effect=edit) as hook, self.assertRaises(ApplyConfigError) as failure:
+                    apply_config(self.candidate(box))
+                hook.assert_called_once()
+                self.assertEqual(failure.exception.stage, "write" if moment == "rotation" else "rollback")
+                self.assertFalse(failure.exception.restored)
+                self.assertEqual(box.paths.config.read_bytes(), edited)
+                backup, = box.paths.config_dir.glob("config.json.bak.*")
+                self.assertEqual(backup.read_bytes(), original)
 
     def test_invalid_invariants_do_not_touch_even_stale_candidate(self):
         with Sandbox() as box:

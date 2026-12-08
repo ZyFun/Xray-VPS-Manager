@@ -4,6 +4,10 @@ from xray_vps_manager.commands import menu
 
 
 class MenuStructureTests(unittest.TestCase):
+    def test_cascade_country_action_is_available(self):
+        self.assertIn(("8", "Изменить страну каскада"), menu.cascade_menu_actions())
+        self.assertEqual(menu.cascade_menu_handlers()["8"][0], "Изменить страну каскада")
+
     def test_main_menu_uses_task_oriented_sections(self) -> None:
         self.assertIn(("2", "Подключения и TLS"), menu.main_menu_actions())
         self.assertIn(("3", "Маршрутизация"), menu.main_menu_actions())

@@ -72,7 +72,7 @@ class WriterAdaptersTests(unittest.TestCase):
         return config
 
     def test_noop_writers_do_not_backup_or_restart_but_client_saves_metadata(self):
-        for module in (service, menu_reality_actions, menu_xray_actions):
+        for module in (service, menu_reality_actions, mechanism):
             with self.subTest(module=module.__name__), Sandbox() as box, live(box):
                 config = self.normalized(box)
                 original = box.paths.config.read_bytes()
@@ -87,7 +87,7 @@ class WriterAdaptersTests(unittest.TestCase):
                         menu_reality_actions.update_sni()
                     self.assertIn("Backup: not created; config is unchanged.", stdout.getvalue())
                 else:
-                    result = module.apply_config(config)
+                    result = mechanism.apply_config(config).backup
                     self.assertIsNone(result)
                 self.assertEqual(box.paths.config.read_bytes(), original)
                 self.assertEqual(list(box.paths.config_dir.glob("config.json.bak.*")), [])

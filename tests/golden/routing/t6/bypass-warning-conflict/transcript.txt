@@ -80,7 +80,7 @@ stdout:
 GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
 Outbound tag: geoip-warning-RU
 Routing domainStrategy: IPOnDemand
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
+Backup: None
 
 ============================================================
 stderr:
@@ -92,14 +92,14 @@ GeoIP bypass configured: edge (bypass-edge)
 Region: RU / Россия
 Upstream: Example
 Route: geoip:ru -> geoip-warning-RU -> bypass-edge
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000004
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
 stderr:
 
 $ xray-set-bypass remove edge
 exit: 0
 stdout:
 GeoIP bypass removed: bypass-edge
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000005
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000004
 stderr:
 
 $ xray-menu 3 4 1 1
@@ -132,7 +132,7 @@ stdout:
 GeoIP region: Xray routing GeoIP-предупреждения включены для региона: RU
 Outbound tag: geoip-warning-RU
 Routing domainStrategy: IPOnDemand
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000006
+Backup: None
 
 ============================================================
 stderr:
@@ -144,7 +144,7 @@ GeoIP bypass configured: edge (bypass-edge)
 Region: RU / Россия
 Upstream: Example
 Route: geoip:ru -> geoip-warning-RU -> bypass-edge
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000007
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000005
 stderr:
 
 $ xray-set-bypass region edge DE
@@ -152,5 +152,5 @@ exit: 0
 stdout:
 GeoIP bypass region updated: bypass-edge
 Region: DE / Германия
-Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000008
+Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000006
 stderr:

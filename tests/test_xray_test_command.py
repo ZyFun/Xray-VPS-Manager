@@ -12,11 +12,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 from xray_vps_manager.commands import test as test_command
-from xray_vps_manager.db import schema
+from xray_vps_manager.db import database, schema
 from tests.support.sandbox import Sandbox
 from tests.test_connection_menu_characterization import script_menu_processes
+from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.caddy import service as caddy_service, sites
 from xray_vps_manager.clients.connections import make_tls_xhttp_inbound
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import outbound_links
 
@@ -77,6 +79,16 @@ class XrayTestCommandTests(unittest.TestCase):
         bypass_config.apply_bypass_route(config, "bypass-ru", "RU")
         return config
 
+    def test_bypass_diagnostics_accept_flat_vless_peer(self):
+        config = self.bypass_config()
+        for item in config["outbounds"]:
+            if item.get("protocol") == "vless":
+                peer, = item["settings"]["vnext"]
+                item["settings"] = {"address": peer["address"], "port": peer["port"], **peer["users"][0]}
+        result = SimpleNamespace(context={"config": config})
+        with mock.patch.object(test_command, "sqlite_connection", return_value=self.bypass_db()):
+            self.assertEqual(test_command.check_bypass_config(result), "GeoIP bypass config OK: active regions=RU")
+
     def bypass_db(self) -> sqlite3.Connection:
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row
@@ -101,10 +113,21 @@ class XrayTestCommandTests(unittest.TestCase):
             "subjectAltName": (("DNS", domain),),
         }
 
+    def run_geoip_diagnostics(self, box):
+        check = test_command.Diagnostics.check
+
+        def check_geoip_sections(diag, label, func, fatal=True):
+            if label in {"Config JSON", "server.env", "GeoIP warning routing", "GeoIP bypass config"}:
+                check(diag, label, func, fatal=fatal)
+
+        with mock.patch.object(test_command.Diagnostics, "check", check_geoip_sections):
+            return box.run_cli("test")
+
     def test_geoip_warning_routing_accepts_bypass_marker_without_regular_warning_env(self) -> None:
         diag = SimpleNamespace(context={"config": self.bypass_config(), "server_env": {}})
 
-        result = test_command.check_geoip_warning_routing(diag)
+        with mock.patch.object(test_command, "sqlite_connection", return_value=self.bypass_db()):
+            result = test_command.check_geoip_warning_routing(diag)
 
         self.assertIn("bypass marker", result)
         self.assertIn("RU", result)
@@ -118,6 +141,125 @@ class XrayTestCommandTests(unittest.TestCase):
 
         self.assertIn("active regions=RU", result)
 
+    def test_geoip_diagnostics_use_strategy_spelling_preserved_by_bypass_add(self) -> None:
+        for section, strategy in (("routing", "domainStrategy"), ("Routing", "DomainStrategy")):
+            with self.subTest(section=section, strategy=strategy), Sandbox() as box, runtime(box):
+                config = box.config()
+                config["routing"].pop("domainStrategy", None)
+                config.setdefault(section, {})[strategy] = "IPIfNonMatch"
+                config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
+                box.paths.config.write_text(json.dumps(config))
+
+                added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+
+                self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+                saved = box.config()
+                self.assertEqual(saved[section][strategy], "IPOnDemand")
+                route_tags = [rule.get("outboundTag") for rule in saved["routing"]["rules"]]
+                self.assertLess(route_tags.index("geoip-warning-RU"), route_tags.index("direct"))
+                diag = test_command.Diagnostics()
+                test_command.check_config_json(diag)
+                test_command.check_server_env(diag)
+                self.assertEqual(
+                    test_command.check_geoip_warning_routing(diag),
+                    "GeoIP routing warnings disabled; bypass marker route(s): RU",
+                )
+                self.assertEqual(test_command.check_bypass_config(diag), "GeoIP bypass config OK: active regions=RU")
+
+                diag.context["config"][section][strategy] = "AsIs"
+                for check in (test_command.check_geoip_warning_routing, test_command.check_bypass_config):
+                    with self.assertRaisesRegex(RuntimeError, "routing.domainStrategy=IPOnDemand"):
+                        check(diag)
+
+    def test_xray_test_agrees_on_active_owner_of_imported_geoip_marker(self) -> None:
+        with Sandbox() as box, runtime(box):
+            added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+            self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+            config = box.config()
+            marker_tag = "geoip-warning-RU"
+            for tag in ("bypass-edge", marker_tag):
+                outbound = bypass_config.outbound_by_tag(config, tag)
+                outbound["Tag"] = outbound.pop("tag")
+                outbound["Protocol"] = outbound.pop("protocol")
+            rule = next(rule for rule in config["routing"]["rules"] if rule.get("outboundTag") == marker_tag)
+            rule["OutboundTag"] = rule.pop("outboundTag")
+            rule["IP"] = rule.pop("ip")
+            marker_peer = bypass_config.diagnostic_outbound_by_tag(config, marker_tag)["settings"]["vnext"][0]
+            original_host = marker_peer["address"]
+            with database.session() as connection:
+                owner = test_command.sqlite_bypass.get_route(connection, "bypass-edge")
+
+            for address, enabled, region, failure in (
+                (original_host, True, "RU", ""),
+                ("different.example.com", True, "RU", "does not duplicate bypass outbound"),
+                (original_host, False, "RU", "no enabled SQLite bypass_routes row"),
+                (original_host, True, "DE", "no enabled SQLite bypass_routes row"),
+            ):
+                with self.subTest(address=address, enabled=enabled, region=region):
+                    with database.write_session() as connection:
+                        test_command.sqlite_bypass.upsert_route(
+                            connection, "bypass-edge", {**owner, "enabled": enabled, "regionCode": region},
+                        )
+                    marker_peer["address"] = address
+                    box.paths.config.write_text(json.dumps(config))
+                    before = box.paths.config.read_bytes()
+                    rows = box.db_rows("bypass_routes")
+
+                    result = self.run_geoip_diagnostics(box)
+
+                    self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                    if failure:
+                        self.assertIn("WARN: GeoIP warning routing:", result.stdout)
+                        self.assertIn("WARN: GeoIP bypass config:", result.stdout)
+                        self.assertIn(failure, result.stdout)
+                    else:
+                        self.assertIn("OK: GeoIP routing warnings disabled; bypass marker route(s): RU", result.stdout)
+                        self.assertIn("OK: GeoIP bypass config OK: active regions=RU", result.stdout)
+                    self.assertEqual(box.paths.config.read_bytes(), before)
+                    self.assertEqual(box.db_rows("bypass_routes"), rows)
+
+    def test_xray_test_resolves_only_balancers_before_reachable_geoip_markers(self) -> None:
+        with Sandbox() as box, runtime(box):
+            regions = ("DE", "NL", "RU", "US")
+            for region in regions:
+                name = region.lower()
+                link = VLESS_LINK.replace("example.com", f"{name}.example.com")
+                added = box.run_cli("bypass", "add", name, "--region", region, stdin=link)
+                self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+
+            config = box.config()
+            cascade, _ = outbound_links.parse_vless_outbound(VLESS_LINK, "cascade-office")
+            config["outbounds"].append(cascade)
+            routing = config["routing"]
+            rules = routing["rules"]
+            early_tag = "client-route-early"
+            first_marker = next(
+                index for index, rule in enumerate(rules) if (rule.get("outboundTag") or "").startswith("geoip-warning-")
+            )
+            rules.insert(first_marker, {"type": "field", "user": ["early"], "balancerTag": early_tag})
+            routing["balancers"] = [{"tag": early_tag, "selector": ["cascade-office"]}]
+            for number in range(3200):
+                tag = f"client-route-{number}"
+                routing["balancers"].append({"tag": tag, "selector": ["cascade-office"]})
+                rules.append({"type": "field", "user": [f"client-{number}"], "balancerTag": tag})
+            rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "cascade-office"})
+            box.paths.config.write_text(json.dumps(config))
+            before = box.paths.config.read_bytes()
+            rows = box.db_rows("bypass_routes")
+
+            resolve_balancer = bypass_config.RoutingTargetIndex.balancer_sources
+            with mock.patch.object(bypass_config.RoutingTargetIndex, "balancer_sources",
+                                   autospec=True, side_effect=resolve_balancer) as resolve:
+                result = self.run_geoip_diagnostics(box)
+
+            self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+            self.assertIn("OK: GeoIP routing warnings disabled; bypass marker route(s): DE, NL, RU, US", result.stdout)
+            self.assertIn("OK: GeoIP bypass config OK: active regions=DE, NL, RU, US", result.stdout)
+            self.assertEqual(resolve.call_count, 1)
+            self.assertEqual(resolve.call_args.args[1], early_tag)
+            self.assertEqual(box.paths.config.read_bytes(), before)
+            self.assertEqual(box.db_rows("bypass_routes"), rows)
+
     def test_bypass_diagnostics_reject_config_route_without_enabled_sqlite_row(self) -> None:
         diag = SimpleNamespace(context={"config": self.bypass_config()})
         connection = sqlite3.connect(":memory:")
@@ -127,6 +269,164 @@ class XrayTestCommandTests(unittest.TestCase):
         with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
             with self.assertRaisesRegex(RuntimeError, "no enabled SQLite bypass_routes row"):
                 test_command.check_bypass_config(diag)
+
+    def test_bypass_diagnostics_accept_independent_warning_equal_to_disabled_bypass(self) -> None:
+        config = self.bypass_config()
+        ordinary = bypass_config.clone_outbound_with_tag(
+            bypass_config.bypass_outbound(config, "bypass-ru"), "cascade-office",
+        )
+        config["outbounds"].append(ordinary)
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "cascade-office"})
+        connection = self.bypass_db()
+        test_command.sqlite_bypass.set_enabled(connection, "bypass-ru", False)
+        diag = SimpleNamespace(context={
+            "config": config, "server_env": {"ACTIVITY_XRAY_GEOIP_WARNING_CODE": "RU"},
+        })
+
+        with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
+            result = test_command.check_bypass_config(diag)
+
+        self.assertEqual(result, "GeoIP bypass config present but disabled: outbounds=1, routes=1")
+
+    def test_bypass_diagnostics_proves_balancer_warning_only_with_known_ordinary_sources(self) -> None:
+        for selector, fallback, ordinary_warning in (
+            (["cascade-office"], "", True),
+            (["cascade-office"], "cascade-peer", True),
+            (["cascade-office"], "direct", False),
+            (["cascade-office"], "missing", False),
+            (["cascade-office", "direct"], "", False),
+        ):
+            with self.subTest(selector=selector, fallback=fallback):
+                config = self.bypass_config()
+                source = bypass_config.bypass_outbound(config, "bypass-ru")
+                config["outbounds"].extend(
+                    bypass_config.clone_outbound_with_tag(source, tag) for tag in ("cascade-office", "cascade-peer")
+                )
+                config["routing"]["balancers"] = [{"tag": "office", "selector": selector, "fallbackTag": fallback}]
+                config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+                connection = self.bypass_db()
+                test_command.sqlite_bypass.set_enabled(connection, "bypass-ru", False)
+                diag = SimpleNamespace(context={
+                    "config": config, "server_env": {"ACTIVITY_XRAY_GEOIP_WARNING_CODE": "RU"},
+                })
+
+                with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
+                    if ordinary_warning:
+                        result = test_command.check_bypass_config(diag)
+                        self.assertEqual(result, "GeoIP bypass config present but disabled: outbounds=1, routes=1")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "no enabled SQLite bypass_routes row"):
+                            test_command.check_bypass_config(diag)
+
+    def test_bypass_diagnostics_uses_last_imported_balancer_field(self) -> None:
+        for selector, fallback, warning_expected in (
+            ("cascade-only", "cascade-only", False),
+            ("cascade-only", "direct", True),
+            ("cascade-only,direct", "cascade-only", True),
+        ):
+            with self.subTest(selector=selector, fallback=fallback):
+                config = self.bypass_config()
+                source = bypass_config.bypass_outbound(config, "bypass-ru")
+                config["outbounds"].append({**source, "Tag": "cascade-only", "TAG": None})
+                config["routing"]["balancers"] = [{
+                    "Tag": "office", "TAG": None, "selector": ["unknown"], "Selector": selector,
+                    "fallbackTag": "cascade-only", "FallbackTag": fallback,
+                }]
+                config["routing"]["rules"].append({
+                    "type": "field", "network": "tcp,udp", "balancerTag": "other", "BalancerTag": "office",
+                    "BALANCERTAG": None,
+                })
+                connection = self.bypass_db()
+                test_command.sqlite_bypass.set_enabled(connection, "bypass-ru", False)
+                diag = SimpleNamespace(context={
+                    "config": config, "server_env": {"ACTIVITY_XRAY_GEOIP_WARNING_CODE": "RU"},
+                })
+
+                with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
+                    if warning_expected:
+                        with self.assertRaisesRegex(RuntimeError, "no enabled SQLite bypass_routes row"):
+                            test_command.check_bypass_config(diag)
+                    else:
+                        result = test_command.check_bypass_config(diag)
+                        self.assertEqual(result, "GeoIP bypass config present but disabled: outbounds=1, routes=1")
+
+    def test_bypass_diagnostics_checks_dynamic_balancer_physical_default(self) -> None:
+        for strategy, fallback, default_kind, expected_ordinary in (
+            ("random", "", "untagged different", True),
+            ("leastPing", "", "direct", False),
+            ("leastPing", "", "untagged different", False),
+            ("leastPing", "", "untagged identical", True),
+            ("leastPing", "cascade-office", "direct", True),
+            ("leastPing", "missing", "direct", False),
+        ):
+            with self.subTest(strategy=strategy, fallback=fallback, default=default_kind):
+                config = self.bypass_config()
+                source = bypass_config.bypass_outbound(config, "bypass-ru")
+                config["outbounds"].append(bypass_config.clone_outbound_with_tag(source, "cascade-office"))
+                if default_kind == "untagged identical":
+                    config["outbounds"].insert(0, bypass_config.outbound_without_tag(source))
+                elif default_kind == "untagged different":
+                    config["outbounds"].insert(0, {"tag": "", "protocol": "blackhole"})
+                config["routing"]["balancers"] = [{
+                    "tag": "office", "selector": ["cascade-office"], "fallbackTag": fallback, "strategy": {"type": strategy},
+                }]
+                config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+                connection = self.bypass_db()
+                test_command.sqlite_bypass.set_enabled(connection, "bypass-ru", False)
+                routes = test_command.sqlite_bypass.list_routes(connection)
+                diag = SimpleNamespace(context={
+                    "config": config, "server_env": {"ACTIVITY_XRAY_GEOIP_WARNING_CODE": "RU"},
+                })
+
+                verdict = bypass_config.classify_foreign_route(
+                    config, routes, "geoip-warning-RU", "geoip-warning-DE", "RU", ("example.com", 443),
+                )
+                expected = bypass_config.ForeignRoute.ORDINARY if expected_ordinary else bypass_config.ForeignRoute.UNVERIFIED_WARNING
+                self.assertIs(verdict, expected)
+                with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
+                    if expected_ordinary:
+                        self.assertIn("config present but disabled", test_command.check_bypass_config(diag))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "no enabled SQLite bypass_routes row"):
+                            test_command.check_bypass_config(diag)
+
+    def test_disable_and_diagnostics_recognize_same_least_ping_source_with_repeated_stream(self) -> None:
+        for selector in ("direct", "office-other"):
+            with self.subTest(selector=selector), Sandbox() as box, runtime(box):
+                geoip_warning.enable_region("RU")
+                added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+                self.assertEqual(added.exit_code, 0, added.stderr)
+                config = box.config()
+                direct = config["outbounds"][0]
+                self.assertEqual(direct["tag"], "direct")
+                direct.update(streamSettings={"network": "tcp"}, StreamSettings={"network": "tcp"})
+                if selector != "direct":
+                    direct["StreamSettings"]["network"] = "ws"
+                    config["outbounds"].append({
+                        "tag": selector, "protocol": "freedom",
+                        "StreamSettings": {"network": "ws"}, "streamSettings": {"network": "tcp"},
+                    })
+                config["routing"]["balancers"] = [{"tag": "office", "selector": [selector], "strategy": {"type": "leastPing"}}]
+                config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "office"})
+                box.paths.config.write_text(json.dumps(config))
+                before = box.paths.config.read_bytes()
+                rows = box.db_rows("bypass_routes")
+
+                result = box.run_cli("bypass", "disable", "edge")
+
+                if selector != "direct":
+                    self.assertEqual(result.exit_code, 1, result.stdout + result.stderr)
+                    self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU", result.stderr)
+                    self.assertEqual(box.paths.config.read_bytes(), before)
+                    self.assertEqual(box.db_rows("bypass_routes"), rows)
+                    continue
+                self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                saved = box.config()
+                marker = bypass_config.outbound_by_tag(saved, "geoip-warning-RU")
+                self.assertEqual(json.dumps(marker), json.dumps({**direct, "tag": "geoip-warning-RU"}))
+                self.assertTrue(bypass_config.warning_matches_active_ordinary_outbound(saved, marker))
+                diag = SimpleNamespace(context={"config": saved, "server_env": box.env()})
+                self.assertIn("config present but disabled", test_command.check_bypass_config(diag))
 
     def test_bypass_diagnostics_reject_direct_geoip_to_bypass_rule(self) -> None:
         config = self.bypass_config()
@@ -140,6 +440,244 @@ class XrayTestCommandTests(unittest.TestCase):
         with mock.patch.object(test_command, "sqlite_connection", return_value=connection):
             with self.assertRaisesRegex(RuntimeError, "direct geoip:ru"):
                 test_command.check_bypass_config(diag)
+
+    def test_bypass_diagnostics_detect_shadowing_only_before_full_marker_in_effective_rules(self) -> None:
+        with Sandbox() as box, runtime(box):
+            added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+            self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+            config = box.config()
+            office, _ = outbound_links.parse_vless_outbound(
+                VLESS_LINK.replace("example.com", "office.example.com"), "bypass-office",
+            )
+            config["outbounds"].append(office)
+            rules = config["routing"]["rules"]
+            marker = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-RU")
+            imported_marker = {"Type": "field", "IP": ["geoip:ru"], "OutboundTag": "geoip-warning-RU"}
+            operator = {"Type": "field", "IP": ["geoip:ru", "geoip:de"], "OutboundTag": "bypass-office"}
+            tcp = {**operator, "Network": "tcp"}
+            udp = {"Type": "field", "IP": ["geoip:ru"], "Network": "udp", "BalancerTag": "office-udp"}
+            blocked_udp = {"Type": "field", "IP": ["geoip:ru"], "Network": "udp", "OutboundTag": "blocked"}
+            low_ports = {**operator, "Port": "0-1023"}
+            high_ports = {"Type": "field", "IP": ["geoip:ru"], "Port": "1024-65535", "BalancerTag": "office-udp"}
+            config["routing"]["balancers"] = [{"tag": "office-udp", "selector": ["direct"]}]
+            other_rules = [rule for rule in rules if rule is not marker]
+            config["Routing"] = {"Rules": [*other_rules, imported_marker, operator]}
+            box.paths.config.write_text(json.dumps(config))
+
+            diag = test_command.Diagnostics()
+            test_command.check_config_json(diag)
+            diag.context["server_env"] = {"ACTIVITY_XRAY_GEOIP_WARNING_CODE": "RU"}
+            self.assertEqual(test_command.check_geoip_warning_routing(diag), "GeoIP routing warnings enabled for RU")
+            self.assertEqual(test_command.check_bypass_config(diag), "GeoIP bypass config OK: active regions=RU")
+
+            for effective_rules, issue in (
+                ([imported_marker, tcp, udp], ""),
+                ([tcp, imported_marker], ""),
+                ([operator, imported_marker], "direct geoip:ru -> bypass-office rule shadows geoip-warning-RU"),
+                ([tcp, {**operator, "Network": "udp"}, imported_marker],
+                 "direct geoip:ru -> bypass-office rule shadows geoip-warning-RU"),
+                ([tcp, udp, imported_marker], "geoip:ru rules shadow geoip-warning-RU "
+                 "(TCP -> outbound bypass-office, UDP -> balancer office-udp)"),
+                ([tcp, blocked_udp, imported_marker], "geoip:ru rules shadow geoip-warning-RU "
+                 "(TCP -> outbound bypass-office, UDP -> outbound blocked)"),
+                ([low_ports, high_ports, imported_marker], "geoip:ru rules shadow geoip-warning-RU "
+                 "(TCP -> outbound bypass-office / balancer office-udp, UDP -> outbound bypass-office / balancer office-udp)"),
+                ([low_ports, {**high_ports, "Port": "1025-65535"}, imported_marker], ""),
+                ([{**imported_marker, "Port": 443}, low_ports, high_ports, imported_marker], ""),
+                ([{**imported_marker, "Network": "tcp"}, operator],
+                 "missing routing rule geoip:ru -> geoip-warning-RU"),
+            ):
+                with self.subTest(rules=effective_rules):
+                    config["Routing"]["Rules"] = [*other_rules, *effective_rules]
+                    box.paths.config.write_text(json.dumps(config))
+                    test_command.check_config_json(diag)
+                    if issue:
+                        with self.assertRaises(RuntimeError) as error:
+                            test_command.check_bypass_config(diag)
+                        self.assertEqual(str(error.exception), f"bypass-edge: {issue}")
+                    else:
+                        self.assertEqual(test_command.check_bypass_config(diag), "GeoIP bypass config OK: active regions=RU")
+
+    def test_bypass_diagnostics_follow_user_rule_precedence(self) -> None:
+        with Sandbox() as box, runtime(box):
+            added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+            self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+            config = box.config()
+            inbound = next(item for item in config["inbounds"] if item.get("tag") == "vless-reality")
+            clients = inbound["settings"]["clients"]
+            clients[0]["email"] = "office"
+            clients.append({**clients[0], "id": "00000000-0000-4000-8000-000000000002", "email": "staff"})
+            office, _ = outbound_links.parse_vless_outbound(
+                VLESS_LINK.replace("example.com", "office.example.com"), "bypass-office",
+            )
+            config["outbounds"].append(office)
+            rules = config["routing"]["rules"]
+            marker = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-RU")
+            block = {"type": "field", "User": ["office"], "outboundTag": "blocked"}
+            operator = {"type": "field", "ip": ["geoip:ru", "geoip:de"], "outboundTag": "bypass-office"}
+            office_marker = {**marker, "User": ["office"], "port": 443}
+            staff_marker = {**office_marker, "User": ["staff"]}
+            allow_office = {**block, "outboundTag": "bypass-office"}
+            block_region = {**operator, "outboundTag": "blocked"}
+            earlier_rules = rules[:rules.index(marker)]
+            rows = box.db_rows("bypass_routes")
+            env = box.paths.server_env.read_bytes()
+
+            for case, regional_rules, targets in (
+                ("blocked office cannot reach marker", [block, office_marker, operator],
+                 "outbound blocked / outbound bypass-office"),
+                ("staff can reach marker", [block, staff_marker, operator], ""),
+                ("office reaches another outbound before regional block", [allow_office, block_region],
+                 "outbound bypass-office / outbound blocked"),
+                ("office marker is unreachable before regional block", [allow_office, office_marker, block_region],
+                 "outbound bypass-office / outbound blocked"),
+                ("entire region is blocked", [block_region], ""),
+                ("regional block precedes office's outbound", [block_region, allow_office], ""),
+            ):
+                with self.subTest(case=case):
+                    config["routing"]["rules"] = [*earlier_rules, *regional_rules, marker]
+                    box.paths.config.write_text(json.dumps(config))
+                    before = box.paths.config.read_bytes()
+                    diag = test_command.Diagnostics()
+                    test_command.check_config_json(diag)
+                    test_command.check_server_env(diag)
+                    self.assertEqual(
+                        test_command.check_geoip_warning_routing(diag),
+                        "GeoIP routing warnings disabled; bypass marker route(s): RU",
+                    )
+                    if targets:
+                        with self.assertRaisesRegex(RuntimeError, "geoip:ru rules shadow geoip-warning-RU") as error:
+                            test_command.check_bypass_config(diag)
+                        self.assertIn(f"TCP -> {targets}", str(error.exception))
+                        self.assertIn(f"UDP -> {targets}", str(error.exception))
+                    else:
+                        self.assertEqual(test_command.check_bypass_config(diag), "GeoIP bypass config OK: active regions=RU")
+                    self.assertEqual(box.paths.config.read_bytes(), before)
+                    self.assertEqual(box.paths.server_env.read_bytes(), env)
+                    self.assertEqual(box.db_rows("bypass_routes"), rows)
+
+    def test_bypass_diagnostics_use_effective_protocol_for_user_and_region_blocks(self) -> None:
+        with Sandbox() as box, runtime(box):
+            config = box.config()
+            inbound = next(item for item in config["inbounds"] if item.get("tag") == "vless-reality")
+            inbound["settings"]["clients"][0]["email"] = "office"
+            config["outbounds"].append({"Tag": "office-drop", "protocol": "freedom", "Protocol": "blackhole"})
+            user_route = {"type": "field", "User": ["office"], "OutboundTag": "office-drop"}
+            region_block = {"type": "field", "ip": ["geoip:ru", "geoip:de"], "outboundTag": "blocked"}
+            config["routing"]["rules"].extend([user_route, region_block])
+            box.paths.config.write_text(json.dumps(config))
+
+            added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+
+            self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+            rules = box.config()["routing"]["rules"]
+            marker = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-RU")
+            self.assertLess(rules.index(user_route), rules.index(region_block))
+            self.assertLess(rules.index(region_block), rules.index(marker))
+            accepted = box.paths.config.read_bytes()
+            env = box.paths.server_env.read_bytes()
+            rows = box.db_rows("bypass_routes")
+
+            singleton = {"Selector": ["office-drop"]}
+            blocked_fallback = {"FallbackTag": "blocked"}
+            for balancer_fields, freedom, shadows in (
+                (None, None, False),
+                (None, "office-drop", True),
+                (None, "blocked", True),
+                (singleton, None, False),
+                (singleton, "office-drop", True),
+                ({**singleton, "FallbackTag": "direct", "Strategy": {"Type": "leastPing"}}, None, True),
+                ({**blocked_fallback, "Selector": ""}, None, True),
+                ({**blocked_fallback, "Selector": [""]}, None, True),
+                (blocked_fallback, None, False),
+                ({**blocked_fallback, "Selector": []}, None, False),
+            ):
+                with self.subTest(balancer=balancer_fields, freedom=freedom):
+                    config = json.loads(accepted)
+                    balanced = balancer_fields is not None
+                    if balanced:
+                        routing = config["routing"]
+                        index = routing["rules"].index(user_route)
+                        routing["rules"][index] = {"type": "field", "User": ["office"], "BalancerTag": "office-policy"}
+                        routing["balancers"] = [{"Tag": "office-policy", "Strategy": {"Type": "random"}, **balancer_fields}]
+                    if freedom:
+                        outbound = bypass_config.diagnostic_outbound_by_tag(config, freedom)
+                        outbound["Protocol"] = "freedom"
+                    if balanced or freedom:
+                        box.paths.config.write_text(json.dumps(config))
+                    before = box.paths.config.read_bytes()
+                    diag = test_command.Diagnostics()
+                    test_command.check_config_json(diag)
+                    test_command.check_server_env(diag)
+                    self.assertEqual(
+                        test_command.check_geoip_warning_routing(diag),
+                        "GeoIP routing warnings disabled; bypass marker route(s): RU",
+                    )
+                    if shadows:
+                        with self.assertRaisesRegex(RuntimeError, "geoip:ru rules shadow geoip-warning-RU") as error:
+                            test_command.check_bypass_config(diag)
+                        user_target = "balancer office-policy" if balanced else "outbound office-drop"
+                        targets = f"{user_target} / outbound blocked"
+                        self.assertIn(f"TCP -> {targets}", str(error.exception))
+                        self.assertIn(f"UDP -> {targets}", str(error.exception))
+                    else:
+                        self.assertEqual(test_command.check_bypass_config(diag), "GeoIP bypass config OK: active regions=RU")
+                    self.assertEqual(box.paths.config.read_bytes(), before)
+                    self.assertEqual(box.paths.server_env.read_bytes(), env)
+                    self.assertEqual(box.db_rows("bypass_routes"), rows)
+
+    def test_xray_test_follows_freedom_proxy_chain_before_geoip_marker(self) -> None:
+        for user_rule in (False, True):
+            with self.subTest(user_rule=user_rule), Sandbox() as box, runtime(box):
+                config = box.config()
+                config["outbounds"].extend([
+                    {"tag": "office-egress", "protocol": "freedom", "ProxySettings": {"Tag": "office-policy"}},
+                    {"Tag": "office-policy", "Protocol": "blackhole"},
+                ])
+                office_rule = {"type": "field", "outboundTag": "office-egress"}
+                if user_rule:
+                    inbound = next(item for item in config["inbounds"] if item.get("tag") == "vless-reality")
+                    inbound["settings"]["clients"][0]["email"] = "office"
+                    office_rule["user"] = ["office"]
+                else:
+                    office_rule["network"] = "tcp,udp"
+                region_block = {"type": "field", "ip": ["geoip:ru", "geoip:de"], "outboundTag": "blocked"}
+                config["routing"]["rules"].extend([office_rule, region_block])
+                box.paths.config.write_text(json.dumps(config))
+
+                added = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=VLESS_LINK)
+
+                self.assertEqual(added.exit_code, 0, added.stdout + added.stderr)
+                saved = box.config()
+                rules = saved["routing"]["rules"]
+                marker = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-RU")
+                self.assertLess(rules.index(office_rule), rules.index(marker))
+                self.assertLess(rules.index(region_block), rules.index(marker))
+                env = box.paths.server_env.read_bytes()
+                rows = box.db_rows("bypass_routes")
+
+                for protocol in ("blackhole", "freedom"):
+                    with self.subTest(terminal=protocol):
+                        if protocol == "freedom":
+                            terminal = bypass_config.diagnostic_outbound_by_tag(saved, "office-policy")
+                            terminal["Protocol"] = protocol
+                            box.paths.config.write_text(json.dumps(saved))
+                        before = box.paths.config.read_bytes()
+
+                        result = self.run_geoip_diagnostics(box)
+
+                        self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                        self.assertIn("OK: GeoIP routing warnings disabled; bypass marker route(s): RU", result.stdout)
+                        if protocol == "blackhole":
+                            self.assertIn("OK: GeoIP bypass config OK: active regions=RU", result.stdout)
+                        elif user_rule:
+                            self.assertIn("TCP -> outbound office-egress / outbound blocked", result.stdout)
+                            self.assertIn("UDP -> outbound office-egress / outbound blocked", result.stdout)
+                        else:
+                            self.assertIn("direct geoip:ru -> office-egress rule shadows geoip-warning-RU", result.stdout)
+                        self.assertEqual(box.paths.config.read_bytes(), before)
+                        self.assertEqual(box.paths.server_env.read_bytes(), env)
+                        self.assertEqual(box.db_rows("bypass_routes"), rows)
 
     def test_certificate_domain_match_fallback_without_ssl_match_hostname(self) -> None:
         with mock.patch.object(test_command.ssl, "match_hostname", new=None, create=True):

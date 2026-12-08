@@ -28,6 +28,10 @@ class ConflictError(ManagerError):
     """Name taken, port busy, connection used by clients."""
 
 
+class ProbePortConflict(ConflictError):
+    """Локальный порт временного SOCKS уже занят."""
+
+
 class StateError(ManagerError):
     """Missing manager.db/config.json, not root, schema newer than code."""
 
@@ -57,6 +61,8 @@ class ExternalCommandError(ManagerError):
 
 class ApplyConfigError(ManagerError):
     """config.json could not be applied (section 3.2)."""
+
+    installation_not_started = False
 
     def __init__(
         self,

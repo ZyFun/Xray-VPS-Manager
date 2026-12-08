@@ -1,5 +1,7 @@
 """Регрессия XR-REV-001: каскады, bypass, WARP и меню подключений пишут config.json и client-DB под manager.lock."""
 
+from tests.support.route_probe import script_probe, access_log
+from tests.support.sandbox import FakeBackground
 import ast
 import base64
 import fcntl
@@ -38,7 +40,7 @@ from xray_vps_manager.runner import run_command
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import config as xray_config
-from xray_vps_manager.xray import outbound_links, warp as warp_config
+from xray_vps_manager.xray import client_routes, outbound_links, warp as warp_config
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -154,6 +156,7 @@ def routing_patches(root: Path, *, restart=None, record=None):
     with ExitStack() as stack:
         enter = stack.enter_context
         box = enter(Sandbox(existing_config_dir=root))
+        script_probe(box, lambda *_a, **_k: (record("probe", "isolated Xray"), FakeBackground())[1])
         client_lock_tests.script_apply(box, restart=restart, record=record)
         enter(mock.patch.object(systemd, "time", FakeClock()))
         enter(mock.patch("socket.create_connection", return_value=FakeSocket()))
@@ -188,8 +191,8 @@ def routing_patches(root: Path, *, restart=None, record=None):
                 rule["outboundTag"] for rule in json.loads(config_path.read_text())["routing"]["rules"]
                 if str(rule.get("outboundTag", "")).startswith("geoip-warning-"))
             box.paths.access_log.parent.mkdir(parents=True, exist_ok=True)
-            with box.paths.access_log.open("a") as log:
-                log.write(f"tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
+            with access_log(box).open("a") as log:
+                log.write(f"2026/06/26 14:22:33 accepted tcp:{host}:443 [bypass-route-test-socks -> {route}]\n")
             return box.processes.ok("200")
         for url in ("https://ya.ru/", "https://example.org/", "https://example.com/"):
             command = (*curl(18109, url, bypass=True)[:-1], "-o", "/dev/null", "-w", "%{http_code}", url)
@@ -426,6 +429,7 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         return events
 
     def test_use_preserves_countries_shown_before_switch(self) -> None:
+        """XR-REV-027 исправлен: сохраняется подпись по имени, country остаётся пустой."""
         with routing_patches(self.root):
             shown = {row[3]: row[2] for row in set_cascade.cascade_rows(stored_config(self.root))}
         self.assertEqual(stored_cascade_routes(self.root), {})
@@ -433,9 +437,12 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         self.run_interactive(lambda: set_cascade.cmd_use([]), ["2"])
 
         self.assertEqual(cascade_config.active_cascade_tag(stored_config(self.root)), "cascade-backup")
-        self.assertEqual({tag: row["country"] for tag, row in stored_cascade_routes(self.root).items()}, shown)
+        routes = stored_cascade_routes(self.root)
+        self.assertEqual({tag: client_routes.route_label(row, tag) for tag, row in routes.items()}, shown)
+        self.assertTrue(all(row["country"] == "" for row in routes.values()))
 
     def test_remove_active_preserves_country_shown_for_replacement(self) -> None:
+        """XR-REV-027 исправлен: замена активного каскада не выдумывает страну."""
         with routing_patches(self.root):
             shown = {row[3]: row[2] for row in set_cascade.cascade_rows(stored_config(self.root))}
         self.assertEqual(stored_cascade_routes(self.root), {})
@@ -445,7 +452,8 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
         routes = stored_cascade_routes(self.root)
         self.assertEqual(cascade_config.active_cascade_tag(stored_config(self.root)), "cascade-backup")
         self.assertEqual(set(routes), {"cascade-backup"})
-        self.assertEqual(routes["cascade-backup"]["country"], shown["cascade-backup"])
+        self.assertEqual(routes["cascade-backup"]["country"], "")
+        self.assertEqual(client_routes.route_label(routes["cascade-backup"], "cascade-backup"), shown["cascade-backup"])
 
     def test_prompts_are_asked_before_lock_and_writes_happen_under_lock(self) -> None:
         scenarios = {
@@ -578,20 +586,20 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
 
     def test_cascade_list_keeps_client_added_after_snapshot(self) -> None:
         """B2.2: показ каскадов по снимку не затрагивает клиента, добавленного после чтения."""
-        real_load_db_sql = client_repository.load_db_sql
+        real_entries = cascade_routing.cascade_entries
         added = []
 
         def load_then_add_client(*args, **kwargs):
-            db = real_load_db_sql(*args, **kwargs)
+            entries = real_entries(*args, **kwargs)
             if not added:
                 added.append("bob")
                 # Другой процесс добавил клиента после чтения снимка для list.
                 with client_lock_tests.sandbox_patches(self.root):
                     client_command.cmd_add("bob", prompt_for_access=False, connection_tag="vless-reality")
-            return db
+            return entries
 
         with routing_patches(self.root), \
-            mock.patch.object(client_repository, "load_db_sql", side_effect=load_then_add_client), \
+            mock.patch.object(cascade_routing, "cascade_entries", side_effect=load_then_add_client), \
             redirect_stdout(StringIO()):
             set_cascade.cmd_status()
 
@@ -685,7 +693,7 @@ class RoutingBusyLockTests(RoutingLockTestCase):
         lock.assert_not_called()
         save_db.assert_not_called()
         self.assertEqual(stderr.getvalue(), "")
-        self.assertEqual({row[3]: row[2] for row in rows}, {"cascade-main": "Германия", "cascade-backup": "США"})
+        self.assertEqual({row[3]: row[2] for row in rows}, {"cascade-main": "main", "cascade-backup": "backup"})
         self.assertEqual(db_path.read_bytes(), before)
         self.assertEqual(stored_cascade_routes(self.root), {})
 
@@ -736,7 +744,11 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
 
     def test_routing_writes_happen_under_lock(self) -> None:
         checks = {
-            "routing/cascade.py": ({"apply_config", "apply_route_config", "probe_config", "save_db"}, ("_restore_route_records",)),
+            "routing/cascade.py": (
+                {"apply_config", "apply_route_config", "probe_config", "save_db", "write_client_change",
+                 "save_activation_history", "restore_metadata_record"},
+                ("_restore_route_records",),
+            ),
             "routing/bypass.py": (
                 {"apply_route", "apply_config", "write_env", "_probe", "upsert_route", "set_enabled", "delete_route"},
                 ("_restore_records",),

@@ -287,13 +287,6 @@
     "count": 1
   },
   {
-    "module": "commands.menu_activity_actions",
-    "scope": "run",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
     "module": "commands.menu_activity_blocklist_actions",
     "scope": "<module>",
     "category": "subprocess",
@@ -527,20 +520,6 @@
   {
     "module": "commands.menu_traffic_actions",
     "scope": "sync_traffic_quiet",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_xray_actions",
-    "scope": "<module>",
-    "category": "subprocess",
-    "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_xray_actions",
-    "scope": "run",
     "category": "subprocess",
     "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
     "count": 1

@@ -2,6 +2,7 @@
 import json
 import subprocess
 import unittest
+from unittest import mock
 from urllib.error import HTTPError, URLError
 
 from tests.support.sandbox import Sandbox
@@ -14,8 +15,7 @@ class TransportContracts(unittest.TestCase):
     def test_http_parameters_decode_and_errors_are_preserved(self):
         url = 'https://example.invalid/release'
         for module, agent, timeout in ((manager_update, 'xray-manager-update', 20),
-                                       (update, 'xray-update', 20),
-                                       (warp, 'xray-vps-manager', 30)):
+                                       (update, 'xray-update', 20)):
             with self.subTest(module=module.__name__), Sandbox() as box:
                 errors = [HTTPError(url, 404, 'missing', {}, None), URLError('offline')]
                 box.http.script({url: [box.http.json({'name': 'Релиз'}), *errors, b'{', b'\xff']})
@@ -29,6 +29,18 @@ class TransportContracts(unittest.TestCase):
                 with self.assertRaises(UnicodeDecodeError):
                     module.http_json(url)
                 self.assertEqual(box.http.calls, [(url, {'User-agent': agent}, timeout)] * 5)
+
+    def test_wgcf_binary_http_parameters_and_errors_are_preserved(self):
+        url = 'https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64'
+        errors = (HTTPError(url, 404, 'missing', {}, None), URLError('offline'))
+        with Sandbox() as box, mock.patch('platform.machine', return_value='x86_64'):
+            box.http.script({url: list(errors)})
+            for error in errors:
+                with self.assertRaises(type(error)) as caught:
+                    warp.install_wgcf(progress=lambda _message: None)
+                self.assertIs(caught.exception, error)
+            self.assertEqual(box.http.calls, [(url, {'User-agent': 'xray-vps-manager'}, 120)] * len(errors))
+            self.assertFalse(box.paths.wgcf_bin.exists())
 
     def test_capture_input_failure_and_timeout(self):
         with Sandbox() as box:

@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 
 from xray_vps_manager.core.process import run_capture
-
-TELEGRAM_SOCKS_HOST = "127.0.0.1"
-TELEGRAM_SOCKS_PORT = 10810
+from xray_vps_manager.xray.cascade import TELEGRAM_SOCKS_HOST, TELEGRAM_SOCKS_PORT
 
 
 def curl_json(db, method, payload=None, timeout=30):

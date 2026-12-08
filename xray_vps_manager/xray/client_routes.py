@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray.config import effective_routing_field, effective_struct_sections, json_field, json_string_field, json_string_list, routing_member
 
 ROUTING_SERVICE = "RoutingService"
 CLIENT_BALANCER_PREFIX = "client-route-"
 XRAY_API_SERVER = "127.0.0.1:10085"
 COUNTRY_MAX_LENGTH = 64
-DEFAULT_ACTIVE_COUNTRY = "Германия"
-DEFAULT_INACTIVE_COUNTRY = "США"
 
 
 def normalize_country(value: str | None) -> str:
@@ -64,21 +64,34 @@ def ensure_routing_service(config: dict[str, Any]) -> bool:
     return True
 
 
+def rule_balancer_tag(rule: dict) -> str:
+    """При явном выходе Xray не использует балансер из того же правила."""
+    return "" if json_string_field(rule, "outboundTag") else json_string_field(rule, "balancerTag")
+
+
 def routing_balancers(config: dict[str, Any]) -> list[dict[str, Any]]:
-    routing = config.setdefault("routing", {})
-    return routing.setdefault("balancers", [])
-
-
-def remove_existing_client_rule(config: dict[str, Any], balancer_tag: str) -> None:
-    rules = cascade_config.routing_rules(config)
-    config["routing"]["rules"] = [rule for rule in rules if rule.get("balancerTag") != balancer_tag]
+    # Повторные непустые массивы наследуют объекты по позиции. Удаление позиции
+    # может перенести настройки соседнего балансера даже при прежнем теге.
+    previous_has_slots = False
+    has_slots = False
+    for section in effective_struct_sections(config, "routing"):
+        for name, value in section.items():
+            if name.casefold() == "balancers":
+                previous_has_slots, has_slots = has_slots, bool(value)
+    # Пустой последний массив тоже нельзя заполнять на месте: исчезнет сам сброс.
+    if previous_has_slots:
+        raise ValidationError("Cannot safely edit overlapping routing balancers. Merge the balancer arrays before changing routes.")
+    routing, key = routing_member(config, "balancers")
+    if routing.get(key) is None:
+        routing[key] = []
+    return routing[key]
 
 
 def upsert_balancer(config: dict[str, Any], balancer_tag: str, selected_tag: str) -> None:
     balancers = routing_balancers(config)
     selected = None
     for balancer in balancers:
-        if balancer.get("tag") == balancer_tag:
+        if json_string_field(balancer, "tag") == balancer_tag:
             selected = balancer
             break
     if selected is None:
@@ -86,9 +99,10 @@ def upsert_balancer(config: dict[str, Any], balancer_tag: str, selected_tag: str
         balancers.append(selected)
     # Keep the persisted config deterministic: the balancer has a single
     # selected candidate, while xray api bo can override it at runtime.
+    for key in tuple(selected):
+        if key.casefold() in {"selector", "fallbacktag", "strategy"}:
+            del selected[key]
     selected["selector"] = [selected_tag]
-    selected.pop("fallbackTag", None)
-    selected.pop("strategy", None)
 
 
 def client_routes_allowed(config: dict[str, Any]) -> bool:
@@ -98,51 +112,86 @@ def client_routes_allowed(config: dict[str, Any]) -> bool:
     (`xray-set-cascade --disable`) past direct. selectedCascadeTag stays in manager.db and
     restores the rules once a cascade is the catch-all again.
     """
-    return bool(cascade_config.active_cascade_tag(config))
+    return bool(cascade_config.effective_cascade_tag(config))
 
 
 def client_route_rule_count(config: dict[str, Any]) -> int:
-    rules = config.get("routing", {}).get("rules", [])
-    return sum(1 for rule in rules if is_client_balancer_tag(rule.get("balancerTag")))
+    rules = effective_routing_field(config, "rules") or ()
+    return sum(1 for rule in rules if is_client_balancer_tag(rule_balancer_tag(rule)))
 
 
 def remove_client_route_config(config: dict[str, Any], balancer_tag: str) -> bool:
-    routing = config.setdefault("routing", {})
     rules = cascade_config.routing_rules(config)
     balancers = routing_balancers(config)
-    routing["rules"] = [rule for rule in rules if rule.get("balancerTag") != balancer_tag]
-    routing["balancers"] = [balancer for balancer in balancers if balancer.get("tag") != balancer_tag]
-    return len(routing["rules"]) != len(rules) or len(routing["balancers"]) != len(balancers)
+    counts = len(rules), len(balancers)
+    rules[:] = [rule for rule in rules if rule_balancer_tag(rule) != balancer_tag]
+    balancers[:] = [balancer for balancer in balancers if json_string_field(balancer, "tag") != balancer_tag]
+    return counts != (len(rules), len(balancers))
 
 
 def insert_client_rule_before_catchall(config: dict[str, Any], emails: list[str], balancer_tag: str) -> None:
     rules = cascade_config.routing_rules(config)
-    rule = {"type": "field", "user": emails, "balancerTag": balancer_tag}
-    index = len(rules)
-    for current_index, current in enumerate(rules):
-        if cascade_config.is_catchall_rule(current):
-            index = current_index
-            break
-    rules.insert(index, rule)
+    index = next((i for i, rule in enumerate(rules) if cascade_config.is_xray_catchall_rule(rule)), len(rules))
+    rules.insert(index, {"type": "field", "user": emails, "balancerTag": balancer_tag})
+
+
+def repair_client_route_after_cascade_removal(config: dict, balancer_tag: str, selected: str, emails: list[str]) -> bool:
+    """Восстановить покрытие credentials до общего маршрута, сохраняя независимые правила и их порядок."""
+    changed = ensure_routing_service(config)
+    balancer = next((item for item in routing_balancers(config) if json_string_field(item, "tag") == balancer_tag), None)
+    if balancer is None:
+        upsert_balancer(config, balancer_tag, selected)
+        changed = True
+    elif json_string_list(json_field(balancer, "selector")) != (selected,):
+        for key in tuple(balancer):
+            if key.casefold() == "selector":
+                del balancer[key]
+        balancer["selector"] = [selected]
+        changed = True
+    rules = cascade_config.routing_rules(config)
+    kept = []
+    missing = set(emails)
+    before_common = True
+    for rule in rules:
+        if before_common and cascade_config.is_xray_catchall_rule(rule):
+            if missing:
+                kept.append({"type": "field", "user": [email for email in emails if email in missing], "balancerTag": balancer_tag})
+            before_common = False
+        users = cascade_config.rule_values(rule, "user")
+        if (rule_balancer_tag(rule) == balancer_tag and users
+                and cascade_config.is_xray_catchall_rule({"network": "tcp,udp", **rule, "user": []})):
+            retain = [user for user in users if user not in emails or (before_common and user in missing)]
+            missing.difference_update(retain)
+            if not retain:
+                continue
+            if retain != users:
+                rule = {**rule, "user": retain}
+        kept.append(rule)
+    if kept != rules:
+        rules[:] = kept
+        changed = True
+    return changed
 
 
 def prepare_client_route_config(
-    config: dict[str, Any], name: str, entry: dict[str, Any], selected_tag: str | None = None
+    config: dict[str, Any], name: str, entry: dict[str, Any], selected_tag: str | None = None,
 ) -> bool | tuple[str, str, str]:
     """Подготовить правило; bool означает завершённое удаление или пропуск.
 
     Email разрешаются сценарием после этой фазы, как и до разделения модуля.
     Снимок нужен для прежнего результата changed, включая подготовительные изменения.
     """
-    if not client_routes_allowed(config):
+    active = cascade_config.effective_cascade_tag(config)
+    if not active:
         return remove_client_route_config(config, client_balancer_tag(name, entry))
-    selected = selected_tag or selected_route_tag(entry) or cascade_config.active_cascade_tag(config)
+    selected = selected_tag or selected_route_tag(entry) or active
     if not selected or not cascade_config.cascade_outbound(config, selected):
         return False
-    before = repr(config.get("api", {})) + repr(config.get("routing", {}))
+    before = repr(config.get("api", {})) + repr(tuple(effective_struct_sections(config, "routing")))
     ensure_routing_service(config)
     balancer_tag = client_balancer_tag(name, entry)
-    remove_existing_client_rule(config, balancer_tag)
+    rules = cascade_config.routing_rules(config)
+    rules[:] = [rule for rule in rules if rule_balancer_tag(rule) != balancer_tag]
     upsert_balancer(config, balancer_tag, selected)
     return before, balancer_tag, selected
 
@@ -154,7 +203,7 @@ def complete_client_route_config(
     before, balancer_tag, selected = prepared
     insert_client_rule_before_catchall(config, emails, balancer_tag)
     entry["selectedCascadeTag"] = selected
-    after = repr(config.get("api", {})) + repr(config.get("routing", {}))
+    after = repr(config.get("api", {})) + repr(tuple(effective_struct_sections(config, "routing")))
     return before != after
 
 
@@ -170,72 +219,76 @@ def ensure_client_route_config(
 
 
 def remove_stale_client_route_config(config: dict[str, Any], expected_balancers: set[str]) -> bool:
-    routing = config.setdefault("routing", {})
-    before = repr(routing)
-    routing["rules"] = [
+    before = repr(tuple(effective_struct_sections(config, "routing")))
+    rules = cascade_config.routing_rules(config)
+    rules[:] = [
         rule
-        for rule in cascade_config.routing_rules(config)
+        for rule in rules
         if not (
-            is_client_balancer_tag(rule.get("balancerTag"))
-            and str(rule.get("balancerTag") or "") not in expected_balancers
+            is_client_balancer_tag(rule_balancer_tag(rule))
+            and rule_balancer_tag(rule) not in expected_balancers
         )
     ]
-    routing["balancers"] = [
+    balancers = routing_balancers(config)
+    balancers[:] = [
         balancer
-        for balancer in routing_balancers(config)
+        for balancer in balancers
         if not (
-            is_client_balancer_tag(balancer.get("tag"))
-            and str(balancer.get("tag") or "") not in expected_balancers
+            is_client_balancer_tag(json_string_field(balancer, "tag"))
+            and json_string_field(balancer, "tag") not in expected_balancers
         )
     ]
-    return before != repr(routing)
+    return before != repr(tuple(effective_struct_sections(config, "routing")))
 
 
 def remove_all_client_route_config(config: dict[str, Any]) -> bool:
-    routing = config.setdefault("routing", {})
-    before = repr(routing)
-    routing["rules"] = [
+    before = repr(tuple(effective_struct_sections(config, "routing")))
+    rules = cascade_config.routing_rules(config)
+    rules[:] = [
         rule
-        for rule in cascade_config.routing_rules(config)
-        if not is_client_balancer_tag(rule.get("balancerTag"))
+        for rule in rules
+        if not is_client_balancer_tag(rule_balancer_tag(rule))
     ]
-    routing["balancers"] = [
+    balancers = routing_balancers(config)
+    balancers[:] = [
         balancer
-        for balancer in routing_balancers(config)
-        if not is_client_balancer_tag(balancer.get("tag"))
+        for balancer in balancers
+        if not is_client_balancer_tag(json_string_field(balancer, "tag"))
     ]
-    return before != repr(routing)
+    return before != repr(tuple(effective_struct_sections(config, "routing")))
 
 
-def remove_unavailable_client_route_config(config: dict[str, Any]) -> bool:
-    routing = config.setdefault("routing", {})
+def remove_unavailable_client_route_config(config: dict[str, Any], *, removed_tag: str | None = None) -> bool:
     configured = set(cascade_config.cascade_tags(config))
-    before = repr(routing)
+    before = repr(tuple(effective_struct_sections(config, "routing")))
     kept_balancer_tags = set()
     kept_balancers = []
     for balancer in routing_balancers(config):
-        tag = str(balancer.get("tag") or "")
+        tag = json_string_field(balancer, "tag")
         if not is_client_balancer_tag(tag):
             kept_balancers.append(balancer)
             continue
         selector = [
-            str(item)
-            for item in (balancer.get("selector") or [])
-            if str(item) in configured
+            item for item in json_string_list(json_field(balancer, "selector")) if item in configured
         ]
         if not selector:
             continue
-        next_balancer = dict(balancer)
+        removed_fallback = removed_tag and json_string_field(balancer, "fallbackTag") == removed_tag
+        next_balancer = {
+            key: value for key, value in balancer.items()
+            if key.casefold() != "selector" and not (removed_fallback and key.casefold() == "fallbacktag")
+        }
         next_balancer["selector"] = selector
         kept_balancer_tags.add(tag)
         kept_balancers.append(next_balancer)
-    routing["balancers"] = kept_balancers
-    routing["rules"] = [
+    routing_balancers(config)[:] = kept_balancers
+    rules = cascade_config.routing_rules(config)
+    rules[:] = [
         rule
-        for rule in cascade_config.routing_rules(config)
+        for rule in rules
         if not (
-            is_client_balancer_tag(rule.get("balancerTag"))
-            and str(rule.get("balancerTag") or "") not in kept_balancer_tags
+            is_client_balancer_tag(rule_balancer_tag(rule))
+            and rule_balancer_tag(rule) not in kept_balancer_tags
         )
     ]
-    return before != repr(routing)
+    return before != repr(tuple(effective_struct_sections(config, "routing")))

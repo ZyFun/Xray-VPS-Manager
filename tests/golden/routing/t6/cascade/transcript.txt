@@ -49,8 +49,8 @@ stdout:
 +-+-+-+-+-+-+
 |#|Name|Country|Tag|Route|Address|
 +-+-+-+-+-+-+
-|1|west|Другая страна|cascade-west|active|example.com:443|
-|2|north|Финляндия|cascade-north|-|cascade.example.com:443|
+|1|north|Финляндия|cascade-north|-|cascade.example.com:443|
+|2|west|Другая страна|cascade-west|active|example.com:443|
 +-+-+-+-+-+-+
 Current catch-all route: cascade-west
 stderr:
@@ -63,7 +63,7 @@ Testing outbound through Xray cascade: cascade-north
 OK https://ifconfig.me/ip -> 192.0.2.10
 OK https://icanhazip.com -> 192.0.2.10
 OK https://checkip.amazonaws.com -> 192.0.2.10
-Test finished. Original config restored.
+Test finished. Working Xray was not changed.
 stderr:
 
 $ xray-set-cascade remove west

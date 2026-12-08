@@ -78,6 +78,25 @@ class MenuInputWithOneEof(StringIO):
 
 
 class MenuXrayActionsTests(unittest.TestCase):
+    def test_torrent_status_preserves_missing_config_errors(self) -> None:
+        with Sandbox() as box:
+            config = box.paths.config
+            open_file = Path.open
+
+            def remove_before_read(path, *args, **kwargs):
+                if path == config:
+                    config.unlink()
+                return open_file(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", remove_before_read):
+                with self.assertRaises(FileNotFoundError) as missing_during_read:
+                    menu_xray_actions.print_torrent_status()
+            self.assertEqual(missing_during_read.exception.filename, str(config))
+
+            with self.assertRaises(SystemExit) as missing_before_read:
+                menu_xray_actions.print_torrent_status()
+            self.assertEqual(missing_before_read.exception.code, f"Config not found: {config}")
+
     def test_sqlite_status_calls_manager_command(self) -> None:
         calls = []
 
@@ -147,6 +166,7 @@ class MenuXrayActionsTests(unittest.TestCase):
                     self.assertIn("MANAGER BACKUPS", result.stdout)
 
     def test_cascade_menu_lists_selects_tests_and_removes_without_child_cli(self) -> None:
+        """VIREI-230: main остаётся №1 после выбора backup, видимый номер используется для теста и удаления."""
         with Sandbox() as box, runtime(box):
             for name in ("main", "backup"):
                 added = box.run_cli("cascade", "add", name, stdin=CASCADE_LINK)
@@ -157,15 +177,18 @@ class MenuXrayActionsTests(unittest.TestCase):
             box.processes.script({"/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n")})
 
             # Маршрутизация → Каскад: список, выбор backup, проба main, удаление main.
-            result = box.run_menu(("3", "1", "1", "3", "2", "5", "2", "6", "2", "0", "0", "0"))
+            result = box.run_menu(("3", "1", "1", "3", "2", "5", "y", "1", "6", "1", "0", "0", "0"))
             self.assertEqual(result.exit_code, 0, result.stderr)
             self.assertEqual(result.stderr, "")
             self.assertIn("Current catch-all route: cascade-main", result.stdout)
             self.assertIn("Active cascade: backup (cascade-backup)", result.stdout)
+            after_selection = result.stdout.split("Active cascade: backup (cascade-backup)", 1)[1]
+            self.assertRegex(after_selection, r"\| 1 \| main\s+\| main\s+\| cascade-main\s+\| -\s+\|")
+            self.assertRegex(after_selection, r"\| 2 \| backup\s+\| backup\s+\| cascade-backup\s+\| active \|")
             self.assertIn("Testing outbound through Xray cascade: cascade-main", result.stdout)
             self.assertIn("Cascade removed: main (cascade-main)", result.stdout)
             self.assertFalse(any(argv[0] == "xray-set-cascade" for argv in box.processes.calls))
-            box.assert_restarted(6)
+            box.assert_restarted(4)
 
     def test_manager_menu_reads_remaining_pipe_commands_after_exec(self) -> None:
         answers = "9\n3\n2\n9\n3\n4\n0\n0\n0\n"

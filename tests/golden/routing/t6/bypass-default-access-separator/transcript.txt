@@ -16,7 +16,7 @@ Test target: https://target.example/
 stderr:
 
 $ xray-set-bypass test edge
-exit: 1
+exit: 0
 stdout:
 Temporary SOCKS inbound: 127.0.0.1:10809
 Temporary route-test SOCKS inbound: 127.0.0.1:18109
@@ -26,6 +26,6 @@ OK forced https://icanhazip.com -> 192.0.2.30
 OK forced https://checkip.amazonaws.com -> 192.0.2.30
 Testing route split through normal Xray rules: https://target.example/ should use geoip-warning-DE; https://example.com/ should not.
 OK route TARGET https://target.example/ -> geoip-warning-DE; HTTP 200
-FAIL route FOREIGN https://example.com/ -> no access.log route; 200
+OK route FOREIGN https://example.com/ -> direct; HTTP 200
+Test finished. Working Xray was not changed.
 stderr:
-ERROR: GeoIP bypass test failed.

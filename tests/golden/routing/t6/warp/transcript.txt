@@ -13,8 +13,8 @@ stderr:
 $ xray-warp create
 exit: 0
 stdout:
-Downloading latest wgcf release from GitHub...
-Installed wgcf: <ROOT>/usr/local/bin/wgcf (wgcf_linux_amd64)
+Downloading wgcf v2.3.1 from GitHub...
+Installed wgcf: <ROOT>/usr/local/bin/wgcf (wgcf_2.3.1_linux_amd64)
 Registering a new WARP account...
 Fixture account registered.
 Generating WireGuard profile...
@@ -45,7 +45,7 @@ Temporary SOCKS inbound: 127.0.0.1:10809
 OK Cloudflare trace -> ip=192.0.2.20 warp=on
 OK IPv4 https://checkip.amazonaws.com -> 192.0.2.20
 OK IPv4 https://icanhazip.com -> 192.0.2.20
-Test finished. Original config restored.
+Test finished. Working Xray was not changed.
 stderr:
 
 $ xray-warp enable
@@ -74,9 +74,9 @@ stderr:
 $ xray-warp verify-disabled
 exit: 1
 stdout:
-Verifying normal Xray route without forcing warp-out...
+Verifying config.json routing in temporary Xray without forcing warp-out...
 stderr:
-ERROR: Normal Xray route still uses WARP: ip=192.0.2.20 warp=on
+ERROR: WireGuard probe requires xray.service to be confirmed stopped: the live service's WireGuard identities cannot be verified. Temporary Xray was not started.
 
 $ xray-warp disable
 exit: 0
@@ -84,15 +84,17 @@ stdout:
 WARP route is disabled.
 Catch-all traffic restored to default direct outbound.
 Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
-Verifying normal Xray route without forcing warp-out...
-OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off
+Disabled configuration was probed in temporary Xray without forcing warp-out.
+Probe scope: configured routing in temporary Xray; live xray.service traffic was not checked.
+OK configured route in temporary Xray does not use WARP -> ip=192.0.2.10 warp=off
 stderr:
 
 $ xray-warp verify-disabled
 exit: 0
 stdout:
-Verifying normal Xray route without forcing warp-out...
-OK normal Xray route does not use WARP -> ip=192.0.2.10 warp=off
+Verifying config.json routing in temporary Xray without forcing warp-out...
+Probe scope: configured routing in temporary Xray; live xray.service traffic was not checked.
+OK configured route in temporary Xray does not use WARP -> ip=192.0.2.10 warp=off
 stderr:
 
 $ xray-warp remove

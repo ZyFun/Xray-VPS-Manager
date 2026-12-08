@@ -365,7 +365,7 @@ def client_route_rows_for_selection(name: str) -> list[dict]:
     client_route_service.sync_routes_from_config(config, db)
     entry = db_clients(db).get(name, {})
     current_tag = client_routes.selected_route_tag(entry)
-    active_tag = cascade_config.active_cascade_tag(config)
+    active_tag = cascade_config.effective_cascade_tag(config)
     rows = []
     for index, item in enumerate(client_route_service.route_options(db, config), start=1):
         tag = str(item["tag"])

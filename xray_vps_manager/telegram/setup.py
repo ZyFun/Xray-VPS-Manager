@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import re
+from contextlib import closing
 from datetime import datetime, timezone
 
 from xray_vps_manager.activity import repository as activity_repository
@@ -12,11 +12,15 @@ from xray_vps_manager.core.errors import ConflictError
 from xray_vps_manager.xray import apply as xray_apply
 from xray_vps_manager.core.locks import manager_lock, telegram_poller_lock
 from xray_vps_manager.core.paths import CONFIG_PATH
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import cascades as sqlite_cascades
+from xray_vps_manager.db.repositories import telegram as sqlite_telegram
 from xray_vps_manager.telegram import api, bot_commands, poller, settings
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.config import ensure_api_rule_first
+from xray_vps_manager.xray.config import ensure_api_rule_first, read_config_snapshot
+from xray_vps_manager.xray.config import load_config as load_xray_config
 
-TELEGRAM_SOCKS_TAG = "telegram-bot-socks"
+TELEGRAM_SOCKS_TAG = cascade_config.TELEGRAM_SOCKS_TAG
 TELEGRAM_SOCKS_HOST = api.TELEGRAM_SOCKS_HOST
 TELEGRAM_SOCKS_PORT = api.TELEGRAM_SOCKS_PORT
 MANAGER_LOCK_TIMEOUT = 60
@@ -28,9 +32,7 @@ def utc_stamp():
 
 
 def load_config():
-    if not CONFIG_PATH.exists():
-        raise FileNotFoundError(f"Config not found: {CONFIG_PATH}")
-    return json.loads(CONFIG_PATH.read_text())
+    return load_xray_config(CONFIG_PATH)
 
 
 def apply_config(config):
@@ -68,8 +70,8 @@ def telegram_proxy_configured(config):
     return has_inbound and has_route
 
 
-def ensure_telegram_proxy_config(config):
-    cascade_tag = cascade_config.selected_cascade_tag(config)
+def ensure_telegram_proxy_config(config, *, history: tuple[str, ...] = ()):
+    cascade_tag = cascade_config.selected_cascade_tag(config, history)
     if not cascade_tag:
         raise RuntimeError("Cascade outbound is not configured. Add cascade first or use direct Telegram route mode.")
 
@@ -99,16 +101,26 @@ def apply_route_mode(mode):
     if mode not in ("direct", "cascade"):
         raise ValueError("Route mode must be direct or cascade.")
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose=f"mode {mode}"):
+        original, config = read_config_snapshot(CONFIG_PATH)
         db = settings.load_db_sql()
         previous_mode = db.get("routeMode", "direct")
-        config = load_config()
-        cascade_tag = ensure_telegram_proxy_config(config) if mode == "cascade" else ""
+        history = ()
+        if mode == "cascade" and not cascade_config.active_cascade_tag(config):
+            with database.report_errors(), closing(database.connect(read_only=True)) as connection:
+                record = sqlite_cascades.activation_history_record(connection)
+                history = sqlite_cascades.activation_history_tags(record)
+        cascade_tag = ensure_telegram_proxy_config(config, history=history) if mode == "cascade" else ""
         changed = True if mode == "cascade" else remove_telegram_proxy_config(config)
         changed = ensure_api_rule_first(config) or changed
+        xray_apply.check_current_config(CONFIG_PATH, original)
         try:
             db["routeMode"] = mode
             settings.save_db_sections(db, ("routeMode",))
-            applied = xray_apply.apply_config(config) if changed else xray_apply.ApplyResult(False)
+            if changed:
+                applied = xray_apply.apply_config(config, expected_original=original)
+            else:
+                xray_apply.check_current_config(CONFIG_PATH, original)
+                applied = xray_apply.ApplyResult(False)
         except BaseException as error:
             # Только routeMode: привязка owner, token и текущие offsets не меняются.
             compensate(error, [("Маршрут Telegram", lambda: settings.save_db_sections(
@@ -281,6 +293,7 @@ def configure_owner(send_test=True):
 
 
 def setup():
+    load_config()
     print("Нужен токен Telegram-бота от @BotFather.")
     print("1. Открой Telegram и найди @BotFather.")
     print("2. Создай бота командой /newbot.")
@@ -288,7 +301,8 @@ def setup():
     token = input("BOT_TOKEN: ").strip()
     if not token or ":" not in token:
         raise ValueError("BOT_TOKEN выглядит некорректно.")
-    current_bot_name = settings.bot_name(settings.load_db_sql())
+    with database.report_errors(), closing(database.connect(database.database_path(), read_only=True)) as connection:
+        current_bot_name = settings.bot_name({"botName": sqlite_telegram.get_setting(connection, "botName")})
 
     print()
     print("BOT_NAME: имя бота в сообщениях пользователям.")
@@ -303,6 +317,7 @@ def setup():
     mode_choice = input("Route mode [1-direct]: ").strip() or "1"
     mode = "cascade" if mode_choice == "2" else "direct"
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="setup"):
+        load_config()
         db = settings.load_db_sql()
         db["token"] = token
         db["botName"] = bot_name

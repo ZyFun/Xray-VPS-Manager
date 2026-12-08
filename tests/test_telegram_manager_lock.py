@@ -240,7 +240,7 @@ class TelegramPollerLockTests(unittest.TestCase):
         self.assertTrue(client_lock_tests.lock_is_free(self.lock_path))
 
     def test_load_client_db_syncs_drift_only_in_memory(self) -> None:
-        """B2.2 исправляет XR-REV-014: раньше первое чтение сохраняло подписи, теперь они только в снимке."""
+        """B2.2 / XR-REV-014: снимок без записи; VIREI-156 / XR-REV-027: без выдуманной страны."""
         db_path = self.root / "manager.db"
         before = db_path.read_bytes()
         with telegram_patches(self.root), \
@@ -251,7 +251,8 @@ class TelegramPollerLockTests(unittest.TestCase):
 
         lock.assert_not_called()
         save_db.assert_not_called()
-        self.assertEqual(db["cascadeRoutes"][CASCADE_TAG]["country"], "США")
+        self.assertEqual(db["cascadeRoutes"][CASCADE_TAG]["country"], "")
+        self.assertEqual(db["cascadeRoutes"][CASCADE_TAG]["label"], CASCADE_TAG.removeprefix("cascade-"))
         self.assertEqual(db_path.read_bytes(), before)
         self.assertNotIn(CASCADE_TAG, stored_routes(self.root))
 

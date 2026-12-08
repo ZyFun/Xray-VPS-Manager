@@ -25,6 +25,12 @@ class LineBatch:
     partial_through: int | None = None
 
 
+def set_owner_mode(path: Path, *, uid: int, gid: int, mode: int) -> None:
+    """Назначить владельца и права уже созданному приватному runtime-файлу/каталогу."""
+    os.chown(path, uid, gid)
+    os.chmod(path, mode)
+
+
 def read_line_batch(
     path: Path, *, inode: int | None, offset: int, limit: int, sealed: bool = False,
     previous_extent: tuple[int, int] | None = None,
@@ -126,6 +132,15 @@ def replace_directory(source: Path, destination: Path, prepare: Optional[Callabl
         raise
     if had_destination:
         _remove_tree(old_dir)
+
+
+def sync_path(path: Path) -> None:
+    """Дождаться записи данных файла или изменений имён в каталоге."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def replace_file(

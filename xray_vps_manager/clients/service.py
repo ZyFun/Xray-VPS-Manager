@@ -293,7 +293,7 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, ini
             actions = []
             if (settling or isinstance(error, KeyboardInterrupt)) and applied and applied.backup:
                 # Apply завершился, а вызов прервали на возврате или после рестарта.
-                actions.append(("Конфигурация Xray", lambda: restore_config_backup(applied.backup)))
+                actions.append(("Конфигурация Xray", lambda: restore_config_backup(applied)))
             actions.append(("Клиентские данные SQLite", lambda: settle_traffic_and_db(restore=True)))
             compensate(error, actions)
 
@@ -638,7 +638,7 @@ def set_route(name, route_value=None):
                 raise
             actions = []
             if applied and applied.backup:
-                actions.append(("Конфигурация Xray", lambda: restore_config_backup(applied.backup, restart=False)))
+                actions.append(("Конфигурация Xray", lambda: restore_config_backup(applied, restart=False)))
             if previous_runtime is not None:
                 actions.append(("Балансер Xray", restore_runtime))
             actions.append(("Клиентские данные SQLite", restore_db))
@@ -663,7 +663,7 @@ def apply_config_and_save_db(config: dict, db: dict, *, deletions=None):
             repository.save_db(db, deletions=deletions)
         except Exception as error:
             try:
-                restore_config_backup(applied.backup)
+                restore_config_backup(applied)
             except Exception as restore_error:
                 raise StateError(
                     f"New config failed: {error}. Restoring backup {applied.backup} also failed: {restore_error}",

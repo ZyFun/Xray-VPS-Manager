@@ -49,6 +49,7 @@ class Paths:
     caddy_srv_www_root: Path
     sshd_config: Path
     sshd_dropin_dir: Path
+    proc_root: Path
 
     @classmethod
     def default(cls) -> Paths:
@@ -92,6 +93,7 @@ class Paths:
             caddy_srv_www_root=Path('/srv/www'),
             sshd_config=Path('/etc/ssh/sshd_config'),
             sshd_dropin_dir=Path('/etc/ssh/sshd_config.d'),
+            proc_root=Path('/proc'),
         )
 
     @property

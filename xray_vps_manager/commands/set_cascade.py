@@ -26,7 +26,7 @@ def outbound_address(outbound):
 
 
 def cascade_rows(config):
-    active = cascade_config.active_cascade_tag(config)
+    active = cascade_config.effective_cascade_tag(config)
     rows = []
     for index, (outbound, country) in enumerate(cascade.cascade_entries(config), start=1):
         tag = outbound.get("tag", "")
@@ -113,7 +113,15 @@ def parse_add_args(args):
     return read_cascade_name(rest), country
 
 
-def read_cascade_country(initial=""):
+def ask_cascade_country(name):
+    value = input(f"Cascade country [{name}]: ").strip()
+    try:
+        return client_routes.normalize_country(value)
+    except ValueError as exc:
+        die(str(exc))
+
+
+def read_cascade_country(initial="", *, name=cascade_config.DEFAULT_CASCADE_NAME):
     if initial:
         try:
             return client_routes.normalize_country(initial)
@@ -121,11 +129,7 @@ def read_cascade_country(initial=""):
             die(str(exc))
     if not sys.stdin.isatty():
         return ""
-    value = input("Cascade country [не указана]: ").strip()
-    try:
-        return client_routes.normalize_country(value)
-    except ValueError as exc:
-        die(str(exc))
+    return ask_cascade_country(name)
 
 
 def read_vless_link():
@@ -143,7 +147,7 @@ def cmd_status():
 
 def cmd_add(args):
     name, initial_country = parse_add_args(args)
-    country = read_cascade_country(initial_country)
+    country = read_cascade_country(initial_country, name=name)
     tag = cascade_config.cascade_tag(name)
     result = cascade.add(name, country, read_vless_link(), warn=report_error)
     print(f"Cascade configured: {name} ({tag})")
@@ -162,15 +166,23 @@ def cmd_add(args):
 def cmd_use(args):
     config = cascade.load_config()
     tag = cascade.tag_for_input(args[0]) if args else choose_cascade_tag(config, "Active cascade")
-    backup = cascade.use(tag, warn=report_error)
-    print(f"Active cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
-    print(f"Backup: {backup}")
+    result = cascade.use(tag, warn=report_error)
+    if result.route == tag:
+        print(f"Active cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
+    else:
+        print(f"Cascade rule configured for {tag}. Current catch-all route: {result.route}")
+    print(f"Backup: {result.backup}")
 
 
-def cmd_country(args):
-    if len(args) < 2:
-        die("Usage: xray-set-cascade country NAME_OR_TAG COUNTRY")
-    tag, country = cascade.set_country(args[0], " ".join(args[1:]))
+def cmd_country(args, choose=False):
+    if choose:
+        tag = choose_cascade_tag(cascade.load_config(), "Cascade country")
+        value = ask_cascade_country(cascade_config.cascade_name_from_tag(tag))
+    else:
+        if len(args) < 2:
+            die("Usage: xray-set-cascade country NAME_OR_TAG COUNTRY")
+        tag, value = args[0], " ".join(args[1:])
+    tag, country = cascade.set_country(tag, value)
     print(f"Cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
     print(f"Country: {country or 'not specified'}")
 
@@ -262,6 +274,8 @@ def main():
             cmd_status()
         elif command in ("add", "set", "replace"):
             cmd_add(rest)
+        elif command == "--country":
+            cmd_add(args)
         elif command in ("use", "switch", "select"):
             cmd_use(rest)
         elif command in ("country", "set-country"):
@@ -275,7 +289,8 @@ def main():
         elif command in ("test-select", "select-test"):
             cmd_test([], choose=True)
         else:
-            cmd_add(args)
+            print_usage()
+            raise SystemExit(1)
     except ManagerError as exc:
         error_exit(exc)
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import grp
+import pwd
+import re
 import subprocess
 import time
 from collections.abc import Iterable
@@ -119,6 +122,7 @@ def restart_unit(
     verify_timeout: float = DEFAULT_VERIFY_TIMEOUT,
     ports: Iterable[tuple[str, int]] = (),
     poll_interval: float = DEFAULT_POLL_INTERVAL,
+    before_start: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Перезапускает unit и проверяет фактический старт (XR-REV-010).
 
@@ -134,12 +138,22 @@ def restart_unit(
     сохранять счётчик при ручном restart из auto-restart (70-R07). Stop исключает гонку со старым процессом
     между reset-failed и новым запуском. Выгруженный после stop сервис допускается только после
     подтверждения его загрузки, покоя и нулевого счётчика через show (VIREI-251).
-    При отключённой проверке сохраняется обычный restart.
+    При отключённой проверке сохраняется обычный restart. Если передан before_start,
+    он проверяет условия вызывающего сценария перед подготовкой и каждым запросом restart.
     """
+    def start():
+        if before_start is not None:
+            before_start()
+        return _run_systemctl(unit, ["restart", unit], timeout=timeout)
+
+    if before_start is not None and verify_timeout > 0:
+        before_start()
     if verify_timeout > 0:
         _prepare_verified_restart(unit, timeout)
-    result = _run_systemctl(unit, ["restart", unit], timeout=timeout)
+    result = start()
     if result.returncode != 0:
+        if before_start is not None:
+            before_start()
         if verify_timeout > 0:
             _prepare_verified_restart(unit, timeout)
         else:
@@ -147,7 +161,7 @@ def restart_unit(
         if retry_delay > 0:
             time.sleep(retry_delay)
 
-        retry = _run_systemctl(unit, ["restart", unit], timeout=timeout)
+        retry = start()
         if retry.returncode != 0:
             stdout = "\n".join(part for part in (result.stdout, retry.stdout) if part).strip()
             stderr = "\n".join(part for part in (result.stderr, retry.stderr) if part).strip()
@@ -211,6 +225,51 @@ def _run_systemctl(unit: str, args: list[str], timeout: float, *, env=None) -> s
 def systemd_unit_state(unit: str, timeout: float = 10) -> dict[str, str]:
     """ActiveState, SubState и NRestarts unit через `systemctl show`."""
     return _systemd_unit_properties(unit, "ActiveState,SubState,NRestarts", timeout)
+
+
+XRAY_IDENTITY_PROPERTIES = 'LoadState,User,Group,SupplementaryGroups,CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges'
+XRAY_STOPPED_PROPERTIES = 'LoadState,ActiveState,SubState,MainPID,ControlPID,Job'
+
+
+def xray_is_stopped() -> bool:
+    """Подтвердить покой службы, не принимая неполный ответ за остановку."""
+    values = _systemd_unit_properties('xray', XRAY_STOPPED_PROPERTIES, 10, show_empty=True)
+    expected = {'LoadState': 'loaded', 'ActiveState': 'inactive', 'SubState': 'dead',
+                'MainPID': '0', 'ControlPID': '0', 'Job': ''}
+    return all(values.get(key) == value for key, value in expected.items())
+
+
+def xray_execution_identity() -> process.ExecutionIdentity:
+    """Эффективные credentials и capability-политика установленного xray.service."""
+    values = _systemd_unit_properties('xray', XRAY_IDENTITY_PROPERTIES, 10, show_empty=True)
+    missing = set(XRAY_IDENTITY_PROPERTIES.split(',')) - values.keys()
+    if missing:
+        raise StateError('Не получены параметры прав xray.service: ' + ', '.join(sorted(missing)))
+    if values['LoadState'] != 'loaded':
+        raise StateError('Служба xray.service не загружена; её права неизвестны.')
+    try:
+        user = values['User'] or 'root'
+        account = pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)
+        group = values['Group']
+        gid = (int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid) if group else account.pw_gid
+        groups = set(os.getgrouplist(account.pw_name, gid))
+        for group in values['SupplementaryGroups'].split():
+            groups.add(int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid)
+    except (KeyError, ValueError, OSError) as error:
+        raise StateError('Не удалось определить пользователя/группы xray.service', detail=str(error)) from error
+    def caps(name):
+        tokens = values[name].lower().split()
+        if any(not re.fullmatch(r'cap_[a-z0-9_]+', item) for item in tokens):
+            raise StateError('Неподдерживаемое значение ' + name + ' xray.service')
+        return tuple(sorted({item.removeprefix('cap_') for item in tokens}))
+    bounding, ambient = caps('CapabilityBoundingSet'), caps('AmbientCapabilities')
+    if not set(ambient) <= set(bounding):
+        raise StateError('AmbientCapabilities не входят в CapabilityBoundingSet xray.service')
+    nnp = values['NoNewPrivileges'].lower()
+    if nnp not in ('yes', 'no', 'true', 'false', '1', '0'):
+        raise StateError('Не получено NoNewPrivileges xray.service')
+    return process.ExecutionIdentity(account.pw_uid, gid, tuple(sorted(groups)), bounding, ambient,
+                                     nnp in ('yes', 'true', '1'))
 
 
 def _finite_seconds(line: str) -> float | None:

@@ -22,7 +22,6 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
     changed = False
     routes = client_repository.db_cascade_routes(db)
     stamp = utc_stamp()
-    active_tag = cascade_config.active_cascade_tag(config)
     for tag in cascade_config.cascade_tags(config):
         existing = routes.get(tag, {})
         if not isinstance(existing, dict):
@@ -35,8 +34,8 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
         if not record.get("label"):
             record["label"] = cascade_config.cascade_name_from_tag(tag) or tag
             changed_record = True
-        if not record.get("country"):
-            record["country"] = client_routes.DEFAULT_ACTIVE_COUNTRY if tag == active_tag else client_routes.DEFAULT_INACTIVE_COUNTRY
+        if record.get("country") is None:
+            record["country"] = ""
             changed_record = True
         if not record.get("created"):
             record["created"] = stamp
@@ -51,7 +50,7 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
 
 
 def assign_default_client_routes(config: dict[str, Any], db: dict[str, Any]) -> bool:
-    active = cascade_config.active_cascade_tag(config)
+    active = cascade_config.effective_cascade_tag(config)
     if not active:
         return False
     configured = set(cascade_config.cascade_tags(config))
@@ -105,7 +104,7 @@ def selected_route_label(db: dict[str, Any], entry: dict[str, Any] | None) -> st
     return client_routes.route_label(record, tag)
 
 
-def ensure_all_client_route_config(config: dict[str, Any], db: dict[str, Any]) -> bool:
+def ensure_all_client_route_config(config: dict[str, Any], db: dict[str, Any], *, after_cascade_removal: bool = False) -> bool:
     changed = sync_routes_from_config(config, db)
     if not client_routes.client_routes_allowed(config):
         return client_routes.remove_all_client_route_config(config) or changed
@@ -117,7 +116,13 @@ def ensure_all_client_route_config(config: dict[str, Any], db: dict[str, Any]) -
     changed = client_routes.remove_stale_client_route_config(config, expected_balancers) or changed
     for name, entry in client_repository.db_clients(db).items():
         if isinstance(entry, dict):
-            changed = ensure_client_route_config(config, name, entry) or changed
+            if after_cascade_removal:
+                changed = client_routes.repair_client_route_after_cascade_removal(
+                    config, client_routes.client_balancer_tag(name, entry), client_routes.selected_route_tag(entry),
+                    client_credentials.client_emails(name, entry),
+                ) or changed
+            else:
+                changed = ensure_client_route_config(config, name, entry) or changed
     return changed
 
 
@@ -149,7 +154,7 @@ def resolve_route_tag(config, db, value):
 
 
 def ensure_client_route_config(
-    config: dict[str, Any], name: str, entry: dict[str, Any], selected_tag: str | None = None
+    config: dict[str, Any], name: str, entry: dict[str, Any], selected_tag: str | None = None,
 ) -> bool:
     prepared = client_routes.prepare_client_route_config(config, name, entry, selected_tag)
     if isinstance(prepared, bool):

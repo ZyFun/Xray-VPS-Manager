@@ -1,9 +1,13 @@
-"""Изменение доступа к BitTorrent под блокировкой менеджера."""
+"""Просмотр и изменение доступа к BitTorrent."""
 
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.xray import torrent
 from xray_vps_manager.xray.apply import ApplyResult, apply_config
 from xray_vps_manager.xray.config import ensure_api_rule_first, load_config
+
+
+def is_blocked() -> bool:
+    return torrent.torrent_block_enabled(load_config())
 
 
 def set_blocked(blocked: bool) -> ApplyResult:

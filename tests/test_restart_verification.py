@@ -614,9 +614,12 @@ class WarpProbeStartFailureTests(unittest.TestCase):
     def start_failure(self):
         return process.SystemdUnitStartError("xray", "xray ActiveState=failed SubState=failed NRestarts=0")
 
-    def patches(self, stack, restart_effects):
+    def patches(self, stack, restart_effects, *, probe_fail=True):
         import base64
         box = self.enterContext(Sandbox())
+        from tests.support.route_probe import script_probe
+        from tests.support.sandbox import FakeBackground
+        script_probe(box, lambda *_a, **_k: FakeBackground(1 if probe_fail else None))
         self.config_path = box.paths.config
         self.original = self.config_path.read_text()
         profile = box.paths.config.parent / "warp" / "wgcf-profile.conf"
@@ -637,7 +640,7 @@ class WarpProbeStartFailureTests(unittest.TestCase):
             'systemctl reset-failed xray': box.processes.ok(),
             'systemctl restart xray': restart,
             'systemctl show --property=ActiveState,SubState,NRestarts xray': show,
-            ('curl', '-4', '--proxy', 'socks5h://127.0.0.1:10809', '--connect-timeout', '8', '--max-time', '20', '-sS', 'https://www.cloudflare.com/cdn-cgi/trace'): box.processes.ok('ip=192.0.2.1\nwarp=on\n'),
+            ('curl', '-4', '--proxy', 'socks5h://127.0.0.1:10809', '--noproxy', '', '--connect-timeout', '8', '--max-time', '20', '-sS', 'https://www.cloudflare.com/cdn-cgi/trace'): box.processes.ok('ip=192.0.2.1\nwarp=on\n'),
         })
         stack.enter_context(mock.patch.object(systemd, 'time', FakeClock()))
         stack.enter_context(mock.patch('time.sleep'))
@@ -646,23 +649,21 @@ class WarpProbeStartFailureTests(unittest.TestCase):
         stack.enter_context(mock.patch("xray_vps_manager.core.process.tcp_port_in_use", return_value=False))
         return box
 
-    def test_batch_start_failure_restores_original_without_applying_warp(self) -> None:
+    def test_batch_start_failure_leaves_original_without_applying_warp(self) -> None:
         """VIREI-127: ошибка запуска общего конфига не является отказом отдельного endpoint."""
         with ExitStack() as stack:
             self.patches(stack, [self.start_failure(), None])
             with self.assertRaises(ApplyConfigError) as caught:
                 warp.enable(progress=print)
         self.assertEqual(caught.exception.stage, "verify")
-        self.assertTrue(caught.exception.restored)
-        self.assertIn("did not start", caught.exception.detail)
-        self.assertIn(self.DOMAIN, self.restarts[0])
-        self.assertIn(self.IPV4, self.restarts[0])
-        self.assertEqual(self.restarts[1:], [self.original])
+        self.assertFalse(caught.exception.restored)
+        self.assertIn("did not start", str(caught.exception))
+        self.assertEqual(self.restarts, [])
         self.assertEqual(self.config_path.read_text(), self.original)
 
-    def test_restore_failure_after_probe_stays_fatal(self) -> None:
+    def test_real_apply_restore_failure_after_probe_stays_fatal(self) -> None:
         with ExitStack() as stack:
-            self.patches(stack, [self.start_failure(), self.start_failure()])
+            self.patches(stack, [self.start_failure(), self.start_failure()], probe_fail=False)
             with self.assertRaises(ApplyConfigError) as caught:
                 warp.enable(progress=print)
             self.assertEqual(caught.exception.stage, "rollback")
@@ -673,7 +674,7 @@ class WarpProbeStartFailureTests(unittest.TestCase):
             box = self.patches(stack, [self.start_failure(), None])
             result = box.run_cli("warp", "verify-disabled")
         self.assertEqual(result.exit_code, 1)
-        self.assertIn("Could not verify that WARP is disabled", result.stderr)
+        self.assertIn("Could not verify the configured route in temporary Xray", result.stderr)
         self.assertIn("did not start", result.stderr)
         self.assertEqual(self.config_path.read_text(), self.original)
 
@@ -683,8 +684,8 @@ class WarpProbeStartFailureTests(unittest.TestCase):
             with self.assertRaises(ApplyConfigError) as caught:
                 warp.test(progress=print, report_failure=print)
             self.assertEqual(caught.exception.stage, "verify")
-            self.assertTrue(caught.exception.restored)
-            self.assertEqual(len(self.restarts), 2)
+            self.assertFalse(caught.exception.restored)
+            self.assertEqual(self.restarts, [])
             self.assertEqual(self.config_path.read_text(), self.original)
 
 

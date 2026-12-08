@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from xray_vps_manager.routing import cascade as cascade_routing
-from xray_vps_manager.commands import menu_activity_actions
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.commands import warp as warp_cli
 from xray_vps_manager.xray import warp
 from xray_vps_manager.db import database
@@ -298,12 +298,11 @@ class ActualDefaultLabelTests(DefaultOutboundTestCase):
         }
         for title, config in scenarios.items():
             with self.subTest(title):
-                menu_activity_actions.apply_xray_geoip_warning_config(config, "CN")
+                values = {}
+                geoip_warning.configure_warning(config, "CN", values)
                 self.assertEqual(bypass_config.configured_bypass_for_warning(config, "CN"), "")
 
-                # Ветка отключения в menu_activity_actions.disable_xray_geoip_routing_region.
-                if not bypass_config.configured_bypass_for_warning(config, "CN"):
-                    bypass_config.remove_geoip_warning_route(config, "CN")
+                geoip_warning.configure_warning(config, "", values)
 
                 self.assertIsNone(bypass_config.outbound_by_tag(config, "geoip-warning-CN"))
                 self.assertFalse(any(rule.get("outboundTag") == "geoip-warning-CN" for rule in config["routing"]["rules"]))
@@ -341,13 +340,9 @@ class WarpProbeOrderTests(unittest.TestCase):
                 probe_configs.clear()
                 (root / "config.json").write_text(json.dumps(live))
 
-                def restart() -> None:
-                    config = json.loads((root / "config.json").read_text())
-                    if any(inbound.get("tag") == inbound_tag for inbound in config.get("inbounds", [])):
-                        probe_configs.append(config)
-
-                with routing_lock_tests.routing_patches(root, restart=restart), redirect_stdout(StringIO()):
+                with routing_lock_tests.routing_patches(root) as box, redirect_stdout(StringIO()):
                     probe()
+                    probe_configs[:] = box.processes.probes
 
                 self.assertEqual(len(probe_configs), 1)
                 config = probe_configs[0]
@@ -384,9 +379,9 @@ class EnsureDirectFirstTests(unittest.TestCase):
 
 
 class ActiveCascadeOrderTests(DefaultOutboundTestCase):
-    """Активный каскад — первый среди `cascade-*` (решение VIREI-64, до VIREI-230), `direct` — первый outbound."""
+    """VIREI-230: выбор каскада не переставляет outbounds, direct остаётся первым."""
 
-    def test_use_moves_cascade_first_among_cascades_only(self) -> None:
+    def test_use_keeps_original_cascade_order(self) -> None:
         config = install_config()
         add_cascade(config, "main")
         add_cascade(config, "backup")
@@ -394,7 +389,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-backup")
 
         self.assertEqual(outbound_tags(config)[0], "direct")
-        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-backup", "cascade-main"])
+        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-main", "cascade-backup"])
 
     def test_warp_disable_restores_last_selected_cascade(self) -> None:
         config = install_config()
@@ -403,7 +398,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-backup")
         enable_warp(config)
 
-        warp.disable_warp_route(config)
+        warp.disable_warp_route(config, previous_catchall="cascade-backup")
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-backup")
         self.assertEqual(outbound_tags(config)[0], "direct")
@@ -415,7 +410,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-nl")
         cascade_routing.set_active_cascade(config, "cascade-backup")
 
-        cascade_routing.remove_cascade(config, "cascade-backup")
+        cascade_routing.remove_cascade(config, "cascade-backup", history=("cascade-backup", "cascade-nl", "cascade-main"))
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-nl")
         self.assertEqual(outbound_tags(config)[0], "direct")

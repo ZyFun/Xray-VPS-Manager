@@ -396,14 +396,16 @@ def write_client_change(conn, db, previous, *, undo_resources: ExitStack, deleti
     changed_clients.update(removed_clients)
     changed_clients.update(name for name, _ in removed_credentials)
     changed_connections = changed_keys("connections")
+    changed_routes = changed_keys("cascadeRoutes")
     if deletions:
         changed_connections.update(deletions.connections)
+        changed_routes.update(deletions.routes)
     undo = ClientUndo.capture(
         conn,
         resources=undo_resources,
         clients=changed_clients,
         connections=changed_connections,
-        routes=changed_keys("cascadeRoutes"),
+        routes=changed_routes,
         removed_clients=removed_clients,
         removed_credentials=removed_credentials,
         removed_connections=deletions.connections if deletions else (),

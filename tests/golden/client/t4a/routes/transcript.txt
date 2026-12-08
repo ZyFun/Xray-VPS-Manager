@@ -4,12 +4,12 @@ exit: 0
 stdout:
 Client cascade routes synchronized.
 Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
-+----------+-------------+---------------+
-| COUNTRY  | TAG         | GLOBAL ACTIVE |
-+----------+-------------+---------------+
-| Германия | cascade-old | yes           |
-| США      | cascade-new | -             |
-+----------+-------------+---------------+
++---------+-------------+---------------+
+| COUNTRY | TAG         | GLOBAL ACTIVE |
++---------+-------------+---------------+
+| new     | cascade-new | -             |
+| old     | cascade-old | yes           |
++---------+-------------+---------------+
 
 stderr:
 
@@ -26,8 +26,8 @@ state:
 -["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", null]
 +["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", "cascade-old"]
 @@ -7,0 +8,2 @@
-+["cascade-new", "США", "new", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
-+["cascade-old", "Германия", "old", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
++["cascade-new", "", "new", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
++["cascade-old", "", "old", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
 --- before/config backups
 +++ after/config backups
 @@ -0,0 +1 @@
@@ -60,14 +60,14 @@ state:
 exit: 0
 stdout:
 Client: alice
-Current country: Германия
+Current country: old
 Current cascade: cascade-old
-+----------+-------------+---------------+
-| COUNTRY  | TAG         | GLOBAL ACTIVE |
-+----------+-------------+---------------+
-| Германия | cascade-old | yes           |
-| США      | cascade-new | -             |
-+----------+-------------+---------------+
++---------+-------------+---------------+
+| COUNTRY | TAG         | GLOBAL ACTIVE |
++---------+-------------+---------------+
+| new     | cascade-new | -             |
+| old     | cascade-old | yes           |
++---------+-------------+---------------+
 
 stderr:
 
@@ -78,7 +78,7 @@ state:
 exit: 0
 stdout:
 Client: alice
-Selected country: США
+Selected country: new
 Cascade: cascade-new
 Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
 Runtime route updated without Xray restart.
@@ -109,7 +109,7 @@ state:
 exit: 0
 stdout:
 Client: alice
-Country already selected: США
+Country already selected: new
 Cascade: cascade-new
 
 stderr:
@@ -121,12 +121,12 @@ state:
 exit: 0
 stdout:
 Client cascade routes are already synchronized.
-+----------+-------------+---------------+
-| COUNTRY  | TAG         | GLOBAL ACTIVE |
-+----------+-------------+---------------+
-| Германия | cascade-old | yes           |
-| США      | cascade-new | -             |
-+----------+-------------+---------------+
++---------+-------------+---------------+
+| COUNTRY | TAG         | GLOBAL ACTIVE |
++---------+-------------+---------------+
+| new     | cascade-new | -             |
+| old     | cascade-old | yes           |
++---------+-------------+---------------+
 
 stderr:
 

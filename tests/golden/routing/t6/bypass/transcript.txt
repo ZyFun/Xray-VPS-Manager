@@ -63,7 +63,7 @@ OK forced https://checkip.amazonaws.com -> 192.0.2.30
 Testing route split through normal Xray rules: https://target.example/ should use geoip-warning-DE; https://example.com/ should not.
 OK route TARGET https://target.example/ -> geoip-warning-DE; HTTP 200
 OK route FOREIGN https://example.com/ -> cascade-north; HTTP 200
-Test finished. Original config restored.
+Test finished. Working Xray was not changed.
 stderr:
 
 $ xray-set-bypass disable edge

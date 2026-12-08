@@ -1,3 +1,4 @@
+from contextlib import closing, nullcontext
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -166,6 +167,33 @@ def journal_mode_of(db_path: Path) -> str:
 
 class SQLiteWalModeTests(unittest.TestCase):
     """VIREI-245: manager.db работает в WAL с synchronous=NORMAL."""
+
+    def test_durable_write_uses_extra_when_reader_prevents_switch_from_delete_to_wal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manager.db"
+            with closing(database.initialize(path)) as reader:
+                self.assertEqual(reader.execute("PRAGMA journal_mode = DELETE").fetchone()[0], "delete")
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM manager_metadata").fetchone()
+                with mock.patch.object(database, "DEFAULT_BUSY_TIMEOUT_MS", 50), \
+                        database.write_session(path, durable=True) as writer:
+                    self.assertEqual(database.journal_mode(writer), "delete")
+                    self.assertEqual(writer.execute("PRAGMA synchronous").fetchone()[0], 3)
+                    writer.execute("INSERT INTO manager_metadata(key, value) VALUES ('sample', 'saved')")
+                    reader.execute("ROLLBACK")
+            with closing(database.connect(path)) as connection:
+                self.assertEqual(connection.execute("SELECT value FROM manager_metadata WHERE key='sample'").fetchone()[0], "saved")
+                self.assertEqual(connection.execute("PRAGMA synchronous").fetchone()[0], 1)
+
+    def test_durable_write_refuses_an_in_memory_journal_before_changing_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manager.db"
+            with closing(database.initialize(path)) as connection:
+                self.assertEqual(connection.execute("PRAGMA journal_mode = MEMORY").fetchone()[0], "memory")
+                with mock.patch.object(database, "session", return_value=nullcontext(connection)), \
+                        self.assertRaisesRegex(StateError, "durable commits: memory"):
+                    with database.write_session(path, durable=True):
+                        self.fail("An in-memory journal cannot protect the history on power loss")
 
     def test_initialized_database_uses_wal_with_normal_sync_on_every_connection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

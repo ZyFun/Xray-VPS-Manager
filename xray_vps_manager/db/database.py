@@ -284,10 +284,16 @@ def write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connec
 
 
 @contextmanager
-def write_session(path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
+def write_session(path: str | Path | None = None, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
     try:
-        with session(path) as connection, write_transaction(connection):
-            yield connection
+        with session(path) as connection:
+            if durable:
+                # EXTRA синхронизирует каталог после удаления rollback journal и равен FULL в WAL.
+                connection.execute("PRAGMA synchronous = EXTRA")
+            with write_transaction(connection):
+                if durable and (mode := journal_mode(connection)) not in ("wal", "delete", "truncate", "persist"):
+                    raise StateError(f"SQLite journal mode does not support durable commits: {mode}")
+                yield connection
     except sqlite3.OperationalError as exc:
         primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
         if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

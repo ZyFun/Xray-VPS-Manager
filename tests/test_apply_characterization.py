@@ -21,6 +21,7 @@ from xray_vps_manager.telegram import setup
 from xray_vps_manager.commands.client_output import client_change_errors
 from xray_vps_manager.core import process
 from xray_vps_manager.core.errors import ApplyConfigError
+from xray_vps_manager.core.locks import manager_lock
 
 def apply_legacy_client_snapshot(config, db):
     with client_change_errors():
@@ -116,6 +117,16 @@ class ApplyCharacterizationTests(unittest.TestCase):
         expected_candidate = deepcopy(candidate)
         if module is client:
             expected_candidate["routing"]["balancers"] = []
+        if module is menu_activity_actions:
+            expected_candidate = json.loads(original)
+            expected_candidate["routing"]["domainStrategy"] = "IPOnDemand"
+            expected_candidate["routing"]["rules"].append(
+                {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-RU"}
+            )
+            expected_candidate["outbounds"].append({"tag": "geoip-warning-RU", "protocol": "freedom"})
+        if module is menu_xray_actions:
+            expected_candidate = json.loads(original)
+            expected_candidate["routing"]["rules"] = [expected_candidate["routing"]["rules"][0]]
         prefix = "config.json.bak."
         new_copy = path.with_name(prefix + "20261006123456789123")
         # В шаге 3 порог ротации — 20 копий.
@@ -151,10 +162,21 @@ class ApplyCharacterizationTests(unittest.TestCase):
             if module is cascade:
                 return cascade.apply_route_config(candidate).backup
             if module is warp:
-                return warp.apply_route_config(candidate).backup
+                with manager_lock(purpose="WARP apply characterization"):
+                    history = warp.CatchallHistory(None, "")
+                    return warp._apply_warp_route(candidate, reason="WARP endpoint", history=history).backup
             if module is bypass:
                 record = {"tag": "bypass-test", "name": "test", "regionCode": "RU"}
                 return bypass.apply_route(candidate, record, box.env()).backup
+            if module in (menu_activity_actions, menu_xray_actions):
+                stdout = StringIO()
+                with mock.patch("builtins.input", return_value="1"), redirect_stdout(stdout):
+                    if module is menu_activity_actions:
+                        menu_activity_actions.set_xray_geoip_routing_region()
+                    else:
+                        menu_xray_actions.set_torrent_block(False)
+                return Path(next(line.removeprefix("Backup: ") for line in stdout.getvalue().splitlines()
+                                 if line.startswith("Backup: ")))
             return module.apply_config(candidate)
 
         with running_xray(box) as connect, redirect_stderr(StringIO()):
@@ -201,9 +223,8 @@ class ApplyCharacterizationTests(unittest.TestCase):
             expected_service = ["restart"] * expected.count("restart")
         self.assertEqual(service_calls, expected_service)
         endpoints = [call.args[0] for call in connect.call_args_list]
-        port = 8443
-        if failure:
-            port = 443
+        live = json.loads(original) if failure else expected_candidate
+        port = live["inbounds"][1]["port"]
         self.assertEqual(endpoints, [("127.0.0.1", 10085), ("127.0.0.1", port)] if verified and expected.count("restart") else [])
         entries = journal.entries
         if module in MIGRATED:
