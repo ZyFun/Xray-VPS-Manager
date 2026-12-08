@@ -3,12 +3,15 @@
 import configparser
 from collections.abc import Iterator
 from copy import deepcopy
+import json
 import re
 
 from xray_vps_manager.core.errors import ConflictError, ValidationError
 from xray_vps_manager.xray import client_routes, socks
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.cascade import WARP_OUTBOUND_TAG, referenced_outbound_tags as _referenced_outbound_tags
+from xray_vps_manager.xray.cascade import (
+    WARP_OUTBOUND_TAG, is_managed_catchall_rule, referenced_outbound_tags as _referenced_outbound_tags,
+)
 from xray_vps_manager.xray.config import inbound_port_ranges
 
 TEST_INBOUND_TAG = "warp-test-socks"
@@ -26,13 +29,7 @@ def outbound_at_endpoint(outbound: dict, endpoint: str) -> dict:
 def disabled_probe_config(config: dict) -> dict:
     """Добавить SOCKS для обычного маршрута без специального правила для него."""
     probe = deepcopy(config)
-    socks.add_inbound(probe, VERIFY_INBOUND_TAG, VERIFY_SOCKS_PORT)
-    routing = probe.setdefault("routing", {})
-    routing["rules"] = [
-        rule for rule in routing.get("rules", [])
-        if rule.get("inboundTag") != VERIFY_INBOUND_TAG
-        and VERIFY_INBOUND_TAG not in (rule.get("inboundTag") if isinstance(rule.get("inboundTag"), list) else ())
-    ]
+    socks.add_ordinary_inbound(probe, VERIFY_INBOUND_TAG, VERIFY_SOCKS_PORT)
     return probe
 
 
@@ -55,6 +52,19 @@ def _balancer_selectors(config: dict) -> tuple[str, ...]:
         for selector in (balancer.get("selector") or ())
         if isinstance(selector, str)
     )
+
+
+def wireguard_identities(outbound: dict | None) -> set[tuple[str, str]]:
+    if not outbound or outbound.get("protocol") != "wireguard":
+        return set()
+    settings = outbound.get("settings", {})
+    key = settings.get("secretKey")
+    return {(key, peer["publicKey"]) for peer in settings.get("peers", []) if key and peer.get("publicKey")}
+
+
+def wireguard_profile_key(outbound: dict) -> frozenset[tuple[str, str]] | str:
+    """Ключи профиля сохраняются при замене endpoint. Без них сравниваются все настройки."""
+    return frozenset(wireguard_identities(outbound)) or json.dumps(outbound.get("settings"), sort_keys=True)
 
 
 def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
@@ -112,12 +122,7 @@ def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = No
         if not outbound:
             continue
         roots.update(_referenced_outbound_tags({"outbounds": [outbound]}))
-        if outbound.get("protocol") == "wireguard":
-            settings = outbound.get("settings", {})
-            key = settings.get("secretKey")
-            for peer in settings.get("peers", []):
-                if key and peer.get("publicKey"):
-                    identities.add((key, peer["publicKey"]))
+        identities.update(wireguard_identities(outbound))
     return identities
 
 
@@ -280,22 +285,42 @@ def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, 
     outbounds.append(outbound)
 
 
+def catchall_to_restore(config: dict) -> str:
+    """Запомнить заменяемое правило, сохранив приоритет отдельного пользовательского."""
+    for rule in cascade_config.routing_rules(config):
+        if is_managed_catchall_rule(rule):
+            return rule["outboundTag"]
+    return cascade_config.effective_catchall_tag(config)
+
+
 def enable_warp_route(config: dict, outbound: dict) -> None:
     upsert_warp_outbound(config, outbound)
     remove_temporary_warp_test_config(config)
     client_routes.remove_all_client_route_config(config)
-    cascade_config.remove_managed_catchall_routes(config)
-    cascade_config.append_catchall_route(config, WARP_OUTBOUND_TAG)
+    cascade_config.replace_managed_catchall_route(config, WARP_OUTBOUND_TAG)
 
 
-def disable_warp_route(config: dict) -> bool:
+def disable_warp_route(config: dict, previous_catchall: str | None = None) -> bool:
     changed = remove_temporary_warp_test_config(config)
-    changed = cascade_config.remove_managed_catchall_routes(config) or changed
     changed = cascade_config.ensure_direct_first(config) or changed
-    cascade_tag = cascade_config.first_cascade_tag(config)
-    if cascade_tag:
-        cascade_config.append_catchall_route(config, cascade_tag)
-        changed = True
+    rules = cascade_config.routing_rules(config)
+    for index, rule in enumerate(rules):
+        if not cascade_config.is_xray_catchall_rule(rule, WARP_OUTBOUND_TAG):
+            continue
+        kept = [candidate for candidate in rules[index + 1:]
+                if not cascade_config.is_xray_catchall_rule(candidate, WARP_OUTBOUND_TAG)]
+        other_rules = [*rules[:index], *kept]
+        if previous_catchall is None or (previous_catchall and not any(
+            outbound.get("tag") == previous_catchall for outbound in config.get("outbounds", [])
+        )):
+            previous_catchall = cascade_config.first_cascade_tag(config)
+        if previous_catchall and not any(
+            is_managed_catchall_rule(candidate) or cascade_config.is_xray_catchall_rule(candidate, previous_catchall)
+            for candidate in other_rules
+        ):
+            other_rules.insert(index, {**rule, "outboundTag": previous_catchall})
+        config["routing"]["rules"] = other_rules
+        return True
     return changed
 
 
@@ -304,16 +329,6 @@ def remove_warp_outbound(config: dict) -> bool:
     after = [item for item in before if item.get("tag") != WARP_OUTBOUND_TAG]
     config["outbounds"] = after
     return len(after) != len(before)
-
-
-def _remove_inbound_routes(config: dict, tag: str) -> None:
-    rules = cascade_config.routing_rules(config)
-    kept = []
-    for rule in rules:
-        if tag in cascade_config.rule_values(rule, "inboundTag"):
-            continue
-        kept.append(rule)
-    config["routing"]["rules"] = kept
 
 
 def _remove_inbound(config: dict, tag: str) -> bool:
@@ -328,8 +343,5 @@ def remove_temporary_warp_test_config(config: dict) -> bool:
     for tag in (TEST_INBOUND_TAG, VERIFY_INBOUND_TAG):
         if any(item.get("tag") == tag for item in config.get("inbounds", [])):
             changed = _remove_inbound(config, tag) or changed
-        rules = config.get("routing", {}).get("rules", [])
-        if any(tag in cascade_config.rule_values(rule, "inboundTag") for rule in rules):
-            _remove_inbound_routes(config, tag)
-            changed = True
+        changed = socks.remove_inbound_from_rules(config, tag) or changed
     return changed

@@ -324,7 +324,7 @@ def set_region(
             env_values = settings.read_env()
             conflict = None
             enabled = record.get("enabled")
-            if enabled and old_region:
+            if enabled and old_region and old_region.upper() != region.upper():
                 bypass_config.disable_bypass_route(config, tag, old_region, env_values=env_values)
             record["regionCode"] = region
             record["regionLabel"] = label
@@ -407,31 +407,6 @@ def notify_config_event(event: str, record: dict, *, warn: Report) -> None:
         warn(f"WARN: Telegram bypass config notification skipped: {exc}")
 
 
-def _disable_conflicting_region_route(
-    connection,
-    config: dict,
-    tag: str,
-    region_code: str,
-    *,
-    replace: bool,
-    confirmed_tag: str = "",
-    env_values: dict[str, str],
-) -> dict | None:
-    conflict = sqlite_bypass.active_route_for_region(connection, region_code)
-    if not conflict or conflict.get("tag") == tag:
-        return None
-    if not replace and not (confirmed_tag and conflict.get("tag") == confirmed_tag):
-        # Under manager.lock only the route confirmed before the lock may be replaced.
-        raise _region_conflict(conflict, region_code)
-    bypass_config.disable_bypass_route(
-        config,
-        str(conflict.get("tag") or ""),
-        str(conflict.get("regionCode") or region_code),
-        env_values=env_values,
-    )
-    return conflict
-
-
 def _apply_enable(
     connection,
     config: dict,
@@ -442,17 +417,14 @@ def _apply_enable(
     env_values: dict[str, str],
 ) -> dict | None:
     region = bypass_config.normalize_region_code(str(record.get("regionCode") or ""))
-    conflict = _disable_conflicting_region_route(
-        connection,
-        config,
-        str(record.get("tag") or ""),
-        region,
-        replace=replace,
-        confirmed_tag=confirmed_tag,
-        env_values=env_values,
-    )
+    tag = str(record.get("tag") or "")
+    conflict = sqlite_bypass.active_route_for_region(connection, region)
+    if conflict and conflict.get("tag") == tag:
+        conflict = None
+    if conflict and not replace and not (confirmed_tag and conflict.get("tag") == confirmed_tag):
+        raise _region_conflict(conflict, region)
     bypass_config.ensure_geoip_domain_strategy(config, env_values)
-    bypass_config.apply_bypass_route(config, str(record.get("tag") or ""), region)
+    bypass_config.apply_bypass_route(config, tag, region)
     return conflict
 
 
@@ -476,13 +448,8 @@ def _ensure_test_ports_available(config: dict) -> None:
 
 def add_test_inbounds(config: dict, outbound_tag: str) -> None:
     _ensure_test_ports_available(config)
-    # Вход обычного маршрута не должен наследовать правило старой пробы.
-    config.setdefault("routing", {})["rules"] = [
-        rule for rule in bypass_config.routing_rules(config)
-        if ROUTE_TEST_INBOUND_TAG not in bypass_config.rule_values(rule, "inboundTag")
-    ]
     route_test.add_forced_inbound(config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, outbound_tag)
-    socks.add_inbound(config, ROUTE_TEST_INBOUND_TAG, ROUTE_TEST_SOCKS_PORT)
+    socks.add_ordinary_inbound(config, ROUTE_TEST_INBOUND_TAG, ROUTE_TEST_SOCKS_PORT)
 
 
 def _access_log_offset(log_path: Path | None = None) -> int:

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from enum import Enum, auto
+from graphlib import CycleError, TopologicalSorter
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
 import re
 from typing import Any, Iterable
 
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray import client_routes
+from xray_vps_manager.xray import client_routes, warp
 
 BYPASS_TAG_PREFIX = "bypass-"
 GEOIP_WARNING_OUTBOUND_PREFIX = "geoip-warning-"
@@ -169,16 +172,11 @@ def is_client_route_rule(rule: dict[str, Any]) -> bool:
     return str(rule.get("balancerTag") or "").startswith(client_routes.CLIENT_BALANCER_PREFIX)
 
 
-def is_managed_catchall_rule(rule: dict[str, Any]) -> bool:
-    tag = rule.get("outboundTag")
-    return cascade_config.is_managed_catchall_tag(tag) and cascade_config.is_catchall_rule(rule)
-
-
 def insert_before_client_or_catchall(config: dict[str, Any], rule: dict[str, Any]) -> None:
     rules = routing_rules(config)
     insert_index = len(rules)
     for index, existing in enumerate(rules):
-        if is_client_route_rule(existing) or is_managed_catchall_rule(existing):
+        if is_client_route_rule(existing) or cascade_config.is_xray_catchall_rule(existing):
             insert_index = index
             break
     rules.insert(insert_index, rule)
@@ -205,23 +203,24 @@ def ensure_geoip_warning_rule(config: dict[str, Any], region_code: str) -> None:
     tag = geoip_warning_tag(region_code)
     rules = routing_rules(config)
     kept: list[dict[str, Any]] = []
-    found = False
+    found = None
+    global_before_warning = False
     for rule in rules:
         if is_geoip_warning_rule_for_region(rule, region_code):
-            if found:
+            if found is not None:
                 continue
-            updated = dict(rule)
-            updated["outboundTag"] = tag
-            kept.append(updated)
-            found = True
-            continue
+            found = rule
+            if global_before_warning:
+                continue
+        elif found is None and cascade_config.is_xray_catchall_rule(rule):
+            global_before_warning = True
         kept.append(rule)
     config["routing"]["rules"] = kept
-    if found:
+    if found is not None and not global_before_warning:
         return
     insert_before_client_or_catchall(
         config,
-        {
+        found if found is not None else {
             "type": "field",
             "ip": [geoip_rule_value(region_code)],
             "outboundTag": tag,
@@ -276,9 +275,6 @@ def current_catchall_source_outbound(config: dict[str, Any], fallback: dict[str,
             return outbound
     if fallback:
         return fallback
-    active = cascade_config.active_cascade_outbound(config)
-    if active:
-        return active
     # Without a catch-all rule the copy keeps the actual default route and does not reorder outbounds.
     # A copy of bypass-* (or of an outbound with the same settings) would be taken for a bypass marker of the region.
     default = cascade_config.default_outbound(config)
@@ -325,24 +321,248 @@ def warning_tags(config: dict[str, Any]) -> list[str]:
     return sorted(str(tag) for tag in tags if tag)
 
 
+def _references_any_outbound(config: dict, outbound: dict, targets: set[str]) -> bool:
+    pending = cascade_config.referenced_outbound_tags({"outbounds": [outbound]})
+    seen = set()
+    while pending:
+        tag = pending.pop()
+        if tag in targets:
+            return True
+        seen.add(tag)
+        linked = outbound_by_tag(config, tag)
+        if linked:
+            pending.update(cascade_config.referenced_outbound_tags({"outbounds": [linked]}) - seen)
+    return False
+
+
+@dataclass(frozen=True)
+class BalancerSources:
+    tag: str
+    outbounds: dict[str, dict]
+    fallback: str
+
+
+def effective_balancer_sources(config: dict) -> BalancerSources:
+    tag = cascade_config.effective_balancer_tag(config)
+    if not tag:
+        return BalancerSources("", {}, "")
+    balancer = next((item for item in config["routing"].get("balancers", []) if item.get("tag") == tag), {})
+    selected = balancer.get("selector")
+    if isinstance(selected, str):
+        selected = selected.split(",")
+    selectors = tuple(value for value in (selected or ()) if isinstance(value, str))
+    fallback = balancer.get("fallbackTag") or ""
+    outbounds = {
+        name: copy.deepcopy(item) for item in config.get("outbounds", [])
+        if isinstance(name := item.get("tag"), str) and (name.startswith(selectors) or name == fallback)
+    }
+    return BalancerSources(tag, outbounds, fallback)
+
+
+def _fixed_outbound(candidates: Iterable[dict]) -> dict | None:
+    options = iter(candidates)
+    first = next(options, None)
+    return first if first and all(outbounds_equivalent(first, item) for item in options) else None
+
+
+def _enabled_bypass_source(config: dict, region: str, enabled_routes) -> dict | None:
+    route = enabled_route_for_region(enabled_routes, region)
+    return bypass_outbound(config, str(route.get("tag") or "")) if route else None
+
+
+@dataclass
+class WarningSourceGraph:
+    outbounds: dict[str, dict]
+    unavailable: set[str]
+
+    def wireguard_profiles(self, source: dict) -> frozenset | None:
+        """Профили во всей достижимой цепочке. None означает недоступную зависимость или цикл."""
+        profiles = set()
+        if source.get("protocol") == "wireguard":
+            profiles.add(warp.wireguard_profile_key(source))
+        pending = cascade_config.referenced_outbound_tags({"outbounds": [source]})
+        dependencies = {}
+        while pending:
+            tag = pending.pop()
+            if tag in self.unavailable:
+                return None
+            outbound = self.outbounds.get(tag)
+            if outbound is None:
+                return None
+            if outbound.get("protocol") == "wireguard":
+                profiles.add(warp.wireguard_profile_key(outbound))
+            dependencies[tag] = cascade_config.referenced_outbound_tags({"outbounds": [outbound]})
+            pending.update(dependencies[tag] - dependencies.keys())
+        try:
+            TopologicalSorter(dependencies).prepare()
+        except CycleError:
+            return None
+        return frozenset(profiles)
+
+    def balancer_sources(self, candidates: dict[str, dict], marker: dict | None) -> tuple[dict[str, dict], dict | None]:
+        independent = {}
+        transports = set()
+        for tag, outbound in candidates.items():
+            source = self.outbounds.get(tag, outbound)
+            if tag not in self.unavailable and (profiles := self.wireguard_profiles(source)) is not None:
+                independent[tag] = source
+                transports.add(profiles)
+        return independent, marker if marker and self.wireguard_profiles(marker) in transports else None
+
+
+def _omit_defaults(values: dict, defaults: dict) -> None:
+    for key, default in defaults.items():
+        if values.get(key) in (None, default):
+            values.pop(key, None)
+
+
+def _normalize_warning_sockopt(sockopt: dict) -> None:
+    """Сравнить эффективные режимы сокета, сохранив пользовательские параметры TCP маркера."""
+    for key, default in (("domainStrategy", "asis"), ("addressPortStrategy", "none"), ("tproxy", "off")):
+        value = sockopt.get(key)
+        if isinstance(value, str):
+            sockopt[key] = value.lower() or default
+    happy = sockopt.get("happyEyeballs")
+    if isinstance(happy, dict):
+        _omit_defaults(happy, {"prioritizeIPv6": False, "tryDelayMs": 0, "interleave": 1, "maxConcurrentTry": 4})
+    _omit_defaults(sockopt, {
+        "domainStrategy": "asis", "addressPortStrategy": "none", "tproxy": "off", "dialerProxy": "",
+        "mark": 0, "interface": "", "acceptProxyProtocol": False, "penetrate": False,
+        "v6only": False, "tcpMptcp": False, "customSockopt": [], "trustedXForwardedFor": [], "happyEyeballs": {},
+    })
+    for key in ("tcpKeepAliveIdle", "tcpKeepAliveInterval", "tcpUserTimeout", "tcpMaxSeg",
+                "tcpNoDelay", "tcpFastOpen", "tcpCongestion", "tcpWindowClamp"):
+        sockopt.pop(key, None)
+
+
+def _normalize_warning_stream(stream: dict) -> None:
+    """Оставить параметры пути. Xray использует TCP без защиты по умолчанию."""
+    network = stream.get("network")
+    if network is None or (isinstance(network, str) and network.lower() in ("tcp", "raw")):
+        stream.pop("network", None)
+    security = stream.get("security")
+    if security is None or (isinstance(security, str) and security.lower() in ("", "none")):
+        stream.pop("security", None)
+    raw = stream.pop("rawSettings", None)
+    if raw is not None:
+        stream["tcpSettings"] = raw
+    tcp = stream.get("tcpSettings")
+    if isinstance(tcp, dict):
+        _omit_defaults(tcp, {"header": {"type": "none"}, "acceptProxyProtocol": False})
+    sockopt = stream.get("sockopt")
+    if isinstance(sockopt, dict):
+        _normalize_warning_sockopt(sockopt)
+    _omit_defaults(stream, {"tcpSettings": {}, "sockopt": {}})
+
+
+def _fixed_warning_route(outbound: dict) -> dict:
+    """Сравнить путь однозначного выхода с маркером с собственными параметрами TCP."""
+    route = outbound_without_tag(outbound)
+    route.pop("sendThrough", None)
+    settings = route.get("settings")
+    if route.get("protocol") == "freedom":
+        if isinstance(settings, dict):
+            domain_strategy = settings.pop("domainStrategy", "")
+            strategy = settings.pop("targetStrategy", "") or domain_strategy
+            if isinstance(strategy, str):
+                strategy = strategy.lower()
+            if strategy not in ("", "asis", None):
+                settings["targetStrategy"] = strategy
+            redirect = _freedom_redirect(settings)
+            if redirect == ("", 0):
+                settings.pop("redirect", None)
+            elif redirect is not None:
+                host, port = redirect
+                settings["redirect"] = (_route_host(host, keep_trailing_dot=True) if host else None, port)
+            _omit_defaults(settings, {"userLevel": 0, "proxyProtocol": 0})
+        _omit_defaults(route, {"settings": {}})
+    if route.get("protocol") == "wireguard":
+        route["settings"] = warp.wireguard_profile_key(outbound)
+    stream = route.get("streamSettings")
+    if isinstance(stream, dict):
+        _normalize_warning_stream(stream)
+    _omit_defaults(route, {"streamSettings": {}})
+    return route
+
+
+def ordinary_warning_outbound(config: dict, region: str, *, previous_balancer: BalancerSources | None = None,
+                             removed_tag: str | None = None, fallback_source: dict | None = None,
+                             reuse_marker: bool = True, graph: WarningSourceGraph | None = None) -> dict:
+    """Выбрать фиксированный источник без регионального bypass с учётом изменения выходов балансера."""
+    rule = cascade_config.effective_catchall_rule(config)
+    marker_tag = geoip_warning_tag(region)
+    if rule is None or rule.get("outboundTag"):
+        if rule is None:
+            outbound = current_catchall_source_outbound(config, fallback=fallback_source)
+        elif graph is not None:
+            outbound = graph.outbounds.get(rule["outboundTag"])
+        else:
+            outbound = outbound_by_tag(config, rule["outboundTag"])
+        if outbound is None:
+            raise ValidationError(f"Cannot find the outbound for {marker_tag}.")
+        if graph is not None:
+            tag = rule["outboundTag"] if rule else outbound.get("tag", "")
+            source = graph.outbounds.get(tag, outbound)
+            if tag in graph.unavailable or graph.wireguard_profiles(source) is None:
+                raise ValidationError(f"Cannot choose an independent outbound for {marker_tag} from {outbound.get('tag')}.")
+            return source
+        if removed_tag and _references_any_outbound(config, outbound, {removed_tag}):
+            raise ValidationError(f"Outbound {outbound.get('tag')} for {marker_tag} depends on removed {removed_tag}.")
+        return outbound
+
+    current = effective_balancer_sources(config)
+    candidates = current.outbounds
+    marker = outbound_by_tag(config, marker_tag) if reuse_marker else None
+    if graph is not None:
+        candidates, marker = graph.balancer_sources(candidates, marker)
+    if marker and graph is None and removed_tag and _references_any_outbound(config, marker, {removed_tag}):
+        marker = None
+    complete = not current.fallback or current.fallback in current.outbounds
+    fixed = _fixed_outbound(candidates.values()) if complete else None
+    if marker and previous_balancer == current:
+        if graph is None or fixed is None or _fixed_warning_route(marker) == _fixed_warning_route(fixed):
+            return marker
+    if fixed and not (graph is None and removed_tag and _references_any_outbound(config, fixed, {removed_tag})):
+        return fixed
+
+    if marker:
+        if previous_balancer is None:
+            return marker
+        if previous_balancer.tag == current.tag and complete:
+            if any(name != marker_tag and outbounds_equivalent(marker, item) for name, item in candidates.items()):
+                return marker
+            # Если клон однозначно указывал на заменённый выход, следуем за его настройками.
+            # Порядок выходов не определяет выбор динамической стратегии.
+            updated = _fixed_outbound(
+                candidates[name] for name, old in previous_balancer.outbounds.items()
+                if name != marker_tag and name in candidates and outbounds_equivalent(marker, old)
+            )
+            if updated and not (graph is None and removed_tag and _references_any_outbound(config, updated, {removed_tag})):
+                return updated
+    detail = f" after removing {removed_tag}" if removed_tag else ""
+    raise ValidationError(f"Cannot choose a fixed outbound for {marker_tag} from balancer {current.tag}{detail}.")
+
+
 def warning_source_outbound(
     config: dict[str, Any],
     region_code: str,
     *,
     source_outbound: dict[str, Any] | None = None,
     enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+    previous_balancer: BalancerSources | None = None,
+    removed_tag: str | None = None,
+    graph: WarningSourceGraph | None = None,
 ) -> dict[str, Any]:
-    route = enabled_route_for_region(enabled_routes, region_code)
-    if route:
-        outbound = bypass_outbound(config, str(route.get("tag") or ""))
-        if outbound:
-            return outbound
+    if (outbound := _enabled_bypass_source(config, region_code, enabled_routes)) is not None:
+        return outbound
     if enabled_routes is None:
         existing = outbound_by_tag(config, geoip_warning_tag(region_code))
         matched_bypass = matching_bypass_outbound_for_warning(config, existing)
         if matched_bypass:
             return matched_bypass
-    return current_catchall_source_outbound(config, fallback=source_outbound)
+    return ordinary_warning_outbound(config, region_code, previous_balancer=previous_balancer,
+                                    removed_tag=removed_tag, fallback_source=source_outbound,
+                                    graph=graph)
 
 
 def sync_geoip_warning_outbounds(
@@ -350,26 +570,52 @@ def sync_geoip_warning_outbounds(
     *,
     source_outbound: dict[str, Any] | None = None,
     enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
-) -> None:
+    previous_balancer: BalancerSources | None = None,
+    removed_tag: str | None = None,
+    check_wireguard_source: bool = False,
+) -> bool:
     tags = warning_tags(config)
     if not tags:
-        return
+        return False
+    if enabled_routes is not None and not isinstance(enabled_routes, dict):
+        enabled_routes = tuple(enabled_routes)
+    graph = None
+    if check_wireguard_source:
+        # Используем привязки bypass, которые получит итоговый config.json.
+        # Обычные маркеры до выбора их источников не подтверждают друг друга.
+        outbounds = {item["tag"]: item for item in config.get("outbounds", []) if item.get("tag")}
+        bound = {tag: source for tag in tags
+                 if (source := _enabled_bypass_source(config, region_from_geoip_warning_tag(tag), enabled_routes))}
+        unavailable = set(tags) - bound.keys()
+        if removed_tag:
+            unavailable.add(removed_tag)
+        graph = WarningSourceGraph(outbounds | bound, unavailable)
     sources = {
         tag: warning_source_outbound(
             config,
             region_from_geoip_warning_tag(tag),
             source_outbound=source_outbound,
-            enabled_routes=enabled_routes,
+            enabled_routes=enabled_routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
+            graph=graph,
         )
         for tag in tags
     }
-    config["outbounds"] = [
-        outbound
-        for outbound in config.get("outbounds", [])
-        if not is_geoip_warning_tag(outbound.get("tag"))
-    ]
-    for tag in tags:
-        config.setdefault("outbounds", []).append(clone_outbound_with_tag(sources[tag], tag))
+    if graph is not None:
+        final = WarningSourceGraph(graph.outbounds | sources, {removed_tag} if removed_tag else set())
+        for tag, source in sources.items():
+            if final.wireguard_profiles(source) is None:
+                raise ValidationError(f"Cannot resolve outbound dependencies for {tag} in the final routing configuration.")
+    changed = False
+    for tag, source in sources.items():
+        existing = outbound_by_tag(config, tag)
+        if not outbounds_equivalent(existing, source):
+            replacement = clone_outbound_with_tag(source, tag)
+            if existing is None:
+                config.setdefault("outbounds", []).append(replacement)
+            else:
+                config["outbounds"][config["outbounds"].index(existing)] = replacement
+            changed = True
+    return changed
 
 
 def apply_bypass_route(config: dict[str, Any], tag: str, region_code: str) -> None:
@@ -402,7 +648,7 @@ def disable_bypass_route(
         remove_tagged_outbounds(config, tag)
     cascade_config.ensure_direct_first(config)
     if keep_warning:
-        ensure_geoip_warning_outbound(config, region, current_catchall_source_outbound(config))
+        ensure_geoip_warning_outbound(config, region, ordinary_warning_outbound(config, region, reuse_marker=False))
         ensure_geoip_warning_rule(config, region)
         ensure_geoip_domain_strategy(config, env_values)
     else:
@@ -480,11 +726,11 @@ class ForeignRoute(Enum):
     UNVERIFIED_OUTBOUND = auto()
 
 
-def _route_host(host: str) -> str | IPv4Address | IPv6Address:
+def _route_host(host: str, *, keep_trailing_dot: bool = False) -> str | IPv4Address | IPv6Address:
     try:
         address = ip_address(host)
     except ValueError:
-        return host.removesuffix(".").lower()
+        return (host if keep_trailing_dot else host.removesuffix(".")).lower()
     if isinstance(address, IPv6Address) and address.ipv4_mapped:
         return address.ipv4_mapped
     return address
@@ -500,15 +746,15 @@ def matches_access_log_destination(target: str, host: str, port: int) -> bool:
     return _route_host(logged_host) == _route_host(host)
 
 
-def _redirect_destination(destination: tuple[str, int], settings: object) -> tuple[str, int] | None:
-    """Применить freedom.redirect к текущему назначению; None означает некорректный override."""
+def _freedom_redirect(settings: object) -> tuple[str, int] | None:
+    """Пустой хост и нулевой порт наследуются от назначения. None означает ошибку разбора."""
     if settings is None:
-        return destination
+        return "", 0
     if not isinstance(settings, dict):
         return None
     redirect = settings.get("redirect")
     if redirect is None or redirect == "":
-        return destination
+        return "", 0
     if not isinstance(redirect, str):
         return None
     match = re.fullmatch(r"(?:\[([^\[\]]*)\]|([^:\[\]]*)):([0-9]+)", redirect)
@@ -528,6 +774,14 @@ def _redirect_destination(destination: tuple[str, int], settings: object) -> tup
         address = _route_host(host)
         if not isinstance(address, str) and address.is_unspecified:
             host = ""
+    return host, port
+
+
+def _redirect_destination(destination: tuple[str, int], settings: object) -> tuple[str, int] | None:
+    override = _freedom_redirect(settings)
+    if override is None:
+        return None
+    host, port = override
     return host or destination[0], port or destination[1]
 
 
@@ -573,13 +827,11 @@ def _copied_warning_uses_bypass(
     config: dict, routes: dict[str, dict], warning: dict, region: str, warning_region: str,
 ) -> bool | None:
     """Определить назначение копии по её настройкам. None означает неподтверждённый источник."""
-    # Канонический поиск catch-all заполняет defaults в routing; диагностика читает снимок.
-    routing = dict(config.get("routing", {}))
-    catchall_tag = cascade_config.current_catchall_tag({"routing": routing})
-    current = (
-        outbound_by_tag(config, catchall_tag)
-        if catchall_tag else cascade_config.default_outbound(config)
-    )
+    routing = config.get("routing", {})
+    rule = cascade_config.effective_catchall_rule(config)
+    current = cascade_config.default_outbound(config) if rule is None else None
+    if rule and rule.get("outboundTag"):
+        current = outbound_by_tag(config, rule["outboundTag"])
     if _matches_ordinary_outbound(current, warning):
         return False
     matched_bypass = matching_bypass_outbound_for_warning(config, warning)

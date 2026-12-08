@@ -15,6 +15,22 @@ def get_metadata(connection: sqlite3.Connection, key: str, default: str = "") ->
     return _get_key_value(connection, "manager_metadata", key, default)
 
 
+def get_metadata_record(connection: sqlite3.Connection, key: str) -> tuple[str, str] | None:
+    row = connection.execute("SELECT value, updated_at FROM manager_metadata WHERE key = ?", (key,)).fetchone()
+    return (row["value"], row["updated_at"]) if row is not None else None
+
+
+def restore_metadata_record(connection: sqlite3.Connection, key: str, record: tuple[str, str] | None) -> None:
+    if record is None:
+        delete_metadata(connection, key)
+        return
+    with database.transaction(connection):
+        connection.execute("""
+            INSERT INTO manager_metadata(key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """, (key, *record))
+
+
 def delete_metadata(connection: sqlite3.Connection, key: str) -> None:
     with database.transaction(connection):
         connection.execute("DELETE FROM manager_metadata WHERE key = ?", (key,))

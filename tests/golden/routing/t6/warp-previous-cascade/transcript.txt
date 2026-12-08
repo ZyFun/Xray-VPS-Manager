@@ -37,7 +37,7 @@ $ xray-warp disable
 exit: 0
 stdout:
 WARP route is disabled.
-Catch-all traffic restored to cascade-north.
+Catch-all traffic restored to cascade-west.
 Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
 Disabled configuration was probed in temporary Xray without forcing warp-out.
 Probe scope: configured routing in temporary Xray; live xray.service traffic was not checked.

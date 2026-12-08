@@ -40,12 +40,9 @@ def probe_config(config, inbound_tags, *, ready_timeout=10.0):
 
 def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> None:
     socks.add_inbound(config, tag, port)
-    rules = [
-        rule for rule in cascade_config.routing_rules(config)
-        if tag not in cascade_config.rule_values(rule, "inboundTag")
-    ]
+    socks.remove_inbound_from_rules(config, tag)
+    rules = cascade_config.routing_rules(config)
     rules.insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": outbound_tag})
-    config["routing"]["rules"] = rules
 
 
 def curl_probe(proxy: str, url: str, *, bypass: bool = False, capture_body: bool = True) -> CompletedProcess[str]:

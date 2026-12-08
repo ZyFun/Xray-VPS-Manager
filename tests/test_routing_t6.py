@@ -1,11 +1,18 @@
 """VIREI-90 (T6). Контракты CLI, меню и уведомлений перед переносом маршрутизации."""
 
 from configparser import ConfigParser
+from base64 import b64encode
+from contextlib import closing, contextmanager
 import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
+import sqlite3
+import subprocess
+import sys
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
@@ -16,13 +23,17 @@ from tests.test_routing_apply_characterization import TRACE, curl
 from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.clients import repository as clients
 from xray_vps_manager.clients import routes as client_routes
-from xray_vps_manager.core import settings
+from xray_vps_manager.commands import test as xray_test_command
+from xray_vps_manager.core import fs, settings, systemd
+from xray_vps_manager.core.errors import Cancelled
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
-from xray_vps_manager.routing import geoip_warning
+from xray_vps_manager.db.repositories import settings as sqlite_settings
+from xray_vps_manager.routing import geoip_warning, warp
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray import client_routes as client_route_config
 from xray_vps_manager.xray.invariants import validate
 
 
@@ -36,6 +47,16 @@ IP_URLS = ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.a
 TARGET_URL = "https://target.example/"
 FOREIGN_URL = "https://example.com/"
 TELEGRAM_URL = "https://api.telegram.org/botfixture-token/sendMessage"
+WARP_CHILD_POPEN = subprocess.Popen
+
+
+def warp_history_worker(config_dir, action, stop_at):
+    case = RoutingT6Tests()
+    try:
+        case.configure_sandbox(Sandbox(existing_config_dir=config_dir))
+        case.warp_until_boundary(action, stop_at)
+    finally:
+        case.doCleanups()
 
 
 class InteractiveInput(StringIO):
@@ -44,8 +65,30 @@ class InteractiveInput(StringIO):
 
 
 class RoutingT6Tests(TestCase):
+    @staticmethod
+    def tcp_outbound(config, domain, *, inbound="vless-reality", email="", ip="203.0.113.1"):
+        # Публичный TLS-адрес вне private/GeoIP. В этих фикстурах каждый клиентский балансер выбирает один тег.
+        fields = {"inboundTag": inbound, "protocol": "tls", "ip": ip, "domain": "domain:" + domain}
+        for rule in config["routing"]["rules"]:
+            if any(rule.get(key) and value not in cascade_config.rule_values(rule, key) for key, value in fields.items()):
+                continue
+            if rule.get("network") and "tcp" not in rule["network"]:
+                continue
+            users = cascade_config.rule_values(rule, "user")
+            if users and not (email and any(
+                re.search(user[7:], email) if user.startswith("regexp:") else user == email for user in users
+            )):
+                continue
+            if "outboundTag" in rule:
+                return rule["outboundTag"]
+            return next(item["selector"][0] for item in config["routing"]["balancers"] if item["tag"] == rule["balancerTag"])
+        return config["outbounds"][0]["tag"]
+
     def setUp(self):
-        self.box = self.enterContext(Sandbox())
+        self.configure_sandbox(Sandbox())
+
+    def configure_sandbox(self, sandbox):
+        self.box = self.enterContext(sandbox)
         self.enterContext(runtime(self.box))
         self.enterContext(mock.patch("socket.getaddrinfo", return_value=[]))
         self.enterContext(mock.patch("ssl.SSLContext.wrap_socket"))
@@ -833,25 +876,52 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(("direct", "bypass-edge", "blocked", "geoip-warning-DE"))
         self.golden("bypass-rejected-candidate")
 
+    def test_replacing_same_region_bypass_under_dynamic_balancer_uses_new_source_and_rolls_back_failure(self):
+        geoip_warning.enable_region("RU")
+        self.add_bypass(name="old")
+        config = self.box.config()
+        config["routing"]["balancers"] = [{"tag": "main", "selector": ["direct", "bypass-old"]}]
+        config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "main"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("bypass_routes")
+        env = self.box.paths.server_env.read_bytes()
+        with database.write_session() as connection:
+            connection.execute("""CREATE TRIGGER reject_new BEFORE INSERT ON bypass_routes
+                                  WHEN NEW.tag = 'bypass-new' BEGIN SELECT RAISE(ABORT, 'replacement rejected'); END""")
+        args = ("bypass", "add", "new", "--region", "RU", "--replace")
+
+        failure = self.cli(*args, stdin=CASCADE_LINK + "\n", code=1, processes=(1, 2), backups=1)
+
+        self.assertIn("replacement rejected", failure.stderr)
+        self.assert_restored(before)
+        self.assertEqual(self.box.db_rows("bypass_routes"), rows)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+        with database.write_session() as connection:
+            connection.execute("DROP TRIGGER reject_new")
+
+        self.cli(*args, stdin=CASCADE_LINK + "\n", processes=(1, 1), backups=1)
+
+        self.assert_warning("RU", "bypass-new")
+        self.assertEqual(self.box.env()[WARNING_CODE], "RU")
+        with database.session() as connection:
+            self.assertTrue(bypass_db.get_route(connection, "bypass-new")["enabled"])
+            self.assertFalse(bypass_db.get_route(connection, "bypass-old")["enabled"])
+
     def script_wgcf_download(self):
-        binary = self.box.root / "usr/local/bin/wgcf"
+        binary = self.box.paths.wgcf_bin
         binary.parent.mkdir(parents=True, exist_ok=True)
-        asset_url = "https://downloads.example/wgcf_linux_amd64"
-        advertised = hashlib.sha256(b"expected release asset").hexdigest()
-        downloaded = b"fixture with mismatching digest\n"
+        asset_url = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64"
+        downloaded = b"fixture with expected digest\n"
+        self.enterContext(mock.patch.dict(warp.WGCF_ASSETS, {
+            "amd64": (len(downloaded), hashlib.sha256(downloaded).hexdigest()),
+        }))
         self.enterContext(mock.patch("platform.machine", return_value="x86_64"))
-        self.box.http.script({
-            "https://api.github.com/repos/ViRb3/wgcf/releases/latest": self.box.http.json({
-                "assets": [{"name": "wgcf_linux_amd64", "browser_download_url": asset_url,
-                            "digest": f"sha256:{advertised}"}],
-            }),
-            asset_url: downloaded,
-        })
+        self.box.http.script({asset_url: downloaded})
 
         def register(_command, **kwargs):
             self.assertEqual(Path(kwargs["cwd"]), self.profile.parent)
             self.assertEqual(binary.read_bytes(), downloaded)
-            self.assertNotEqual(hashlib.sha256(binary.read_bytes()).hexdigest(), advertised)
             self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
             (self.profile.parent / "wgcf-account.toml").write_text('device_id = "fixture-device"\n')
             return self.processes.ok("Fixture account registered.")
@@ -867,15 +937,31 @@ class RoutingT6Tests(TestCase):
         })
         return asset_url
 
-    def test_warp_lifecycle_accepts_wgcf_with_wrong_digest(self):
-        """Текущее поведение, баг XR-REV-019: пункт c, бинарник wgcf используется без сверки SHA256."""
+    def test_warp_create_rejects_wgcf_with_wrong_digest(self):
+        """VIREI-160 исправляет XR-REV-019 (c): несовпадение SHA-256 блокирует установку и запуск."""
+        asset_url = self.script_wgcf_download()
+        size, _ = warp.WGCF_ASSETS["amd64"]
+        self.box.http.script({asset_url: b"x" * size})
+        before = self.path.read_bytes()
+        binary = self.box.paths.wgcf_bin
+        binary.write_bytes(b"local non-executable file")
+        binary.chmod(0o600)
+
+        result = self.cli("warp", "create", code=1)
+
+        self.assertIn("wgcf SHA-256 verification failed: wgcf_2.3.1_linux_amd64", result.stderr)
+        self.assertEqual(binary.read_bytes(), b"local non-executable file")
+        self.assertEqual(binary.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(any(argv[0] == str(binary) for argv in self.processes.calls))
+        self.assertFalse(self.profile.exists())
+        self.assert_restored(before)
+
+    def test_warp_lifecycle_with_verified_wgcf(self):
         asset_url = self.script_wgcf_download()
         self.cli("warp", "status")
         self.assert_routes(DIRECT)
         self.cli("warp", "create", processes=(1, 1), backups=1)
-        self.assertEqual([url for url, *_ in self.box.http.calls], [
-            "https://api.github.com/repos/ViRb3/wgcf/releases/latest", asset_url,
-        ])
+        self.assertEqual([url for url, *_ in self.box.http.calls], [asset_url])
         profile = (FIXTURES / "wgcf-profile.conf").read_bytes()
         self.assertEqual(self.profile.read_bytes(), profile)
         self.assertEqual(self.profile.stat().st_mode & 0o777, 0o640)
@@ -932,8 +1018,8 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(self.profile.read_bytes(), profile)
         self.golden("warp")
 
-    def test_warp_disable_uses_first_cascade_instead_of_previous_active_cascade(self):
-        """Текущее поведение, баг XR-REV-019: остаток пункта a, предыдущий catch-all теряется."""
+    def test_warp_disable_restores_previous_active_cascade(self):
+        """VIREI-160 исправляет XR-REV-019 (a): возвращается прежний catch-all из SQLite."""
         self.add_cascade("north")
         self.add_cascade("west", VLESS_LINK)
         tags = ("direct", "cascade-north", "cascade-west", "blocked")
@@ -946,9 +1032,1509 @@ class RoutingT6Tests(TestCase):
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
         self.cli("warp", "enable", processes=(1, 1), backups=1)
         self.assert_routes((*tags, "warp-out"), "warp-out")
+        self.assertEqual(self.warp_history(), '"cascade-west"')
         self.cli("warp", "disable", processes=(1, 1), backups=1)
-        self.assert_routes((*tags, "warp-out"), "cascade-north")
+        self.assert_routes((*tags, "warp-out"), "cascade-west")
+        self.assertEqual(self.warp_history(), "")
         self.golden("warp-previous-cascade")
+
+    def warp_history(self):
+        with database.session() as connection:
+            return sqlite_settings.get_metadata(connection, warp.PREVIOUS_CATCHALL_KEY)
+
+    def test_warp_repeated_enable_and_disable_keep_direct_or_no_catchall(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for previous in ("direct", "", "default"):
+            with self.subTest(previous=previous):
+                config = self.box.config()
+                if previous == "default":
+                    # В этом импорте проверяем сохранение чужого правила, а не путь трафика через WARP.
+                    config["outbounds"].append({"tag": "default", "protocol": "freedom"})
+                cascade_config.remove_managed_catchall_routes(config)
+                if previous:
+                    cascade_config.append_catchall_route(config, previous)
+                client_route_config.remove_all_client_route_config(config)
+                previous_rules = config["routing"]["rules"].copy()
+                self.path.write_text(json.dumps(config))
+
+                enabled = self.cli("warp", "enable", processes=(1, 1), backups=1)
+                if previous == "default":
+                    self.assertEqual(self.box.config()["routing"]["rules"][:-1], previous_rules)
+                    self.assertIn("WARP rule configured. Effective catch-all remains default.", enabled.stdout)
+                    self.assertRegex(self.cli("warp", "status").stdout, r"route\s+: disabled \(catch-all: default\)")
+                self.assertEqual(self.warp_history(), json.dumps(previous))
+                metadata = self.box.db_rows("manager_metadata")
+                self.cli("warp", "enable", processes=(1, 0))
+                self.assertEqual(self.box.db_rows("manager_metadata"), metadata)
+
+                self.cli("warp", "disable", processes=(1, 1), backups=1)
+                self.assertEqual(cascade_config.current_catchall_tag(self.box.config()), previous)
+                self.assertEqual(self.box.config()["routing"]["rules"], previous_rules)
+                if not previous:
+                    self.assertRegex(self.cli("warp", "status").stdout, r"route\s+: disabled \(catch-all: default direct\)")
+                self.assertEqual(self.warp_history(), "")
+                restored = self.path.read_bytes()
+                self.cli("warp", "disable")
+                self.assert_restored(restored)
+
+    def test_warp_replaces_managed_catchall_in_place_next_to_user_rule(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["outbounds"].append({"tag": "office-egress", "protocol": "freedom"})
+        config["routing"]["rules"].pop()
+        client_route_config.remove_all_client_route_config(config)
+        base_rules = config["routing"]["rules"][:]
+        annotation = {"ruleTag": "office-default", "webhook": {"url": "https://fixture.invalid/routing"}}
+
+        for tags in (("cascade-west", "office-egress"), ("office-egress", "cascade-west")):
+            with self.subTest(tags=tags):
+                config["routing"]["rules"] = base_rules[:]
+                for tag in tags:
+                    cascade_config.append_catchall_route(config, tag)
+                    if tag == "cascade-west":
+                        config["routing"]["rules"][-1].update(annotation)
+                client_routes.ensure_all_client_route_config(config, clients.load_db_sql())
+                original_rules = config["routing"]["rules"][:]
+                self.path.write_text(json.dumps(config))
+
+                enabled = self.cli("warp", "enable", processes=(1, 1), backups=1)
+
+                expected_rules = [
+                    dict(rule, outboundTag="warp-out") if rule.get("outboundTag") == "cascade-west" else rule
+                    for rule in original_rules if not client_route_config.is_client_balancer_tag(rule.get("balancerTag"))
+                ]
+                self.assertEqual(self.box.config()["routing"]["rules"], expected_rules)
+                status = self.cli("warp", "status").stdout
+                diagnostics = SimpleNamespace(context={"config": self.box.config()})
+                if tags[0] == "cascade-west":
+                    self.assertIn("WARP is enabled for Xray outbound traffic.", enabled.stdout)
+                    self.assertRegex(status, r"route\s+: enabled\n")
+                    self.assertEqual(xray_test_command.check_warp_config(diagnostics),
+                                     "WARP config is present and enabled as catch-all")
+                else:
+                    self.assertIn("WARP rule configured. Effective catch-all remains office-egress.", enabled.stdout)
+                    self.assertNotIn("WARP is enabled for Xray outbound traffic.", enabled.stdout)
+                    self.assertRegex(status, r"route\s+: disabled \(catch-all: office-egress\)")
+                    self.assertEqual(xray_test_command.check_warp_config(diagnostics),
+                                     "WARP config is present but disabled")
+                    diagnostic_config = diagnostics.context["config"]
+                    diagnostic_config["outbounds"] = [item for item in diagnostic_config["outbounds"]
+                                                      if item.get("tag") != "warp-out"]
+                    with self.assertRaisesRegex(RuntimeError, "missing outbound: warp-out"):
+                        xray_test_command.check_warp_config(diagnostics)
+                self.assertEqual(self.warp_history(), '"cascade-west"')
+
+                self.cli("warp", "disable", processes=(1, 1), backups=1)
+
+                config = self.box.config()
+                self.assertEqual(config["routing"]["rules"], original_rules)
+                effective = next(rule["outboundTag"] for rule in config["routing"]["rules"]
+                                 if cascade_config.is_xray_catchall_rule(rule))
+                self.assertEqual(effective, tags[0])
+                self.assertEqual(self.warp_history(), "")
+
+    def test_warp_restores_catchall_with_equivalent_network_forms(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        base_config = self.path.read_bytes()
+        partial = {"type": "field", "network": ["UDP"], "outboundTag": "direct", "ruleTag": "udp-direct"}
+        for network in ("tcp", ["UDP"], "tcp, udp", ["tcp,udp"], ["tcp", "udp", "unknown"]):
+            with self.subTest(non_global=network):
+                self.assertFalse(cascade_config.is_xray_catchall_rule({**partial, "network": network}))
+
+        for network in ("udp,tcp", ["udp", "tcp"], "TCP,Udp", ["UDP", "TCP", "tcp"]):
+            with self.subTest(network=network):
+                config = json.loads(base_config)
+                client_route_config.remove_all_client_route_config(config)
+                cascade_config.remove_managed_catchall_routes(config)
+                catchall = {"type": "field", "network": network, "outboundTag": "cascade-west"}
+                config["routing"]["rules"].extend([partial, catchall])
+                client_routes.ensure_all_client_route_config(config, clients.load_db_sql())
+                rules_before = config["routing"]["rules"]
+                self.path.write_text(json.dumps(config))
+
+                self.cli("warp", "enable", processes=(1, 1), backups=1)
+
+                enabled = self.box.config()
+                self.assertEqual(enabled["routing"]["rules"][-2:], [partial, {**catchall, "outboundTag": "warp-out"}])
+                self.assertEqual(self.warp_history(), '"cascade-west"')
+
+                self.cli("warp", "disable", processes=(1, 1), backups=1)
+
+                self.assertEqual(self.box.config()["routing"]["rules"], rules_before)
+                self.assertEqual(self.warp_history(), "")
+
+    def test_cascade_commands_after_warp_restores_imported_catchall(self):
+        self.add_cascade("west", VLESS_LINK)
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        scoped = {"type": "field", "network": "tcp,udp", "user": ["office"], "outboundTag": "cascade-north"}
+        imported = {"network": ["tcp", "udp"], "outboundTag": "cascade-west"}
+        config["routing"]["rules"][-1:] = [scoped, imported]
+        north = {"type": "field", "network": "tcp,udp", "outboundTag": "cascade-north"}
+
+        for command, expected in (
+            (("use", "north"), [scoped, north]),
+            (("disable",), [scoped]),
+            (("remove", "west"), [scoped, north]),
+        ):
+            with self.subTest(command=command):
+                self.path.write_text(json.dumps(config))
+                self.cli("warp", "enable", processes=(1, 1), backups=1)
+                self.cli("warp", "disable", processes=(1, 1), backups=1)
+                self.assertIn(imported, self.box.config()["routing"]["rules"])
+
+                result = self.cli("cascade", *command, processes=(1, 1), backups=1)
+
+                rules = self.box.config()["routing"]["rules"]
+                self.assertEqual([rule for rule in rules if "network" in rule], expected)
+                if command == ("disable",):
+                    self.assertIn("Current catch-all route: default direct", result.stdout)
+                    status = self.cli("cascade", "status")
+                    self.assertIn("Current catch-all route: default direct", status.stdout)
+                    self.assertNotIn("active", status.stdout)
+
+    def check_cascade_removal_next_to_user_catchall(self, *, office_first):
+        self.add_cascade("west", VLESS_LINK)
+        self.add_cascade("north")
+        self.add_bypass("DE")
+        geoip_warning.enable_region("RU")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["outbounds"].append({"tag": "office-egress", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}})
+        west = {"type": "field", "network": ["tcp", "udp"], "outboundTag": "cascade-west", "ruleTag": "main-egress"}
+        scoped = {"type": "field", "network": "tcp,udp", "user": ["office"], "outboundTag": "direct"}
+        office = {"type": "field", "network": "tcp,udp", "outboundTag": "office-egress"}
+        config["routing"]["rules"][-1:] = [office, scoped, west] if office_first else [west, scoped, office]
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+
+        result = self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+
+        north = {**west, "network": "tcp,udp", "outboundTag": "cascade-north"}
+        expected = [office, scoped] if office_first else [north, scoped, office]
+        rules = self.box.config()["routing"]["rules"]
+        self.assertEqual([rule for rule in rules if "network" in rule], expected)
+        source = expected[0]["outboundTag"]
+        self.assert_warning("RU", source)
+        self.assert_warning("DE", "bypass-edge")
+        self.assertIn(f"Current catch-all route: {source}", result.stdout)
+        status = self.cli("cascade", "status")
+        self.assertIn(f"Current catch-all route: {source}", status.stdout)
+        self.assertEqual("active" in status.stdout, not office_first)
+
+    def test_removing_active_cascade_after_warp_keeps_priority_over_user_catchall(self):
+        self.check_cascade_removal_next_to_user_catchall(office_first=False)
+
+    def test_removing_shadowed_cascade_after_warp_keeps_user_catchall_and_warning(self):
+        self.check_cascade_removal_next_to_user_catchall(office_first=True)
+
+    def test_removing_shadowed_cascade_after_warp_keeps_warning_for_unchanged_balancer(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.add_bypass("DE")
+        geoip_warning.enable_region("RU")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        client_route_config.remove_all_client_route_config(config)
+        office = {"type": "field", "network": "tcp,udp", "balancerTag": "office"}
+        config["routing"]["balancers"].append({"tag": "office", "selector": ["cascade-north"]})
+        config["routing"]["rules"][-1:] = [office, {"type": "field", "network": "tcp,udp", "outboundTag": "cascade-west"}]
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "cascade-north")
+
+        result = self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+
+        self.assertIn("Current catch-all route: balancer office", result.stdout)
+        rules = self.box.config()["routing"]["rules"]
+        marker = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-RU")
+        self.assertLess(rules.index(marker), rules.index(office))
+        self.assert_warning("RU", "cascade-north")
+        self.assert_warning("DE", "bypass-edge")
+
+    def test_removing_inactive_cascade_reconciles_legacy_client_rule_and_keeps_country(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        config = self.box.config()
+        self.assertGreater(client_route_config.client_route_rule_count(config), 0)
+        self.assertEqual(clients.load_db_sql()["clients"]["alice"]["selectedCascadeTag"], "cascade-north")
+        office = {"network": ["tcp", "udp"], "outboundTag": "office"}
+        config["outbounds"].append({"protocol": "freedom", "tag": "office"})
+        config["routing"]["rules"].insert(-1, office)
+        self.path.write_text(json.dumps(config))
+
+        self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+
+        config = self.box.config()
+        self.assertEqual(cascade_config.effective_catchall_rule(config), office)
+        self.assertEqual(client_route_config.client_route_rule_count(config), 0)
+        self.assertEqual(config["routing"]["balancers"], [])
+        self.assertEqual(clients.load_db_sql()["clients"]["alice"]["selectedCascadeTag"], "cascade-north")
+        config["routing"]["rules"].remove(office)
+        self.path.write_text(json.dumps(config))
+        self.cli("cascade", "use", "north", processes=(1, 1), backups=1)
+        self.assertEqual(self.box.config()["routing"]["balancers"][0]["selector"], ["cascade-north"])
+
+    def test_removing_unrelated_cascades_keeps_reachable_client_rule_and_repairs_shadowed_one(self):
+        for name in ("main", "west", "spare", "extra"):
+            self.add_cascade(name)
+        db = clients.load_db_sql()
+        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-west"
+        clients.save_db(db)
+        config = self.box.config()
+        rules = config["routing"]["rules"]
+        client_rule = next(rule for rule in rules if client_route_config.is_client_balancer_tag(rule.get("balancerTag")))
+        email = client_rule["user"][0]
+        config["routing"]["balancers"][0]["selector"] = ["cascade-west"]
+        common = rules[-1]
+        prefix = [rule for rule in rules if rule not in (client_rule, common)]
+        domain = {"type": "field", "domain": ["domain:office.example"], "outboundTag": "direct"}
+        for imported, expected in (
+            ([client_rule, domain, client_rule, common], "cascade-west"),
+            ([{**client_rule, "user": ["retired"]}, domain, client_rule, common], "direct"),
+            ([domain, common, client_rule], "direct"),
+            ([domain, common], "direct"),
+        ):
+            with self.subTest(imported=imported):
+                config["routing"]["rules"] = [*prefix, *imported]
+                self.path.write_text(json.dumps(config))
+                self.assertEqual(self.tcp_outbound(config, "office.example", email=email), expected)
+                for obsolete in ("spare", "extra"):
+                    self.cli("cascade", "remove", obsolete, processes=(1, 1), backups=1)
+                    applied = self.box.config()
+                    self.assertEqual(self.tcp_outbound(applied, "office.example", email=email), expected)
+                    self.assertEqual(self.tcp_outbound(applied, "other.example", email=email), "cascade-west")
+                    self.assertEqual(applied["routing"]["rules"].count(client_rule), 1)
+                    self.assertEqual(clients.load_db_sql()["clients"]["alice"]["selectedCascadeTag"], "cascade-west")
+
+    def test_cascade_removal_preserves_separate_credentials_and_custom_balancer_rule(self):
+        config = self.box.config()
+        second = json.loads(json.dumps(next(item for item in config["inbounds"] if item["tag"] == "vless-reality")))
+        second.update(tag="vless-second", port=444)
+        credential = second["settings"]["clients"][0]
+        credential.update(id="00000000-0000-4000-8000-000000000002", email="alice|connection=vless-second")
+        config["inbounds"].append(second)
+        self.path.write_text(json.dumps(config))
+        with database.write_session() as connection:
+            connection.execute("""INSERT INTO reality_connections(tag,name,port,sni,dest,fingerprint,public_key,short_id,created_at)
+                                  SELECT 'vless-second','Second',444,sni,dest,fingerprint,public_key,short_id,created_at
+                                  FROM reality_connections WHERE tag='vless-reality'""")
+            connection.execute("""INSERT INTO client_credentials(client_name,connection_tag,credential_uuid,protocol,security,
+                                      transport,enabled,created_at,xray_client_json)
+                                  SELECT 'alice','vless-second',?,protocol,security,transport,enabled,created_at,?
+                                  FROM client_credentials WHERE client_name='alice' AND connection_tag='vless-reality'""",
+                               (credential["id"], json.dumps(credential)))
+        for name in ("main", "west", "spare", "extra"):
+            self.add_cascade(name)
+        db = clients.load_db_sql()
+        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-west"
+        clients.save_db(db)
+        config = self.box.config()
+        client_rule = next(rule for rule in config["routing"]["rules"] if rule.get("balancerTag"))
+        a, b = client_rule["user"]
+        tag = client_rule["balancerTag"]
+        config["routing"]["balancers"][0]["selector"] = ["cascade-west"]
+        direct = {"type": "field", "domain": ["domain:office.example"], "outboundTag": "direct"}
+        custom = {"type": "field", "domain": ["domain:special.example"], "balancerTag": tag, "ruleTag": "custom"}
+        rules = config["routing"]["rules"]
+        index = rules.index(client_rule)
+        rules[index:index + 1] = [{**client_rule, "user": [a]}, direct, {**client_rule, "user": [b]}, custom]
+        self.path.write_text(json.dumps(config))
+        for obsolete in (None, "spare", "extra"):
+            if obsolete:
+                self.cli("cascade", "remove", obsolete, processes=(1, 1), backups=1)
+            applied = self.box.config()
+            self.assertEqual(applied["routing"]["rules"], rules)
+            self.assertEqual(self.tcp_outbound(applied, "office.example", email=a), "cascade-west")
+            self.assertEqual(self.tcp_outbound(applied, "office.example", email=b), "direct")
+            self.assertEqual(self.tcp_outbound(applied, "special.example", email="other"), "cascade-west")
+
+    def test_removing_last_active_cascade_requires_a_known_source_for_new_balancer_warning(self):
+        self.add_cascade("west", VLESS_LINK)
+        self.add_bypass("DE")
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["outbounds"].extend([
+            {"tag": "office-a", "protocol": "freedom"},
+            {"tag": "office-b", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
+        ])
+        config["routing"]["balancers"].append({"tag": "office", "selector": ["office-"]})
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        tables = ("clients", "cascade_routes", "bypass_routes", "manager_metadata")
+        before_rows = self.box.db_rows(*tables)
+
+        failed = self.cli("cascade", "remove", "west", code=1)
+
+        self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failed.stderr)
+        self.assert_restored(original)
+        self.assertEqual(self.box.db_rows(*tables), before_rows)
+        self.assert_warning("DE", "bypass-edge")
+
+        config["routing"]["balancers"][-1]["selector"] = ["office-b"]
+        config["outbounds"].append({"tag": "relay", "protocol": "freedom", "proxySettings": {"tag": "cascade-west"}})
+        office_b = bypass_config.outbound_by_tag(config, "office-b")
+        office_b["proxySettings"] = {"tag": "relay"}
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        failed = self.cli("cascade", "remove", "west", code=1)
+        self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failed.stderr)
+        self.assert_restored(original)
+        self.assertEqual(self.box.db_rows(*tables), before_rows)
+
+        config["outbounds"][-1]["proxySettings"]["tag"] = "direct"
+        self.path.write_text(json.dumps(config))
+        self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "office-b")
+        self.assert_warning("DE", "bypass-edge")
+
+    def test_adding_cascade_keeps_geoip_warning_source_with_user_balancer(self):
+        self.add_cascade("north")
+        geoip_warning.enable_region("RU")
+        base_config = self.path.read_bytes()
+        for name, network, office_first in (
+            ("backup", "tcp,udp", True), ("backup-later", "udp,tcp", False), ("backup-earlier", "udp,tcp", True),
+        ):
+            with self.subTest(network=network, office_first=office_first):
+                config = json.loads(base_config)
+                config["routing"]["balancers"].append({"tag": "office", "selector": ["cascade-north"]})
+                office_rule = {"type": "field", "network": network, "balancerTag": "office"}
+                rules = config["routing"]["rules"]
+                rules.insert(-1 if office_first else len(rules), office_rule)
+                expected_first = office_rule if office_first else rules[-2]
+                self.path.write_text(json.dumps(config))
+                self.assert_warning("RU", "cascade-north")
+
+                self.add_cascade(name, VLESS_LINK)
+
+                self.assert_warning("RU", "cascade-north")
+                applied = self.box.config()
+                self.assertEqual(cascade_config.current_catchall_tag(applied), expected_first.get("outboundTag", ""))
+                self.assertEqual(cascade_config.effective_catchall_rule(applied), expected_first)
+
+    def test_replacing_named_cascade_updates_its_balancer_warning_and_preserves_region_bypass(self):
+        self.add_cascade("west", CASCADE_LINK)
+        self.add_cascade("north", VLESS_LINK.replace("example.com", "north.example.net"))
+        self.add_bypass("DE", link=CASCADE_LINK)
+        geoip_warning.enable_region("RU")
+        imported = self.box.config()
+        client_route_config.remove_all_client_route_config(imported)
+        rule = {"network": ["tcp", "udp"], "balancerTag": "main"}
+        imported["routing"]["rules"].insert(-1, rule)
+        for selector, fallback in ((["cascade-west"], None), (["cascade-"], None), (["cascade-north"], "cascade-west")):
+            with self.subTest(selector=selector, fallback=fallback):
+                balancer = {"tag": "main", "selector": selector}
+                if fallback:
+                    balancer["fallbackTag"] = fallback
+                imported["routing"]["balancers"] = [balancer]
+                self.path.write_text(json.dumps(imported))
+                self.assert_warning("RU", "cascade-west")
+                self.assert_warning("DE", "bypass-edge")
+
+                self.add_cascade("west", VLESS_LINK)
+
+                applied = self.box.config()
+                self.assertEqual(cascade_config.effective_catchall_rule(applied), rule)
+                self.assertNotEqual(
+                    bypass_config.outbound_by_tag(imported, "cascade-west"), bypass_config.outbound_by_tag(applied, "cascade-west"),
+                )
+                self.assert_warning("RU", "cascade-west")
+                self.assert_warning("DE", "bypass-edge")
+
+    def test_replacing_unselected_cascade_keeps_existing_dynamic_balancer_warning(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        client_route_config.remove_all_client_route_config(config)
+        config["routing"]["rules"].insert(-1, {"network": "tcp,udp", "balancerTag": "main"})
+        # Импортированный маркер имеет собственные настройки сокета, но тот же адрес выхода.
+        previous = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        previous["sendThrough"] = "0.0.0.0"
+        for selector in (["cascade-north"], ["cascade-north", "direct"]):
+            with self.subTest(selector=selector):
+                config["routing"]["balancers"] = [{"tag": "main", "selector": selector}]
+                self.path.write_text(json.dumps(config))
+
+                self.add_cascade("west", CASCADE_LINK)
+                self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-RU"), previous)
+
+                self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+                self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-RU"), previous)
+
+    def test_regenerating_warp_profile_updates_warning_for_balancer_using_warp(self):
+        self.script_wgcf_download()
+        self.cli("warp", "create", processes=(1, 1), backups=1)
+        config = self.box.config()
+        outbound = bypass_config.outbound_by_tag(config, "warp-out")
+        outbound["settings"]["peers"][0]["endpoint"] = "old.example:2408"
+        config["routing"]["balancers"] = [{"tag": "main", "selector": ["warp-out"]}]
+        rule = {"network": "tcp,udp", "balancerTag": "main"}
+        config["routing"]["rules"].append(rule)
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+        self.assert_warning("RU", "warp-out")
+
+        self.cli("warp", "create", processes=(1, 1), backups=1)
+
+        config = self.box.config()
+        outbound = bypass_config.outbound_by_tag(config, "warp-out")
+        self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "profile.example:2408")
+        self.assertEqual(cascade_config.effective_catchall_rule(config), rule)
+        self.assert_warning("RU", "warp-out")
+
+    def legacy_warp_warning_config(self):
+        self.add_bypass("DE")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        self.assert_warning("RU", "warp-out")
+        config = self.box.config()
+        stale = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        stale["settings"]["peers"][0]["endpoint"] = "previous.example:2408"
+        custom = {**bypass_config.outbound_by_tag(config, "direct"), "sendThrough": "0.0.0.0"}
+        bypass_config.ensure_geoip_warning_outbound(config, "US", custom)
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        office = {"network": "tcp,udp", "balancerTag": "office"}
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct"]}]
+        config["routing"]["rules"].insert(-1, office)
+        return config
+
+    def test_disabling_or_removing_warp_replaces_old_wireguard_marker_under_unchanged_balancer(self):
+        config = self.legacy_warp_warning_config()
+        direct_marker = bypass_config.outbound_by_tag(config, "geoip-warning-US")
+        direct_marker["streamSettings"] = {"sockopt": {"tcpKeepAliveInterval": 15, "tcpKeepAliveIdle": 60}}
+        foreign = bypass_config.outbound_by_tag(config, "bypass-edge")
+        self.assertEqual(foreign["protocol"], "vless")
+        for region, source in (
+            ("FR", foreign),
+            ("FI", {"protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": "bypass-edge"}}}),
+        ):
+            bypass_config.ensure_geoip_warning_outbound(config, region, source)
+            bypass_config.ensure_geoip_warning_rule(config, region)
+        for rotated in (False, True):
+            if rotated:
+                # Старая версия при create --force обновляла только warp-out и оставляла ключи A в RU.
+                settings = bypass_config.outbound_by_tag(config, "warp-out")["settings"]
+                settings["secretKey"] = b64encode(bytes([5]) * 32).decode("ascii")
+                settings["peers"][0]["publicKey"] = b64encode(bytes([6]) * 32).decode("ascii")
+            for action in ("disable", "remove"):
+                with self.subTest(action=action, rotated=rotated):
+                    self.path.write_text(json.dumps(config))
+                    self.cli("warp", action, processes=(1, 1), backups=1)
+                    applied = self.box.config()
+                    self.assertEqual(cascade_config.effective_balancer_tag(applied), "office")
+                    self.assert_warning("RU", "direct")
+                    self.assert_warning("DE", "bypass-edge")
+                    self.assert_warning("FR", "direct")
+                    self.assert_warning("FI", "direct")
+                    self.assertEqual(bypass_config.outbound_by_tag(applied, "geoip-warning-US"), direct_marker)
+                    self.assertEqual(bypass_config.outbound_by_tag(applied, "warp-out") is None, action == "remove")
+
+    def test_removing_warp_under_dynamic_balancer_preserves_wireguard_marker_only_for_a_surviving_peer(self):
+        config = self.legacy_warp_warning_config()
+        selectors = config["routing"]["balancers"][0]["selector"]
+        selectors.append("bypass-edge")
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        tables = ("manager_metadata", "clients", "bypass_routes")
+        rows = self.box.db_rows(*tables)
+
+        failed = self.cli("warp", "remove", code=1)
+
+        self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failed.stderr)
+        self.assert_restored(before)
+        self.assertEqual(self.box.db_rows(*tables), rows)
+
+        peer = bypass_config.clone_outbound_with_tag(bypass_config.outbound_by_tag(config, "warp-out"), "office-peer")
+        config["outbounds"].append(peer)
+        selectors.append("office-peer")
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        marker["sendThrough"] = "0.0.0.0"
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+
+        applied = self.box.config()
+        self.assertIsNone(bypass_config.outbound_by_tag(applied, "warp-out"))
+        self.assertEqual(bypass_config.outbound_by_tag(applied, "geoip-warning-RU"), marker)
+        self.assert_warning("DE", "bypass-edge")
+
+    def test_warp_restores_direct_when_a_freedom_warning_reaches_an_old_wireguard_profile(self):
+        config = self.legacy_warp_warning_config()
+        old_peer = bypass_config.clone_outbound_with_tag(bypass_config.outbound_by_tag(config, "geoip-warning-RU"), "old-peer")
+        config["outbounds"].append(old_peer)
+        for outer_proxy in (True, False):
+            relay = {"tag": "relay", "protocol": "freedom"}
+            marker = {"protocol": "freedom", "sendThrough": "0.0.0.0"}
+            if outer_proxy:
+                marker["proxySettings"] = {"tag": "relay"}
+                relay["streamSettings"] = {"sockopt": {"dialerProxy": "old-peer"}}
+            else:
+                marker["streamSettings"] = {"sockopt": {"dialerProxy": "relay"}}
+                relay["proxySettings"] = {"tag": "old-peer"}
+            config["outbounds"].append(relay)
+            bypass_config.ensure_geoip_warning_outbound(config, "RU", marker)
+            for action in ("disable", "remove"):
+                with self.subTest(outer_proxy=outer_proxy, action=action):
+                    self.path.write_text(json.dumps(config))
+                    self.cli("warp", action, processes=(1, 1), backups=1)
+                    self.assert_warning("RU", "direct")
+                    self.assert_warning("DE", "bypass-edge")
+                    repaired = self.path.read_bytes()
+                    self.cli("warp", action)
+                    self.assert_restored(repaired)
+            config["outbounds"].remove(relay)
+
+    def test_dynamic_balancer_confirms_wireguard_through_its_own_transport_chain(self):
+        config = self.legacy_warp_warning_config()
+        peer = bypass_config.clone_outbound_with_tag(bypass_config.outbound_by_tag(config, "geoip-warning-RU"), "marker-peer")
+        selected_peer = bypass_config.clone_outbound_with_tag(peer, "selected-peer")
+        selected_peer["settings"]["secretKey"] = b64encode(bytes([8]) * 32).decode("ascii")
+        config["outbounds"].extend([
+            peer, selected_peer, {"tag": "office-relay", "protocol": "freedom", "proxySettings": {"tag": "selected-peer"}},
+        ])
+        config["routing"]["balancers"][0]["selector"] = ["direct", "office-relay"]
+        bypass_config.ensure_geoip_warning_outbound(config, "RU", {
+            "protocol": "freedom", "sendThrough": "0.0.0.0", "streamSettings": {"sockopt": {"dialerProxy": "marker-peer"}},
+        })
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("bypass_routes", "manager_metadata", "clients")
+        failed = self.cli("warp", "remove", code=1)
+        self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failed.stderr)
+        self.assert_restored(before)
+        self.assertEqual(self.box.db_rows("bypass_routes", "manager_metadata", "clients"), rows)
+
+        selected_peer["settings"]["secretKey"] = peer["settings"]["secretKey"]
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-RU"), marker)
+        self.assert_warning("DE", "bypass-edge")
+        repaired = self.path.read_bytes()
+        self.cli("warp", "remove")
+        self.assert_restored(repaired)
+
+    def test_removing_warp_refuses_a_balancer_whose_only_remaining_source_is_its_warning(self):
+        config = self.legacy_warp_warning_config()
+        config["routing"]["balancers"][0]["selector"] = ["warp-out", "geoip-warning-RU"]
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("manager_metadata", "clients", "bypass_routes")
+
+        failed = self.cli("warp", "remove", code=1)
+
+        self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failed.stderr)
+        self.assert_restored(before)
+        self.assertEqual(self.box.db_rows("manager_metadata", "clients", "bypass_routes"), rows)
+
+    def test_repeated_warp_remove_requires_sources_independent_of_both_regional_profiles(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        other = bypass_config.clone_outbound_with_tag(bypass_config.outbound_by_tag(config, "warp-out"), "geoip-warning-US")
+        other["settings"]["secretKey"] = b64encode(bytes([5]) * 32).decode("ascii")
+        other["settings"]["peers"][0]["publicKey"] = b64encode(bytes([6]) * 32).decode("ascii")
+        config["outbounds"].append(other)
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        config["outbounds"].append({"tag": "relay", "protocol": "freedom", "proxySettings": {"tag": "geoip-warning-US"}})
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["warp-out", "geoip-warning-", "relay"]}]
+        config["routing"]["rules"].insert(-1, {"network": "tcp,udp", "balancerTag": "office"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("manager_metadata", "bypass_routes", "clients")
+        for _ in range(2):
+            failure = self.cli("warp", "remove", code=1)
+            self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", failure.stderr)
+            self.assert_restored(before)
+            self.assertEqual(self.box.db_rows("manager_metadata", "bypass_routes", "clients"), rows)
+
+        # За выбранным маркером DE теперь стоит подтверждённый региональный bypass.
+        self.add_bypass("DE")
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        for region in ("RU", "US", "DE"):
+            self.assert_warning(region, "bypass-edge")
+        repaired = self.path.read_bytes()
+        self.cli("warp", "remove")
+        self.assert_restored(repaired)
+
+    def test_warp_remove_checks_direct_route_dependencies_with_final_bypass_bindings(self):
+        config = self.legacy_warp_warning_config()
+        common = cascade_config.effective_catchall_rule(config)
+        common.pop("balancerTag")
+        config["outbounds"].append({"tag": "relay", "protocol": "freedom", "proxySettings": {"tag": "geoip-warning-DE"}})
+        bypass = bypass_config.outbound_by_tag(config, "bypass-edge")
+        for target in ("geoip-warning-US", "relay"):
+            with self.subTest(target=target):
+                common["outboundTag"] = target
+                if target == "relay":
+                    # Копия DE на диске независима, но её подтверждённый источник в итоговом графе ссылается на RU.
+                    bypass["proxySettings"] = {"tag": "geoip-warning-RU"}
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+                rows = self.box.db_rows("manager_metadata", "bypass_routes", "clients")
+                for _ in range(2):
+                    failure = self.cli("warp", "remove", code=1)
+                    self.assertIn(f"Cannot choose an independent outbound for geoip-warning-RU from {target}", failure.stderr)
+                    self.assert_restored(before)
+                    self.assertEqual(self.box.db_rows("manager_metadata", "bypass_routes", "clients"), rows)
+
+        bypass["proxySettings"] = {"tag": "direct"}
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "relay")
+        self.assert_warning("US", "relay")
+        self.assert_warning("DE", "bypass-edge")
+        self.cli("warp", "remove")
+
+    def test_warp_requires_current_bypass_state_before_permanent_apply(self):
+        self.add_cascade("north")
+        self.add_bypass("DE", link=CASCADE_LINK)
+        self.cli("bypass", "disable", "edge", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        self.assert_warning("RU", "bypass-edge")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        tables = ("manager_metadata", "cascade_routes", "bypass_routes", "clients")
+        for action in ("enable", "disable", "remove"):
+            before, rows = self.path.read_bytes(), self.box.db_rows(*tables)
+            for error, code in ((Cancelled("cancel bypass read"), 130), (sqlite3.OperationalError("bypass read failed"), 1)):
+                with self.subTest(action=action, error=type(error).__name__), mock.patch.object(
+                    bypass_db, "list_enabled_routes", side_effect=error,
+                ):
+                    failed = self.cli("warp", action, code=code)
+                    self.assertIn(str(error), failed.stderr)
+                    self.assert_restored(before)
+                    self.assertEqual(self.box.db_rows(*tables), rows)
+            if action == "enable":
+                self.cli("warp", "enable", processes=(1, 1), backups=1)
+                self.assert_warning("RU", "warp-out")
+
+    def test_warp_skips_bypass_table_when_config_has_no_bypass_or_no_marker(self):
+        geoip_warning.enable_region("RU")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        with mock.patch.object(bypass_db, "list_enabled_routes") as read:
+            self.cli("warp", "enable", processes=(1, 1), backups=1)
+            read.assert_not_called()
+        self.assert_warning("RU", "warp-out")
+        geoip_warning.disable_region()
+        self.add_bypass("DE")
+        self.cli("bypass", "disable", "edge", processes=(1, 1), backups=1)
+        with mock.patch.object(bypass_db, "list_enabled_routes") as read:
+            self.cli("warp", "disable", processes=(1, 1), backups=1)
+            read.assert_not_called()
+
+    def test_warp_restore_accepts_empty_dialer_and_refuses_a_missing_outbound(self):
+        config = self.box.config()
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
+        bypass_config.outbound_by_tag(config, "direct")["streamSettings"] = {"sockopt": {"dialerProxy": ""}}
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for action in ("disable", "remove"):
+            self.cli("warp", "enable", processes=(1, 1), backups=1)
+            self.assert_warning("RU", "warp-out")
+            config = self.box.config()
+            sockopt = bypass_config.outbound_by_tag(config, "direct")["streamSettings"]["sockopt"]
+            sockopt["dialerProxy"] = "missing-peer"
+            self.path.write_text(json.dumps(config))
+            original = self.path.read_bytes()
+            rows = self.box.db_rows("manager_metadata", "clients", "bypass_routes")
+            failed = self.cli("warp", action, code=1)
+            self.assertIn("Cannot choose an independent outbound for geoip-warning-RU from direct", failed.stderr)
+            self.assert_restored(original)
+            self.assertEqual(self.box.db_rows("manager_metadata", "clients", "bypass_routes"), rows)
+
+            sockopt["dialerProxy"] = ""
+            self.path.write_text(json.dumps(config))
+            self.cli("warp", action, processes=(1, 1), backups=1)
+            self.assert_warning("RU", "direct")
+            self.assertEqual(cascade_config.effective_catchall_tag(self.box.config()), "direct")
+
+    def test_repeated_warp_remove_preserves_direct_warning_with_default_freedom_settings(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct"]}]
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+        direct = bypass_config.outbound_by_tag(config, "direct")
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        marker["sendThrough"] = "0.0.0.0"
+        for explicit, implicit in ((marker, direct), (direct, marker)):
+            implicit.pop("settings", None)
+            for transport in ({}, {"network": "tcp"}, {"security": "none"}, {"network": "RAW", "security": "None"},
+                              {"network": "raw", "rawSettings": {"header": {"type": "none"}}},
+                              {"sockopt": {"domainStrategy": ""}}, {"sockopt": {"domainStrategy": "AsIs"}},
+                              {"sockopt": {"domainStrategy": "aSiS", "addressPortStrategy": "None",
+                                           "mark": 0, "tcpMptcp": False, "happyEyeballs": {"interleave": 1}}}):
+                explicit["settings"] = {"domainStrategy": "AsIs", "redirect": "", "userLevel": 0} if transport else {}
+                direct.pop("streamSettings", None)
+                marker.pop("streamSettings", None)
+                explicit["streamSettings"] = transport
+                marker.setdefault("streamSettings", {}).setdefault("sockopt", {})["tcpKeepAliveIdle"] = 60
+                self.path.write_text(json.dumps(config))
+                original = self.path.read_bytes()
+                for _ in range(2):
+                    self.cli("warp", "remove")
+                    self.assert_restored(original)
+                    self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-RU"), marker)
+
+        for options, key, value in (
+            (marker["streamSettings"]["sockopt"], "domainStrategy", "UseIPv4"),
+            (marker, "settings", {"redirect": "192.0.2.20:443"}),
+        ):
+            options[key] = value
+            self.path.write_text(json.dumps(config))
+            self.cli("warp", "remove", processes=(1, 1), backups=1)
+            self.assert_warning("RU", "direct")
+            self.cli("warp", "remove")
+            options.pop(key)
+
+    def test_repeated_warp_remove_preserves_warning_with_equivalent_freedom_redirect(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct"]}]
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+        direct = bypass_config.outbound_by_tag(config, "direct")
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        marker["sendThrough"] = "0.0.0.0"
+        marker["streamSettings"] = {"sockopt": {"tcpKeepAliveIdle": 60}}
+
+        def write_redirects(direct_redirect, marker_redirect):
+            for outbound, redirect in ((direct, direct_redirect), (marker, marker_redirect)):
+                if redirect is None:
+                    outbound.pop("settings", None)
+                else:
+                    outbound["settings"] = {"redirect": redirect}
+            self.path.write_text(json.dumps(config))
+
+        for left, right in (
+            (None, ":0"), (None, "0.0.0.0:0"), (None, "[::]:0"),
+            (":443", "[::]:443"), (":443", "0.0.0.0:0443"),
+            ("[2001:0DB8:0000:0:0:0:0:1]:0", "[2001:db8::1]:000"),
+            ("[::ffff:192.0.2.20]:00443", "192.0.2.20:443"),
+            (" EXAMPLE.COM. :00053", "example.com.:53"), ("OFFICE:443", "office:443"),
+        ):
+            for direct_redirect, marker_redirect in ((left, right), (right, left)):
+                with self.subTest(direct=direct_redirect, marker=marker_redirect):
+                    write_redirects(direct_redirect, marker_redirect)
+                    original = self.path.read_bytes()
+                    for _ in range(2):
+                        self.cli("warp", "remove")
+                        self.assert_restored(original)
+
+        for direct_redirect, marker_redirect in (
+            (None, "192.0.2.20:0"), (None, "[::]:443"), (None, "bad:port"),
+            (":443", "[::]:8443"), ("office.example:443", "other.example:443"),
+            ("office:443", "office.:443"), ("office.:443", "office:443"),
+            (":443", "0.0.0.0:65536"),
+        ):
+            with self.subTest(direct=direct_redirect, marker=marker_redirect):
+                write_redirects(direct_redirect, marker_redirect)
+                self.cli("warp", "remove", processes=(1, 1), backups=1)
+                self.assert_warning("RU", "direct")
+                repaired = self.path.read_bytes()
+                self.cli("warp", "remove")
+                self.assert_restored(repaired)
+
+    def test_warp_remove_distinguishes_zero_from_default_happy_eyeballs_concurrency(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct"]}]
+        config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "balancerTag": "office"})
+        direct = bypass_config.outbound_by_tag(config, "direct")
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        direct["streamSettings"] = {"sockopt": {
+            "domainStrategy": "UseIP", "happyEyeballs": {"tryDelayMs": 250, "maxConcurrentTry": 4},
+        }}
+        marker["streamSettings"] = {"sockopt": {
+            "domainStrategy": "UseIP", "happyEyeballs": {"tryDelayMs": 250}, "tcpKeepAliveIdle": 60,
+        }}
+        marker["sendThrough"] = "0.0.0.0"
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        self.cli("warp", "remove")
+        self.assert_restored(original)
+
+        marker["streamSettings"]["sockopt"]["happyEyeballs"]["maxConcurrentTry"] = 0
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "direct")
+        repaired = self.path.read_bytes()
+        self.cli("warp", "remove")
+        self.assert_restored(repaired)
+
+    def test_blocklist_and_bypass_precede_warp_and_restored_catchall_without_client_rules(self):
+        config = self.box.config()
+        imported = {"network": ["tcp", "udp"], "outboundTag": "direct", "user": []}
+        scoped = {"type": "field", "network": "tcp,udp", "user": ["office"], "outboundTag": "direct"}
+        config["routing"]["rules"].extend([scoped, imported])
+        self.path.write_text(json.dumps(config))
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+
+        for action, tag in (("enable", "warp-out"), ("disable", "direct")):
+            with self.subTest(action=action):
+                self.cli("warp", action, processes=(1, 1), backups=1)
+                global_rule = {**imported, "outboundTag": tag}
+                self.assertEqual(self.box.config()["routing"]["rules"][-2:], [scoped, global_rule])
+                self.cli("activity", "block-add", "blocked.example", "", "forever", "", processes=(1, 1), backups=1)
+                applied = self.box.config()
+                self.assertEqual(applied["routing"]["rules"][0]["outboundTag"], "api")
+                for domain, expected in (("blocked.example", "blocked"), ("allowed.example", "direct")):
+                    self.assertEqual(self.tcp_outbound(applied, domain, email="office"), expected)
+                self.cli("activity", "block-delete", "blocked.example", processes=(1, 1), backups=1)
+                self.add_bypass("DE")
+                rules = self.box.config()["routing"]["rules"]
+                bypass = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-DE")
+                self.assertLess(rules.index(bypass), rules.index(global_rule))
+                self.cli("bypass", "remove", "edge", processes=(1, 1), backups=1)
+
+    def test_blocklist_keeps_interleaved_telegram_routes_and_removes_only_its_own_rules(self):
+        self.add_cascade("main")
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        config = self.box.config()
+        rules = config["routing"]["rules"]
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        telegram = next(rule for rule in rules if rule.get("inboundTag") == [service])
+        rules.remove(telegram)
+        config["outbounds"].append({"tag": "office", "protocol": "freedom"})
+        office = {"type": "field", "user": ["office"], "outboundTag": "office"}
+        guest = {"type": "field", "inboundTag": ["vless-reality"], "domain": ["domain:blocked.example"], "outboundTag": "direct"}
+        exception = {"type": "field", "domain": ["domain:exception.example", "domain:allowed.example"], "outboundTag": "direct"}
+        policy = {"type": "field", "user": ["denied"], "domain": ["domain:blocked.example"], "outboundTag": "blocked"}
+        restricted = {"type": "field", "domain": ["domain:blocked.example"], "ip": ["192.0.2.1"], "outboundTag": "blocked"}
+        rules[1:1] = [policy, restricted, office, guest, exception, telegram]
+        self.path.write_text(json.dumps(config))
+        for domain in ("blocked.example", "exception.example"):
+            self.cli("activity", "block-add", domain, "", "forever", "", processes=(1, 1), backups=1)
+        self.cli("activity", "block-sync")
+
+        applied = self.box.config()
+        for domain, bot in (("blocked.example", "cascade-main"), ("exception.example", "direct")):
+            self.assertEqual(self.tcp_outbound(applied, domain, email="office"), "blocked")
+            self.assertEqual(self.tcp_outbound(applied, domain, inbound=service), bot)
+            self.assertEqual(self.tcp_outbound(applied, domain, inbound="api"), "api")
+        self.assertEqual(self.tcp_outbound(applied, "blocked.example"), "blocked")
+        self.assertEqual(self.tcp_outbound(applied, "allowed.example", email="office"), "office")
+        self.assertEqual(self.tcp_outbound(applied, "allowed.example", inbound=service), "direct")
+        self.assertEqual([rule for rule in applied["routing"]["rules"] if rule in rules], rules)
+
+        for domain in ("blocked.example", "exception.example"):
+            self.cli("activity", "block-delete", domain, processes=(1, 1), backups=1)
+        self.cli("activity", "block-sync")
+        applied = self.box.config()
+        self.assertEqual(applied["routing"]["rules"], rules)
+        self.assertEqual(self.tcp_outbound(applied, "blocked.example", email="office"), "office")
+        self.assertEqual(self.tcp_outbound(applied, "blocked.example", email="denied"), "blocked")
+
+    def test_blocklist_separates_clients_and_telegram_on_a_shared_inbound_rule(self):
+        self.add_cascade("main")
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        config = self.box.config()
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        rules = config["routing"]["rules"]
+        telegram = next(rule for rule in rules if rule.get("inboundTag") == [service])
+        telegram["inboundTag"].append("vless-reality")
+        self.path.write_text(json.dumps(config))
+        self.cli("activity", "block-add", "blocked.example", "", "forever", "", processes=(1, 1), backups=1)
+        self.cli("activity", "block-sync")
+        applied = self.box.config()
+        self.assertEqual([rule for rule in applied["routing"]["rules"] if rule in rules], rules)
+        for domain in ("blocked.example", "allowed.example"):
+            self.assertEqual(self.tcp_outbound(applied, domain, inbound=service), "cascade-main")
+            self.assertEqual(self.tcp_outbound(applied, domain, inbound="api"), "api")
+            expected = "blocked" if domain == "blocked.example" else "cascade-main"
+            self.assertEqual(self.tcp_outbound(applied, domain, email="office"), expected)
+            self.assertEqual(self.tcp_outbound(applied, domain), expected)
+        self.cli("activity", "block-delete", "blocked.example", processes=(1, 1), backups=1)
+        self.cli("activity", "block-sync")
+        self.assertEqual(self.box.config()["routing"]["rules"], rules)
+        self.assertEqual(self.tcp_outbound(self.box.config(), "blocked.example", email="office"), "cascade-main")
+
+    def test_ordinary_warp_and_bypass_probes_inherit_only_managed_global_blocks(self):
+        self.add_cascade("main")
+        self.add_bypass("DE")
+        self.cli("bypass", "target", "edge", TARGET_URL)
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        config = self.box.config()
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        telegram = next(rule for rule in config["routing"]["rules"] if rule.get("inboundTag") == [service])
+        telegram["domain"] = ["domain:example.com"]
+        client_only = {"type": "field", "domain": ["domain:office.example"], "user": ["regexp:.+"], "outboundTag": "blocked"}
+        config["routing"]["rules"].insert(1, client_only)
+        self.path.write_text(json.dumps(config))
+        for value in ("www.cloudflare.com", "example.com", "203.0.113.9"):
+            self.cli("activity", "block-add", value, "", "forever", "", processes=(1, 1), backups=1)
+        working = self.box.config()
+        original = self.path.read_bytes()
+        self.assertEqual(self.tcp_outbound(working, "example.com", email="alice"), "blocked")
+        self.assertEqual(self.tcp_outbound(working, "example.com", inbound=service), "cascade-main")
+
+        def trace(*_args, **_kwargs):
+            probe = self.processes.probes[-1]
+            if self.tcp_outbound(probe, "www.cloudflare.com", inbound="warp-verify-disabled-socks") == "blocked":
+                return self.processes.result(7, stderr="blocked trace")
+            return self.processes.ok("ip=192.0.2.10\nwarp=off\n")
+
+        self.processes.script({curl(10819, TRACE): trace})
+        failed = self.cli("warp", "verify-disabled", code=1)
+        self.assertIn("blocked trace", failed.stderr)
+        normal = self.processes.probes[-1]
+        self.assertEqual(self.tcp_outbound(normal, "office.example", inbound="warp-verify-disabled-socks"), "cascade-main")
+        self.assertEqual(self.tcp_outbound(normal, "allowed.example", inbound="warp-verify-disabled-socks", ip="203.0.113.9"), "blocked")
+        self.assert_restored(original)
+
+        def foreign(*_args, **_kwargs):
+            tag = "bypass-route-test-socks"
+            outbound = self.tcp_outbound(self.processes.probes[-1], "example.com", inbound=tag)
+            with access_log(self.box).open("a") as handle:
+                handle.write(f"2026/06/26 14:22:33 accepted tcp:example.com:443 [{tag} -> {outbound}]\n")
+            return self.processes.result(7, stderr="blocked foreign") if outbound == "blocked" else self.processes.ok("200")
+
+        self.script_bypass_split()
+        command = curl(18109, FOREIGN_URL, bypass=True)
+        self.processes.script({(*command[:-1], "-o", "/dev/null", "-w", "%{http_code}", FOREIGN_URL): foreign})
+        failed = self.cli("bypass", "test", "edge", code=1)
+        self.assertIn("blocked foreign", failed.stdout)
+        probe = self.processes.probes[-1]
+        self.assertEqual(self.tcp_outbound(probe, "example.com", inbound="bypass-test-socks"), "bypass-edge")
+        self.assertEqual(self.tcp_outbound(probe, "office.example", inbound="bypass-route-test-socks"), "cascade-main")
+        self.assert_restored(original)
+
+    def test_warp_removes_only_stale_inbound_tags_from_guest_block_and_policy(self):
+        self.add_cascade("main")
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        config = self.box.config()
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        telegram = next(rule for rule in config["routing"]["rules"] if rule.get("inboundTag") == [service])
+        telegram["domain"] = ["domain:bot.example"]
+        old, verify = "warp-test-socks", "warp-verify-disabled-socks"
+        for tag, port in (("guest", 11080), (old, 10809), (verify, 10819)):
+            config["inbounds"].append({"tag": tag, "listen": "127.0.0.1", "port": port,
+                                       "protocol": "socks", "settings": {"auth": "noauth"}})
+        self.path.write_text(json.dumps(config))
+        self.cli("activity", "block-add", "blocked.example", "", "forever", "", processes=(1, 1), backups=1)
+        config = self.box.config()
+        rules = config["routing"]["rules"]
+        block = next(rule for rule in rules if rule.get("ruleTag") == "manager-blocklist-inbound-domain")
+        self.assertEqual(set(block["inboundTag"]), {"guest", old, verify})
+        policy = {"type": "field", "inboundTag": [old, "guest", verify], "domain": ["domain:office.example"],
+                  "outboundTag": "direct", "ruleTag": "guest-office"}
+        only_stale = {"type": "field", "inboundTag": old, "outboundTag": "cascade-main"}
+        rules[1:1] = [policy, only_stale]
+        self.path.write_text(json.dumps(config))
+        self.assertEqual(self.tcp_outbound(config, "blocked.example", inbound="guest"), "blocked")
+        rows = self.box.db_rows("activity_blocklist")
+
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        applied = self.box.config()
+        self.assertEqual(self.tcp_outbound(applied, "blocked.example", inbound="guest"), "blocked")
+        self.assertEqual(self.tcp_outbound(applied, "office.example", inbound="guest"), "direct")
+        self.assertEqual(self.tcp_outbound(applied, "allowed.example", inbound="guest"), "cascade-main")
+        self.assertIn({**block, "inboundTag": ["guest"]}, applied["routing"]["rules"])
+        self.assertIn({**policy, "inboundTag": ["guest"]}, applied["routing"]["rules"])
+        self.assertNotIn(only_stale, applied["routing"]["rules"])
+        self.assertTrue(all(item.get("tag") not in (old, verify) for item in applied["inbounds"]))
+        self.assertEqual(self.box.db_rows("activity_blocklist"), rows)
+        repaired = self.path.read_bytes()
+        self.cli("warp", "remove")
+        self.assert_restored(repaired)
+
+    def test_blocklist_preserves_service_fallthrough_to_domain_catchall_and_default(self):
+        self.add_cascade("main")
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        base = self.box.config()
+        client_route_config.remove_all_client_route_config(base)
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        base["inbounds"].append({"tag": "guest", "listen": "127.0.0.1", "port": 11080,
+                                 "protocol": "socks", "settings": {"auth": "noauth"}})
+        domains = ("api.telegram.org", "service.example", "fallthrough.example")
+        for use_catchall in (True, False):
+            config = json.loads(json.dumps(base))
+            rules = config["routing"]["rules"]
+            shared = next(rule for rule in rules if rule.get("inboundTag") == [service])
+            shared.update(inboundTag=[service, "vless-reality"], domain=["domain:service.example"])
+            rules.insert(rules.index(shared) + 1, {"type": "field", "domain": ["domain:api.telegram.org"], "outboundTag": "direct"})
+            if not use_catchall:
+                rules.remove(cascade_config.effective_catchall_rule(config))
+                rules[0]["domain"] = ["domain:allowed.example"]
+            self.path.write_text(json.dumps(config))
+            self.assertEqual(self.tcp_outbound(config, domains[0], inbound=service), "direct")
+            self.assertEqual(self.tcp_outbound(config, domains[1], inbound=service), "cascade-main")
+            self.assertEqual(self.tcp_outbound(config, domains[2], inbound=service), "cascade-main" if use_catchall else "direct")
+            for domain in domains:
+                self.cli("activity", "block-add", domain, "", "forever", "", processes=(1, 1), backups=1)
+            self.cli("activity", "block-sync")
+            applied = self.box.config()
+            for domain in (*domains, "allowed.example"):
+                for inbound in (service, "api"):
+                    self.assertEqual(self.tcp_outbound(applied, domain, inbound=inbound),
+                                     self.tcp_outbound(config, domain, inbound=inbound))
+                for inbound, email in (("vless-reality", "office"), ("guest", "")):
+                    expected = "blocked" if domain in domains else self.tcp_outbound(config, domain, inbound=inbound, email=email)
+                    self.assertEqual(self.tcp_outbound(applied, domain, inbound=inbound, email=email), expected)
+            for domain in domains:
+                self.cli("activity", "block-delete", domain, processes=(1, 1), backups=1)
+            self.cli("activity", "block-sync")
+            self.assertEqual(self.box.config()["routing"]["rules"], rules)
+
+    def test_warp_cycle_synchronizes_geoip_and_reports_restored_cascade_across_commands(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.add_bypass("DE", link=CASCADE_LINK)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        office = {"network": "tcp,udp", "outboundTag": "office-egress"}
+        scoped = {"network": "tcp,udp", "user": ["office"], "outboundTag": "direct"}
+        west = {"network": ["udp", "tcp"], "outboundTag": "cascade-west", "ruleTag": "main"}
+        config["outbounds"].append({"tag": "office-egress", "protocol": "freedom"})
+        config["routing"]["rules"][-1:] = [scoped, west, office]
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+        self.assert_warning("RU", "cascade-west")
+
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "warp-out")
+        geoip_warning.enable_region("US")
+        self.assert_warning("US", "warp-out")
+        self.assert_warning("DE", "bypass-edge")
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assert_warning("US", "cascade-west")
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assert_warning("US", "warp-out")
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.assert_warning("US", "cascade-west")
+        self.assert_warning("DE", "bypass-edge")
+
+        restored = self.box.config()
+        self.assertEqual([rule for rule in restored["routing"]["rules"] if "network" in rule], [scoped, west, office])
+        self.assertTrue(client_route_config.client_route_rule_count(restored))
+        self.assertIn("active route: cascade-west", xray_test_command.check_cascade_config(SimpleNamespace(context={"config": restored})))
+        self.assertIn("Testing outbound through Xray cascade: cascade-west", self.cli("cascade", "test").stdout)
+        self.assertIn("use cascade-west", self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1).stdout)
+
+        result = self.cli("cascade", "use", "north", processes=(1, 1), backups=1)
+        self.assertIn("Active cascade: north", result.stdout)
+        north = {**west, "type": "field", "network": "tcp,udp", "outboundTag": "cascade-north"}
+        rules = self.box.config()["routing"]["rules"]
+        self.assertEqual([rule for rule in rules if "network" in rule], [scoped, north, office])
+        self.assert_warning("US", "cascade-north")
+
+    def test_cascade_use_reports_first_user_egress_and_preserves_its_priority(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        config = self.box.config()
+        office = {"network": ["tcp", "udp"], "outboundTag": "office-egress"}
+        config["outbounds"].append({"tag": "office-egress", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}})
+        config["routing"]["rules"].insert(-1, office)
+        client_route_config.remove_all_client_route_config(config)
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+
+        result = self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
+
+        self.assertIn("Current catch-all route: office-egress", result.stdout)
+        self.assertNotIn("Active cascade:", result.stdout)
+        self.assert_warning("RU", "office-egress")
+        rules = self.box.config()["routing"]["rules"]
+        self.assertEqual(rules[-2:], [office, {"type": "field", "network": "tcp,udp", "outboundTag": "cascade-west"}])
+
+    def test_warp_keeps_first_user_balancer_as_effective_catchall(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        client_route_config.remove_all_client_route_config(config)
+        balancing_rule = {"network": "tcp,udp", "balancerTag": "office", "ruleTag": "office-all"}
+        config["routing"]["balancers"].append({"tag": "office", "selector": ["direct"]})
+        config["routing"]["rules"].insert(-1, balancing_rule)
+        original_rules = config["routing"]["rules"][:]
+        self.path.write_text(json.dumps(config))
+
+        result = self.cli("warp", "enable", processes=(1, 1), backups=1)
+
+        self.assertIn("WARP rule configured. Effective catch-all remains balancer office.", result.stdout)
+        self.assertRegex(self.cli("warp", "status").stdout, r"route\s+: disabled \(catch-all: balancer office\)")
+        routing = self.box.config()["routing"]
+        self.assertEqual(routing["rules"][-2:], [balancing_rule, {**original_rules[-1], "outboundTag": "warp-out"}])
+        self.assertEqual(routing["balancers"], [{"tag": "office", "selector": ["direct"]}])
+        self.assertEqual(self.warp_history(), '"cascade-north"')
+
+        result = self.cli("warp", "disable", processes=(1, 1), backups=1)
+
+        self.assertIn("Catch-all traffic restored to balancer office.", result.stdout)
+        self.assertEqual(self.box.config()["routing"]["rules"], original_rules)
+        self.assertEqual(self.warp_history(), "")
+
+    def test_warp_remove_falls_back_when_saved_cascade_was_removed(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        config = self.box.config()
+        config["routing"]["rules"][-1]["outboundTag"] = "cascade-west"
+        self.path.write_text(json.dumps(config))
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+        self.assertEqual(self.warp_history(), '"cascade-west"')
+
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+
+        self.assert_routes(("direct", "cascade-north", "blocked"), "cascade-north")
+        self.assertEqual(self.warp_history(), "")
+
+    def test_warp_legacy_enable_keeps_history_absent(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        with database.write_session() as connection:
+            sqlite_settings.delete_metadata(connection, warp.PREVIOUS_CATCHALL_KEY)
+
+        self.cli("warp", "enable", processes=(1, 0))
+        self.assertEqual(self.warp_history(), "")
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+
+        self.assert_routes(("direct", "cascade-north", "blocked", "warp-out"), "cascade-north")
+        self.assertEqual(self.warp_history(), "")
+
+    def test_warp_failed_metadata_write_restores_config_and_sqlite(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for action, sql, reference in (("enable", "INSERT", "NEW"), ("disable", "DELETE", "OLD")):
+            with self.subTest(action=action):
+                with database.write_session() as connection:
+                    connection.execute(f"""
+                        CREATE TRIGGER fail_warp_history BEFORE {sql} ON manager_metadata
+                        WHEN {reference}.key = '{warp.PREVIOUS_CATCHALL_KEY}'
+                        BEGIN SELECT RAISE(ABORT, 'history write failed'); END
+                    """)
+                original = self.path.read_bytes()
+                rows = self.box.db_rows("manager_metadata", "cascade_routes", "clients")
+
+                failure = self.cli("warp", action, code=1, processes=(1, 0 if action == "enable" else 2),
+                                   backups=0 if action == "enable" else 1)
+
+                self.assertIn("history write failed", failure.stderr)
+                self.assert_restored(original)
+                self.assertEqual(self.box.db_rows("manager_metadata", "cascade_routes", "clients"), rows)
+                with database.write_session() as connection:
+                    connection.execute("DROP TRIGGER fail_warp_history")
+                self.cli("warp", action, processes=(1, 1), backups=1)
+
+    def test_warp_failed_apply_keeps_history_from_previous_state(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        before = self.path.read_bytes()
+        self.processes.script({self.validate_candidate: self.processes.result(1, stderr="rejected enable")})
+
+        result = self.cli("warp", "enable", code=1, processes=(1, 0))
+
+        self.assertIn("rejected enable", result.stderr)
+        self.assertEqual(self.warp_history(), "")
+        self.assert_restored(before)
+
+        self.processes.script({self.validate_candidate: self.processes.ok()})
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        enabled = self.path.read_bytes()
+        with mock.patch.object(warp, "trace_normal_route", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                warp.disable(progress=lambda _message: None)
+        self.assertEqual(self.warp_history(), '"cascade-north"')
+        self.assert_restored(enabled)
+
+        self.processes.script({self.validate_candidate: self.processes.result(1, stderr="rejected disable")})
+        result = self.cli("warp", "disable", code=1, processes=(1, 0))
+
+        self.assertIn("rejected disable", result.stderr)
+        self.assertEqual(self.warp_history(), '"cascade-north"')
+        self.assert_restored(enabled)
+
+    def run_warp_child(self, action, *, stop_at=""):
+        """Запустить новый интерпретатор с собственными соединениями к файлам песочницы."""
+        code = "import sys; from tests.test_routing_t6 import warp_history_worker; warp_history_worker(*sys.argv[1:])"
+        with WARP_CHILD_POPEN(
+            [sys.executable, "-B", "-c", code, str(self.box.paths.config_dir), action, stop_at],
+            cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as child:
+            try:
+                stdout, stderr = child.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                stdout, stderr = child.communicate()
+                self.fail(f"WARP child timed out: {stdout}{stderr}")
+            self.assertEqual(child.returncode, 86 if stop_at else 0, stdout + stderr)
+
+    def warp_until_boundary(self, action, stop_at):
+        write_session = database.write_session
+        replace = os.replace
+        restart = systemd.restart_unit
+        sync = fs.sync_path
+        events = []
+        staged = self.path.with_name("." + self.path.name + ".new")
+        installed = [("sync", staged), ("rename", self.path), ("sync", self.path.parent)]
+
+        def stop(stage):
+            if stage == stop_at:
+                os._exit(86)
+
+        @contextmanager
+        def observe_write(*args, **kwargs):
+            with write_session(*args, **kwargs) as connection:
+                yield connection
+                if kwargs.get("durable"):
+                    self.assertIn(self.validate_candidate, self.processes.calls)
+                    self.assertEqual(connection.execute("PRAGMA synchronous").fetchone()[0], 3)
+                    if stop_at and action in ("remove", "disable"):
+                        self.assertEqual(events, [*installed, ("restart", self.path)])
+                    stop("before commit")
+            if kwargs.get("durable"):
+                stop("after commit")
+
+        def observe_replace(source, destination):
+            if destination == self.path:
+                if stop_at:
+                    self.assertEqual(events, [("sync", source)])
+                stop("before rename")
+            replace(source, destination)
+            if destination == self.path:
+                events.append(("rename", destination))
+                stop("after rename")
+
+        def observe_sync(path):
+            sync(path)
+            events.append(("sync", path))
+
+        def observe_restart(*args, **kwargs):
+            if stop_at:
+                self.assertEqual(events, installed)
+            # ExecStop может писать независимые данные с другого соединения.
+            with closing(database.connect(timeout=0.1)) as writer, database.write_transaction(writer):
+                sqlite_settings.set_metadata(writer, "fixture.concurrent", "kept")
+            stop("before restart")
+            result = restart(*args, **kwargs)
+            events.append(("restart", self.path))
+            stop("after restart")
+            return result
+
+        with mock.patch.object(database, "write_session", observe_write), \
+                mock.patch.object(os, "replace", observe_replace), \
+                mock.patch.object(fs, "sync_path", observe_sync), \
+                mock.patch.object(systemd, "restart_unit", observe_restart):
+            result = self.box.run_cli("warp", action)
+            self.assertEqual(result.exit_code, 0, result.stderr)
+
+    def test_warp_history_survives_process_exit_at_database_install_and_restart_boundaries(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        base = self.box.config()
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for stage, previous in (
+            ("before commit", "cascade-west"), ("after commit", "direct"), ("before rename", ""),
+            ("after rename", "cascade-west"), ("before restart", "direct"), ("after restart", ""),
+        ):
+            with self.subTest(stage=stage, previous=previous):
+                config = json.loads(json.dumps(base))
+                if previous:
+                    config["routing"]["rules"][-1]["outboundTag"] = previous
+                else:
+                    config["routing"]["rules"].pop()
+                client_routes.ensure_all_client_route_config(config, warp.load_route_db())
+                self.path.write_text(json.dumps(config))
+                self.run_warp_child("enable", stop_at=stage)
+                installed = stage in ("after rename", "before restart", "after restart")
+                self.assertEqual(warp.warp_config.catchall_to_restore(self.box.config()),
+                                 "warp-out" if installed else previous)
+                self.assertEqual(self.warp_history(), "" if stage == "before commit" else json.dumps(previous))
+
+                if stage == "after commit":
+                    # Между командами импорт изменил обычный маршрут, пока WARP ещё не установлен.
+                    previous = "cascade-west"
+                    config["routing"]["rules"][-1]["outboundTag"] = previous
+                    client_routes.ensure_all_client_route_config(config, warp.load_route_db())
+                    self.path.write_text(json.dumps(config))
+                self.run_warp_child("enable")
+                self.assertEqual(self.warp_history(), json.dumps(previous))
+                self.run_warp_child("remove")
+                self.assertEqual(self.box.config()["routing"]["rules"], config["routing"]["rules"])
+                self.assertEqual(self.warp_history(), "")
+                with database.session() as connection:
+                    self.assertEqual(sqlite_settings.get_metadata(connection, "fixture.concurrent"), "kept")
+
+    def test_warp_restore_keeps_history_until_durable_config_survives_process_exit(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        config = self.box.config()
+        config["routing"]["rules"][-1]["outboundTag"] = "cascade-west"
+        self.path.write_text(json.dumps(config))
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for action in ("disable", "remove"):
+            for stage in ("before rename", "after rename", "after restart", "before commit", "after commit"):
+                with self.subTest(action=action, stage=stage):
+                    self.run_warp_child("enable")
+                    self.run_warp_child(action, stop_at=stage)
+                    self.assertEqual(warp.warp_config.catchall_to_restore(self.box.config()),
+                                     "warp-out" if stage == "before rename" else "cascade-west")
+                    self.assertEqual(self.warp_history(), "" if stage == "after commit" else '"cascade-west"')
+                    self.run_warp_child(action)
+                    self.assertEqual(self.box.config()["routing"]["rules"], config["routing"]["rules"])
+                    self.assertEqual(self.warp_history(), "")
+
+    def test_warp_enable_restores_exact_metadata_only_when_config_rollback_succeeds(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        original = self.path.read_bytes()
+        replace = fs.replace_file
+        restart = systemd.restart_unit
+        key = warp.PREVIOUS_CATCHALL_KEY
+        stale = (' "direct" ', "2000-01-01T00:00:00Z")
+        for record, fail_restore in ((None, False), (stale, False), (stale, True)):
+            with self.subTest(record=record, fail_restore=fail_restore):
+                with database.write_session() as connection:
+                    sqlite_settings.restore_metadata_record(connection, key, record)
+
+                def write(path, data, **kwargs):
+                    if fail_restore and path == self.path and data == original:
+                        raise OSError("rollback write failed")
+                    return replace(path, data, **kwargs)
+
+                def reject_warp(*args, **kwargs):
+                    if warp.warp_config.catchall_to_restore(self.box.config()) == "warp-out":
+                        self.assertEqual(self.warp_history(), '"cascade-north"')
+                        with closing(database.connect(timeout=0.1)) as writer, database.write_transaction(writer):
+                            sqlite_settings.set_metadata(writer, "fixture.unrelated", "survived")
+                        raise OSError("restart failed")
+                    return restart(*args, **kwargs)
+
+                with mock.patch.object(fs, "replace_file", write), mock.patch.object(systemd, "restart_unit", reject_warp):
+                    result = self.box.run_cli("warp", "enable")
+                self.assertEqual(result.exit_code, 1, result.stderr)
+                self.assertIn("restart failed", result.stderr)
+                with database.session() as connection:
+                    self.assertEqual(sqlite_settings.get_metadata(connection, "fixture.unrelated"), "survived")
+                    current = sqlite_settings.get_metadata_record(connection, key)
+                if fail_restore:
+                    self.assertIn("rollback write failed", result.stderr)
+                    self.assertEqual(current[0], '"cascade-north"')
+                    self.assertEqual(warp.warp_config.catchall_to_restore(self.box.config()), "warp-out")
+                    self.run_warp_child("remove")
+                    self.assertEqual(self.box.config()["routing"]["rules"], json.loads(original)["routing"]["rules"])
+                else:
+                    self.assertEqual(current, record)
+                    self.assert_restored(original)
+
+    def test_interrupted_enable_after_history_commit_respects_another_metadata_writer(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        original = self.path.read_bytes()
+        key = warp.PREVIOUS_CATCHALL_KEY
+        stale = (' "direct" ', "2000-01-01T00:00:00Z")
+        concurrent = ('""', "2023-01-02T00:00:00Z")
+        write_session = database.write_session
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                with write_session() as connection:
+                    sqlite_settings.restore_metadata_record(connection, key, stale)
+                interrupted = False
+
+                @contextmanager
+                def interrupt(*args, **kwargs):
+                    nonlocal interrupted
+                    with write_session(*args, **kwargs) as connection:
+                        yield connection
+                    if not interrupted:
+                        interrupted = True
+                        self.assertEqual(self.warp_history(), '"cascade-north"')
+                        if changed:
+                            with write_session() as writer:
+                                sqlite_settings.restore_metadata_record(writer, key, concurrent)
+                        raise KeyboardInterrupt
+
+                with mock.patch.object(database, "write_session", interrupt):
+                    result = self.cli("warp", "enable", code=1 if changed else 130, processes=(1, 0))
+                if changed:
+                    self.assertIn("Saved catch-all changed before WARP rollback", result.stderr)
+                self.assert_restored(original)
+                with database.session() as connection:
+                    self.assertEqual(sqlite_settings.get_metadata_record(connection, key), concurrent if changed else stale)
+
+    def test_warp_noop_remove_syncs_file_and_directory_before_clearing_stale_history(self):
+        self.add_cascade("north")
+        original = self.path.read_bytes()
+        with database.write_session() as connection:
+            sqlite_settings.set_metadata(connection, warp.PREVIOUS_CATCHALL_KEY, '"direct"')
+        sync = fs.sync_path
+        for fail_directory in (True, False):
+            synced = []
+
+            def observe(path):
+                synced.append(path)
+                self.assertEqual(self.warp_history(), '"direct"')
+                if fail_directory and path == self.path.parent:
+                    raise OSError("directory sync failed")
+                return sync(path)
+
+            with mock.patch.object(fs, "sync_path", observe):
+                result = self.cli("warp", "remove", code=int(fail_directory), processes=(1, 0))
+            self.assertEqual(synced, [self.path, self.path.parent])
+            self.assert_restored(original)
+            self.assertEqual(self.warp_history(), '"direct"' if fail_directory else "")
+            if fail_directory:
+                self.assertIn("directory sync failed", result.stderr)
+
+    def test_warp_never_reinstalls_enabled_config_if_history_compensation_fails(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        with database.write_session() as connection:
+            connection.execute(f"""
+                CREATE TRIGGER refuse_history_restore BEFORE INSERT ON manager_metadata
+                WHEN NEW.key = '{warp.PREVIOUS_CATCHALL_KEY}'
+                BEGIN SELECT RAISE(ABORT, 'history restore failed'); END
+            """)
+        write_session = database.write_session
+
+        @contextmanager
+        def fail_after_commit(*args, **kwargs):
+            with write_session(*args, **kwargs) as connection:
+                yield connection
+            raise OSError("after commit")
+
+        with mock.patch.object(database, "write_session", fail_after_commit):
+            result = self.cli("warp", "disable", code=1, processes=(1, 1), backups=1)
+        self.assertIn("after commit", result.stderr)
+        self.assertIn("history restore failed", result.stderr)
+        self.assertEqual(warp.warp_config.catchall_to_restore(self.box.config()), "cascade-north")
+        self.assertEqual(self.warp_history(), "")
 
     def test_geoip_menu_clones_active_catchall_and_restores_env(self):
         self.add_cascade("north")

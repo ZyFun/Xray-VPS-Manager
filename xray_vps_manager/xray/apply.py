@@ -115,9 +115,20 @@ def restart_installed_config(*, verify_timeout: float = systemd.DEFAULT_VERIFY_T
         raise failure from error
 
 
-def _restore(data: bytes, *, restart: bool, verify_timeout: float) -> None:
+def _install_working_file(path: Path, data: bytes, *, durable: bool) -> None:
+    def prepare(staged: Path) -> None:
+        _permissions(staged)
+        if durable:
+            fs.sync_path(staged)
+
+    fs.replace_file(path, data, prepare=prepare)
+    if durable:
+        fs.sync_path(path.parent)
+
+
+def _restore(data: bytes, *, restart: bool, verify_timeout: float, durable: bool = False) -> None:
     ports = _local_ports(json.loads(data)) if restart else ()
-    fs.replace_file(paths.paths().config, data, prepare=_permissions)
+    _install_working_file(paths.paths().config, data, durable=durable)
     if restart:
         systemd.restart_unit("xray", verify_timeout=verify_timeout, ports=ports)
 
@@ -192,7 +203,7 @@ def temporary_config(config: dict, *, verify_timeout: float = systemd.DEFAULT_VE
 
 
 def restore_config_backup(backup: Path | None, *, restart: bool = True,
-                          verify_timeout: float = systemd.DEFAULT_VERIFY_TIMEOUT) -> None:
+                          verify_timeout: float = systemd.DEFAULT_VERIFY_TIMEOUT, durable: bool = False) -> None:
     """Компенсировать успешный apply после ошибки следующего шага БД/Caddy.
 
     Не вызывается после ошибки самого apply. None означает, что apply не менял
@@ -201,7 +212,7 @@ def restore_config_backup(backup: Path | None, *, restart: bool = True,
     if backup is None:
         return
     try:
-        _restore(backup.read_bytes(), restart=restart, verify_timeout=verify_timeout)
+        _restore(backup.read_bytes(), restart=restart, verify_timeout=verify_timeout, durable=durable)
     except BaseException as error:
         raise ApplyConfigError("Не удалось восстановить конфигурацию Xray", stage="rollback",
                                backup=backup, detail=_detail(error)) from error
@@ -210,7 +221,7 @@ def restore_config_backup(backup: Path | None, *, restart: bool = True,
 def apply_config(config: dict, *, restart: bool = True,
                  verify_timeout: float = systemd.DEFAULT_VERIFY_TIMEOUT,
                  reason: str = "", on_applied: Callable[[ApplyResult], None] | None = None,
-                 before_install: Callable[[], None] | None = None) -> ApplyResult:
+                 before_install: Callable[[], None] | None = None, durable: bool = False) -> ApplyResult:
     """Проверить кандидат, записать и применить; manager.lock берёт вызывающий сценарий.
 
     БД и server.env принадлежат сценарию. При ошибке старый файл восстанавливается
@@ -219,9 +230,10 @@ def apply_config(config: dict, *, restart: bool = True,
     reason — контекст ошибки без вывода. on_applied передаёт результат до
     возврата управления сценарию, которому может понадобиться отменить запись.
     before_install вызывается после проверки кандидата до изменения рабочего файла.
+    При durable данные файла и запись каталога закреплены до возврата успешного результата.
     """
     return _apply_config(lambda: config, restart=restart, verify_timeout=verify_timeout,
-                         reason=reason, on_applied=on_applied, before_install=before_install)
+                         reason=reason, on_applied=on_applied, before_install=before_install, durable=durable)
 
 
 def apply_config_after_probe(probe: dict, final_config: Callable[[], dict], *,
@@ -245,7 +257,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
                   verify_timeout: float, reason: str, probe: dict | None = None,
                   on_probe_start_failure: Callable[[ApplyConfigError], dict] | None = None,
                   on_applied: Callable[[ApplyResult], None] | None = None,
-                  before_install: Callable[[], None] | None = None) -> ApplyResult:
+                  before_install: Callable[[], None] | None = None, durable: bool = False) -> ApplyResult:
     from xray_vps_manager.xray import invariants
 
     path = paths.paths().config
@@ -296,6 +308,9 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
             if probe_installed:
                 stage = "rollback"
                 _restore(original, restart=True, verify_timeout=verify_timeout)
+            if durable:
+                fs.sync_path(path)
+                fs.sync_path(path.parent)
             return ApplyResult(changed=False)
         json.loads(original)  # Отказ до записи, если исходный файл не пригоден для отката.
         ports = _local_ports(config)
@@ -305,7 +320,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
         fs.prune_backups(path, keep=CONFIG_BACKUP_KEEP, protect=(backup,),
                          legacy_tags=("telegram",), timestamp_key=_backup_stamp_key)
         writing_final = True
-        fs.replace_file(path, data, prepare=_permissions)
+        _install_working_file(path, data, durable=durable)
         if restart:
             stage = "restart"
             systemd.restart_unit("xray", verify_timeout=verify_timeout, ports=ports)
@@ -325,7 +340,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
                 pass
         if needs_restore:
             try:
-                _restore(original, restart=restart, verify_timeout=verify_timeout)
+                _restore(original, restart=restart, verify_timeout=verify_timeout, durable=durable)
             except BaseException as rollback_error:
                 raise ApplyConfigError(label, stage="rollback", backup=backup,
                                        detail="Применение: " + _detail(error, 6)

@@ -12,6 +12,9 @@ from io import StringIO
 import base64
 import json
 from itertools import count
+import signal
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 import tempfile
@@ -30,6 +33,8 @@ from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import set_cascade
 from xray_vps_manager.commands import warp
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing import warp as warp_routing
 from xray_vps_manager.xray import warp as warp_config
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
@@ -109,7 +114,7 @@ def client_outbound(config: dict, email: str) -> str:
             if rule.get("balancerTag"):
                 return balancers[rule["balancerTag"]]["selector"][0]
             return rule["outboundTag"]
-        if cascade_config.is_catchall_rule(rule):
+        if cascade_config.is_xray_catchall_rule(rule):
             return rule["outboundTag"]
     return config["outbounds"][0]["tag"]
 
@@ -361,6 +366,33 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         db = client_repository.load_db_sql(db_path=self.root / "manager.db")
         return config, db
 
+    def test_remove_cascade_drops_only_its_fallback_and_keeps_other_clients_routes(self):
+        with self.commands():
+            self.add_client("alice")
+            self.add_client("bob")
+            self.choose_country("alice", "cascade-backup")
+        config, db = self.stored()
+        for name in ("spare", "extra"):
+            add_cascade(config, name)
+        managed = {item["tag"]: item for item in config["routing"]["balancers"]}
+        alice = client_routes.client_balancer_tag("alice", db["clients"]["alice"])
+        bob = client_routes.client_balancer_tag("bob", db["clients"]["bob"])
+        managed[alice]["fallbackTag"] = "cascade-spare"
+        managed[bob]["fallbackTag"] = "cascade-backup"
+        self.box.paths.config.write_text(json.dumps(config))
+        expected = {"alice": "cascade-backup", "bob": "cascade-main"}
+        for obsolete in ("spare", "extra"):
+            result = self.box.run_cli("cascade", "remove", obsolete)
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            applied, db = self.stored()
+            balancers = {item["tag"]: item for item in applied["routing"]["balancers"]}
+            self.assertNotIn("cascade-" + obsolete, cascade_config.cascade_tags(applied))
+            self.assertNotIn("fallbackTag", balancers[alice])
+            self.assertEqual(balancers[bob], managed[bob])
+            self.assertEqual(applied["routing"]["rules"], config["routing"]["rules"])
+            self.assertEqual(client_outbounds(applied, db), expected)
+            self.assertEqual(selected_countries(db), expected)
+
     def test_warp_keeps_clients_on_warp_and_disable_restores_their_countries(self) -> None:
         with self.commands():
             self.add_client("alice")
@@ -383,6 +415,144 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         self.assertEqual(cascade_config.current_catchall_tag(config), "cascade-main")
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-main", "bob": "cascade-backup", "carol": "cascade-main"})
         self.assertEqual(selected_countries(db), {"alice": "cascade-main", "bob": "cascade-backup", "carol": "cascade-main"})
+
+    def test_warp_restores_client_routes_with_later_user_catchall(self):
+        with self.commands():
+            self.add_client("alice")
+            self.choose_country("alice", "cascade-backup")
+            config, db = self.stored()
+            config["outbounds"].append({"tag": "office-egress", "protocol": "freedom"})
+            cascade_config.append_catchall_route(config, "office-egress")
+            self.box.paths.config.write_text(json.dumps(config))
+            self.assertEqual(client_outbounds(config, db), {"alice": "cascade-backup"})
+            warp.cmd_enable()
+            config, db = self.stored()
+            self.assertEqual(client_outbounds(config, db), {"alice": "warp-out"})
+            warp.cmd_disable()
+
+        config, db = self.stored()
+        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-backup"})
+        self.assertEqual(config["routing"]["rules"][-1]["outboundTag"], "office-egress")
+        original_common_rules = [rule for rule in config["routing"]["rules"]
+                                 if not client_routes.is_client_balancer_tag(rule.get("balancerTag"))]
+
+        result = self.box.run_cli("client", "add", "bob", "0", "--connection", "vless-reality")
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        added, db = self.stored()
+        expected_cascades = {"alice": "cascade-backup", "bob": "cascade-main"}
+        self.assertEqual(client_outbounds(added, db), expected_cascades)
+        self.assertEqual(selected_countries(db), expected_cascades)
+        self.assertEqual([rule for rule in added["routing"]["rules"]
+                          if not client_routes.is_client_balancer_tag(rule.get("balancerTag"))], original_common_rules)
+
+        result = self.box.run_cli("client", "sync-routes")
+
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        synced, db = self.stored()
+        self.assertEqual(synced["routing"], added["routing"])
+        self.assertEqual(client_outbounds(synced, db), expected_cascades)
+
+        client_routes.remove_all_client_route_config(synced)
+        self.box.paths.config.write_text(json.dumps(synced))
+        result = self.box.run_cli("client", "sync-routes")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        repaired, db = self.stored()
+        self.assertEqual(repaired["routing"], added["routing"])
+        self.assertEqual(client_outbounds(repaired, db), expected_cascades)
+
+    def test_warp_preserves_conditional_tcp_udp_rule_for_one_client(self):
+        with self.commands():
+            self.add_client("alice")
+            self.add_client("bob")
+            set_cascade.cmd_disable()
+            config, db = self.stored()
+            user_rule = {
+                "type": "field", "network": "tcp,udp", "outboundTag": "direct",
+                "user": client_credentials.client_emails("alice", db["clients"]["alice"]),
+                "ruleTag": "alice-direct",
+            }
+            config["routing"]["rules"].append(user_rule)
+            self.box.paths.config.write_text(json.dumps(config))
+            initial_rules = config["routing"]["rules"]
+            warp.cmd_enable()
+
+        config, db = self.stored()
+        self.assertEqual(config["routing"]["rules"][:-1], initial_rules)
+        self.assertTrue(cascade_config.is_xray_catchall_rule(config["routing"]["rules"][-1], "warp-out"))
+        self.assertEqual(client_outbounds(config, db), {"alice": "direct", "bob": "warp-out"})
+
+        with self.commands():
+            warp.cmd_disable()
+
+        config, db = self.stored()
+        self.assertEqual(config["routing"]["rules"], initial_rules)
+        self.assertEqual(client_outbounds(config, db), {"alice": "direct", "bob": "direct"})
+
+    def assert_warp_disable_compensates(self, interrupt, exit_code, *, after_commit):
+        with self.commands():
+            self.add_client("alice")
+            self.choose_country("alice", "cascade-backup")
+            warp.cmd_enable()
+            self.add_client("carol")
+        with database.write_session() as connection:
+            sqlite_settings.set_metadata(connection, "fixture.unrelated", "keep")
+            connection.execute(
+                "UPDATE manager_metadata SET updated_at = ? WHERE key = ?",
+                ("2000-01-01T00:00:00Z", warp_routing.PREVIOUS_CATCHALL_KEY),
+            )
+        config_path = self.box.paths.config
+        original = config_path.read_bytes().rstrip() + b"\n\n"
+        config_path.write_bytes(original)
+        tables = ("manager_metadata", "clients", "client_credentials", "cascade_routes", "reality_connections")
+        original_rows = self.box.db_rows(*tables)
+        write_session = database.write_session
+        interrupted = False
+
+        def interrupt_once():
+            nonlocal interrupted
+            if interrupted:
+                return
+            interrupted = True
+            config, db = self.stored()
+            self.assertEqual(cascade_config.current_catchall_tag(config), "cascade-main")
+            stored = "cascade-main" if after_commit else ""
+            self.assertEqual(db["clients"]["carol"].get("selectedCascadeTag", ""), stored)
+            with database.session() as connection:
+                history = sqlite_settings.get_metadata(connection, warp_routing.PREVIOUS_CATCHALL_KEY)
+            self.assertEqual(history, "" if after_commit else '"cascade-main"')
+            interrupt()
+
+        @contextmanager
+        def interrupt_write(*args, **kwargs):
+            if not after_commit:
+                interrupt_once()
+            with write_session(*args, **kwargs) as connection:
+                yield connection
+            if after_commit:
+                interrupt_once()
+
+        with mock.patch.object(database, "write_session", side_effect=interrupt_write):
+            result = self.box.run_cli("warp", "disable")
+
+        self.assertTrue(interrupted)
+        self.assertEqual(result.exit_code, exit_code, result.stderr)
+        self.assertEqual(config_path.read_bytes(), original)
+        self.assertEqual(self.box.db_rows(*tables), original_rows)
+
+        result = self.box.run_cli("warp", "disable")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        config, db = self.stored()
+        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-backup", "carol": "cascade-main"})
+        with database.session() as connection:
+            self.assertEqual(sqlite_settings.get_metadata(connection, "fixture.unrelated"), "keep")
+            self.assertIsNone(sqlite_settings.get_metadata_record(connection, warp_routing.PREVIOUS_CATCHALL_KEY))
+
+    def test_warp_disable_compensates_keyboard_interrupt_after_commit(self):
+        def cancel():
+            raise KeyboardInterrupt
+
+        self.assert_warp_disable_compensates(cancel, 130, after_commit=True)
 
     def test_cascade_disable_keeps_clients_direct_until_cascade_is_used_again(self) -> None:
         with self.commands():
@@ -474,6 +644,33 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         self.assertEqual((code, stderr, commands), (1, [ROUTE_REFUSED_ERROR], []))
         self.assertEqual((self.root / "config.json").read_text(), before)
         self.assertEqual(selected_countries(self.stored()[1]), {"alice": "cascade-main"})
+
+
+class WarpCancellationSignalTests(unittest.TestCase):
+    def test_warp_disable_compensates_signals_at_sqlite_boundary(self):
+        child = """
+import signal
+import sys
+import unittest
+from tests.test_client_routes_catchall import ClientDbWriteCommandTests
+
+class SignalCase(ClientDbWriteCommandTests):
+    def runTest(self):
+        signum = signal.Signals(int(sys.argv[1]))
+        prior = signal.getsignal(signum)
+        after_commit = sys.argv[2] == 'after'
+        self.assert_warp_disable_compensates(lambda: signal.raise_signal(signum), 128 + signum,
+                                            after_commit=after_commit)
+        self.assertEqual(signal.getsignal(signum), prior)
+
+result = unittest.TextTestRunner().run(unittest.TestSuite((SignalCase(),)))
+raise SystemExit(not result.wasSuccessful())
+"""
+        for signum, stage in ((signal.SIGTERM, "before"), (signal.SIGHUP, "after")):
+            with self.subTest(signum=signum, stage=stage):
+                result = subprocess.run([sys.executable, "-c", child, str(signum), stage],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

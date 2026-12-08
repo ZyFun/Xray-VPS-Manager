@@ -961,25 +961,13 @@ def check_cascade_config(diag):
     return f"Cascade config is present but not active; configured: {len(outbounds)}"
 
 
-def is_catchall_rule(rule, tag):
-    if rule.get("type") != "field" or rule.get("outboundTag") != tag:
-        return False
-    if rule.get("network") != "tcp,udp":
-        return False
-    for key in ("domain", "ip", "protocol", "inboundTag", "port", "source", "sourcePort", "attrs"):
-        if key in rule:
-            return False
-    return True
-
-
 def check_warp_config(diag):
     config = diag.context["config"]
     outbound = next((item for item in config.get("outbounds", []) if item.get("tag") == WARP_OUTBOUND_TAG), None)
-    route = any(is_catchall_rule(rule, WARP_OUTBOUND_TAG) for rule in routing_rules(config))
-    if not outbound and not route:
-        return "WARP outbound is not configured"
     if not outbound:
-        raise RuntimeError("WARP route is enabled, but warp-out outbound is missing")
+        if any(rule.get("outboundTag") == WARP_OUTBOUND_TAG for rule in routing_rules(config)):
+            raise RuntimeError("WARP rule points to missing outbound: warp-out")
+        return "WARP outbound is not configured"
     if outbound.get("protocol") != "wireguard":
         raise RuntimeError("warp-out must use protocol=wireguard")
     settings = outbound.get("settings", {})
@@ -988,7 +976,7 @@ def check_warp_config(diag):
     peer = settings.get("peers", [{}])[0]
     if not peer.get("endpoint") or not peer.get("publicKey"):
         raise RuntimeError("warp-out peer must include endpoint and publicKey")
-    if route:
+    if cascade_config.effective_catchall_tag(config) == WARP_OUTBOUND_TAG:
         return "WARP config is present and enabled as catch-all"
     return "WARP config is present but disabled"
 

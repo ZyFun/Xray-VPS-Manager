@@ -21,6 +21,7 @@ from xray_vps_manager.telegram import setup
 from xray_vps_manager.commands.client_output import client_change_errors
 from xray_vps_manager.core import process
 from xray_vps_manager.core.errors import ApplyConfigError
+from xray_vps_manager.core.locks import manager_lock
 
 def apply_legacy_client_snapshot(config, db):
     with client_change_errors():
@@ -161,7 +162,9 @@ class ApplyCharacterizationTests(unittest.TestCase):
             if module is cascade:
                 return cascade.apply_route_config(candidate).backup
             if module is warp:
-                return warp.apply_route_config(candidate).backup
+                with manager_lock(purpose="WARP apply characterization"):
+                    history = warp.CatchallHistory(None, "")
+                    return warp._apply_warp_route(candidate, reason="WARP endpoint", history=history).backup
             if module is bypass:
                 record = {"tag": "bypass-test", "name": "test", "regionCode": "RU"}
                 return bypass.apply_route(candidate, record, box.env()).backup
