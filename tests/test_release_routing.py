@@ -1,7 +1,8 @@
 """Совокупные регрессии диагностики маршрутов и восстановления WARP для 3.3.4."""
 
 import json
-from contextlib import closing
+from contextlib import closing, nullcontext
+from copy import deepcopy
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -13,8 +14,8 @@ from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.core import process
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import cascades, settings
-from xray_vps_manager.routing import warp
-from xray_vps_manager.xray import warp as warp_config
+from xray_vps_manager.routing import route_test, warp
+from xray_vps_manager.xray import bypass as bypass_config, warp as warp_config
 
 
 PROFILE = Path(__file__).parent / "fixtures/routing/wgcf-profile.conf"
@@ -39,6 +40,95 @@ def script_direct_trace(box):
     box.processes.script({
         curl(warp_config.VERIFY_SOCKS_PORT, TRACE): box.processes.ok("ip=192.0.2.1\nwarp=off\n"),
     })
+
+
+class SplitRoutingProbeTests(TestCase):
+    def test_ordinary_and_forced_probe_writes_preserve_a_final_routing_reset(self):
+        discarded = {"Rules": [route("old-egress", network="tcp,udp")],
+                     "Balancers": [{"tag": "old-pool", "selector": ["old-egress"]}],
+                     "DomainStrategy": "IPOnDemand", "operatorField": {"value": "old"}}
+        base = {"outbounds": [{"tag": "direct", "protocol": "freedom"}], "operator": {"keep": True}}
+        for early, last in (("routing", "Routing"), ("Routing", "routing")):
+            original = {**base, early: discarded, last: None}
+            before = deepcopy(original)
+            for mode in ("ordinary", "forced"):
+                with self.subTest(early=early, mode=mode):
+                    split, normalized = deepcopy(original), {**deepcopy(base), last: None}
+                    if mode == "forced":
+                        for candidate in (split, normalized):
+                            route_test.add_forced_inbound(candidate, "fixture-probe", 18081, "direct")
+                        expected_rules = [route("direct", inboundTag=["fixture-probe"])]
+                    else:
+                        split = warp_config.disabled_probe_config(split)
+                        normalized = warp_config.disabled_probe_config(normalized)
+                        expected_rules = []
+                    self.assertEqual(split, normalized)
+                    self.assertEqual(bypass_config.effective_routing_field(split, "rules"), expected_rules)
+                    self.assertEqual(split["operator"], base["operator"])
+                    self.assertEqual(original, before)
+
+    def test_probe_guard_reads_rules_and_balancers_from_their_effective_sections(self):
+        wireguard = {"tag": "warp-out", "protocol": "wireguard", "settings": {
+            "secretKey": "fixture", "peers": [{"publicKey": "peer"}],
+        }}
+        outbounds = [{"tag": "direct", "protocol": "freedom"}, wireguard]
+        pool = [{"type": "field", "network": "tcp,udp", "balancerTag": "pool"}]
+        direct = [route("direct", network="tcp,udp")]
+        wg_pool = [{"tag": "pool", "selector": ["warp-out"]}]
+        direct_pool = [{"tag": "pool", "selector": ["direct"]}]
+
+        def inspect_candidate(candidate, tags, *, ready_timeout, check_route):
+            check_route(candidate)
+            return nullcontext()
+
+        for first, last, rules, balancers, guarded in (
+            ({"rules": pool, "balancers": wg_pool}, {"domainStrategy": "AsIs"}, pool, wg_pool, True),
+            ({"rules": pool}, {"Balancers": wg_pool}, pool, wg_pool, True),
+            ({"balancers": wg_pool}, {"Rules": pool}, pool, wg_pool, True),
+            ({"rules": pool, "balancers": wg_pool}, {"Rules": direct}, direct, wg_pool, False),
+            ({"rules": pool, "balancers": wg_pool}, {"Balancers": direct_pool}, pool, direct_pool, False),
+            ({"rules": pool, "balancers": wg_pool}, {"RULES": []}, [], wg_pool, False),
+            ({"rules": pool, "balancers": wg_pool}, {"Balancers": None}, pool, None, False),
+            ({"rules": pool, "balancers": wg_pool}, None, None, None, False),
+        ):
+            normalized = {"outbounds": outbounds, "routing": {"rules": rules, "balancers": balancers}}
+            tags = {"fixture-probe"}
+            for early_key, late_key in (("routing", "Routing"), ("Routing", "routing")):
+                with self.subTest(early_key=early_key, first=first, last=last):
+                    split = {"outbounds": outbounds, early_key: first, late_key: last}
+                    for field in ("rules", "balancers"):
+                        self.assertEqual(bypass_config.effective_routing_field(split, field),
+                                         bypass_config.effective_routing_field(normalized, field))
+                    self.assertEqual(warp_config.routed_wireguard_identities(split, tags),
+                                     warp_config.routed_wireguard_identities(normalized, tags))
+                    with (
+                        mock.patch.object(route_test, "manager_lock", return_value=nullcontext()),
+                        mock.patch.object(route_test, "isolated_probe", side_effect=inspect_candidate),
+                        mock.patch.object(route_test, "require_stopped_xray_for_wireguard") as require_stopped,
+                    ):
+                        with route_test.probe_config(split, tags):
+                            pass
+                        self.assertEqual(require_stopped.call_count, int(guarded))
+
+    def test_endpoint_probe_reserves_effective_selectors_and_fallback_and_edits_effective_rules(self):
+        pool = {"tag": "pool", "Selector": ["warp-test-1"], "FallbackTag": "warp-test-2"}
+        original = [route("direct", network="tcp,udp")]
+        config = {"outbounds": [{"tag": "direct", "protocol": "freedom"}],
+                  "routing": {"rules": [route("direct", port=443)], "balancers": [pool]},
+                  "Routing": {"Rules": original}}
+        outbound = {"protocol": "wireguard", "settings": {"peers": [{}]}}
+
+        probe = warp_config.endpoint_probe_config(config, outbound, ["fixture.invalid:443"], [18081])
+
+        self.assertEqual(probe["outbounds"][-1]["tag"], "warp-test-3")
+        self.assertEqual(probe["Routing"]["Rules"], [
+            route("warp-test-3", inboundTag=["warp-test-3-socks"]), *original,
+        ])
+        self.assertEqual(probe["routing"], config["routing"])
+        self.assertTrue(warp_config.remove_endpoint_probe_artifacts(probe))
+        self.assertEqual(probe["Routing"]["Rules"], original)
+        self.assertEqual(probe["routing"], config["routing"])
+        self.assertFalse(warp_config.remove_endpoint_probe_artifacts(probe))
 
 
 class ReleaseRouteProbeTests(TestCase):

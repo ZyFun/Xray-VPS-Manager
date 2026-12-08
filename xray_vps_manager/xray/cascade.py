@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from xray_vps_manager.xray.config import json_field, json_string_field, literal_port_ranges
+from xray_vps_manager.xray.config import effective_routing_field, json_field, json_string_field, literal_port_ranges
 
 CASCADE_TAG_PREFIX = "cascade-"
 DEFAULT_CASCADE_NAME = "upstream"
@@ -76,7 +76,7 @@ def _xhttp_download_dialer(stream: dict) -> str:
 
 def referenced_outbound_tags(config: dict) -> set[str]:
     """Зависимости outbound и запасные маршруты балансеров."""
-    tags = {balancer_fallback_tag(item) for item in json_field(json_field(config, "routing"), "balancers") or ()}
+    tags = {balancer_fallback_tag(item) for item in effective_routing_field(config, "balancers") or ()}
     for outbound in json_field(config, "outbounds") or ():
         tags.add(json_string_field(json_field(outbound, "proxySettings"), "tag"))
         stream = json_field(outbound, "streamSettings") or {}

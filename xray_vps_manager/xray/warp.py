@@ -12,7 +12,9 @@ from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray.cascade import (
     WARP_OUTBOUND_TAG, is_managed_catchall_rule, referenced_outbound_tags as _referenced_outbound_tags,
 )
-from xray_vps_manager.xray.config import inbound_port_ranges, json_field, json_string_field
+from xray_vps_manager.xray.config import (
+    effective_routing_field, inbound_port_ranges, json_field, json_string_field, json_string_list, routing_rule_list,
+)
 
 TEST_INBOUND_TAG = "warp-test-socks"
 TEST_SOCKS_PORT = 10809
@@ -46,19 +48,11 @@ def _endpoint_rule(inbound_tag: str, outbound_tag: str) -> dict:
     return {"type": "field", "inboundTag": [inbound_tag], "outboundTag": outbound_tag}
 
 
-def _selector_prefixes(value: object) -> tuple[str, ...]:
-    if isinstance(value, str):
-        return tuple(value.split(","))
-    if isinstance(value, list):
-        return tuple(prefix for prefix in value if isinstance(prefix, str))
-    return ()
-
-
 def _balancer_selectors(config: dict) -> tuple[str, ...]:
     return tuple(
         selector
-        for balancer in json_field(json_field(config, "routing"), "balancers") or ()
-        for selector in _selector_prefixes(json_field(balancer, "selector"))
+        for balancer in effective_routing_field(config, "balancers") or ()
+        for selector in json_string_list(json_field(balancer, "selector"))
     )
 
 
@@ -109,15 +103,14 @@ def _has_no_other_conditions(rule: dict, source: str, inbounds: list[str], netwo
 
 def _possible_outbounds(config: dict, source: str | None, by_tag: dict[str, dict]) -> list[dict]:
     """Собрать возможные выходы для каждого ещё не распределённого протокола."""
-    routing = json_field(config, "routing")
     balancers = {
-        tag: row for row in json_field(routing, "balancers") or ()
+        tag: row for row in effective_routing_field(config, "balancers") or ()
         if (tag := json_string_field(row, "tag"))
     }
     targets = set()
     remaining = set(_PROBE_NETWORKS)
     possible_default = False
-    for raw in json_field(routing, "rules") or ():
+    for raw in effective_routing_field(config, "rules") or ():
         # При чтении источника и цели Xray принимает имена полей без учёта регистра.
         sources = json_field(raw, "inboundTag")
         if sources is None:
@@ -143,7 +136,7 @@ def _possible_outbounds(config: dict, source: str | None, by_tag: dict[str, dict
             # После совпадения правила Xray уже не рассматривает следующие.
             # Ошибка балансировщика может отправить запрос на физический default.
             terminal_rule = True
-            selectors = _selector_prefixes(json_field(balancer, "selector"))
+            selectors = json_string_list(json_field(balancer, "selector"))
             selected = {tag for tag in by_tag if tag.startswith(selectors)}
             targets.update(selected)
             fallback = cascade_config.balancer_fallback_tag(balancer)
@@ -173,7 +166,7 @@ def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = No
     }
     selectors = tuple(
         selector for key in ("observatory", "burstObservatory")
-        for selector in _selector_prefixes(json_field(json_field(config, key), "subjectSelector"))
+        for selector in json_string_list(json_field(json_field(config, key), "subjectSelector"))
     )
     pending = [outbound for tag, outbound in by_tag.items() if tag.startswith(selectors)]
     sources = set(inbound_tags) if inbound_tags is not None else {None}
@@ -203,7 +196,7 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
     """Удалить только узнаваемые тройки от прерванной пакетной пробы."""
     inbounds = config.get("inbounds", [])
     outbounds = config.get("outbounds", [])
-    rules = config.get("routing", {}).get("rules", [])
+    rules = effective_routing_field(config, "rules") or []
     inbounds_by_tag = {item.get("tag"): item for item in inbounds}
     wireguard = {item.get("tag") for item in outbounds if item.get("protocol") == "wireguard"}
     selectors = _balancer_selectors(config)
@@ -229,7 +222,7 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
             continue
         if any(index != other and (
             json_string_field(candidate, "outboundTag") == outbound_tag
-            or inbound_tag in _selector_prefixes(json_field(candidate, "inboundTag"))
+            or inbound_tag in json_string_list(json_field(candidate, "inboundTag"))
         ) for other, candidate in enumerate(rules)):
             continue
         removed_inbounds.add(inbound_tag)
@@ -239,7 +232,7 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
         return False
     config["inbounds"] = [item for item in inbounds if item.get("tag") not in removed_inbounds]
     config["outbounds"] = [item for item in outbounds if item.get("tag") not in removed_outbounds]
-    config["routing"]["rules"] = [rule for index, rule in enumerate(rules) if index not in removed_rules]
+    rules[:] = [rule for index, rule in enumerate(rules) if index not in removed_rules]
     return True
 
 
@@ -270,7 +263,7 @@ def endpoint_probe_config(config: dict, outbound: dict, endpoints: list[str], po
         outbounds.append(candidate)
         socks.add_inbound(probe, inbound_tag, port, udp=False)
         rules.append(_endpoint_rule(inbound_tag, outbound_tag))
-    probe.setdefault("routing", {}).setdefault("rules", [])[0:0] = rules
+    routing_rule_list(probe)[0:0] = rules
     return probe
 
 

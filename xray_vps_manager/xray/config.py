@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray.email import client_name
 from xray_vps_manager.core.paths import CONFIG_PATH
 
@@ -30,6 +31,72 @@ def json_string_field(value: object, name: str, default: str = "") -> str:
             if key.casefold() == folded and isinstance(item, str):
                 return item
     return default
+
+
+def json_string_list(value: object) -> tuple[str, ...]:
+    """Прочитать StringList. Пустая строка задаёт один пустой элемент."""
+    if isinstance(value, str):
+        return tuple(value.split(","))
+    if isinstance(value, list):
+        return tuple(item for item in value if isinstance(item, str))
+    return ()
+
+
+def _struct_sections(config: dict, name: str) -> Iterator[tuple[str, Any]]:
+    folded = name.casefold()
+    for key, section in reversed(config.items()):
+        if key.casefold() != folded:
+            continue
+        yield key, section
+        if section is None:
+            break
+
+
+def effective_struct_sections(config: dict, name: str) -> Iterator[dict]:
+    """Объекты одной секции в порядке декодирования после её последнего сброса через null."""
+    for _, section in reversed(tuple(_struct_sections(config, name))):
+        if isinstance(section, dict):
+            yield section
+
+
+def routing_member(config: dict, name: str, *, create: bool = True) -> tuple[dict, str]:
+    # Повтор Routing дополняет struct. Меняем то написание поля, которое Xray прочитал последним.
+    latest = None
+    for key, section in _struct_sections(config, "routing"):
+        if section is None:
+            if latest is None:
+                latest = {}
+                if create:
+                    # null уже сбросил все прежние секции. Новый объект не должен их унаследовать.
+                    for previous in tuple(config):
+                        if previous != key and previous.casefold() == "routing":
+                            del config[previous]
+                    config[key] = latest
+            break
+        if not isinstance(section, dict):
+            raise ValidationError("GeoIP routing requires a routing object.")
+        if latest is None:
+            latest = section
+        member = next((key for key in reversed(section) if key.casefold() == name.casefold()), name)
+        if member in section:
+            return section, member
+    if latest is None:
+        latest = config.setdefault("routing", {}) if create else {}
+    return latest, name
+
+
+def effective_routing_field(config: dict, name: str, default=None):
+    """Прочитать поле итогового routing без изменения конфигурации."""
+    section, key = routing_member(config, name, create=False)
+    return section.get(key, default)
+
+
+def routing_rule_list(config: dict) -> list[dict]:
+    """Вернуть редактируемый список правил из секции, которой он принадлежит."""
+    section, key = routing_member(config, "rules")
+    if section.get(key) is None:
+        section[key] = []
+    return section[key]
 
 
 def ensure_api_rule_first(config: dict) -> bool:

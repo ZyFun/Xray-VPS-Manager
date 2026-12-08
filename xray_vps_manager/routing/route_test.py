@@ -7,8 +7,9 @@ from subprocess import CalledProcessError, CompletedProcess
 from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import Cancelled, ConflictError, ManagerError
 from xray_vps_manager.core.locks import manager_lock
-from xray_vps_manager.xray import cascade as cascade_config, socks, warp
+from xray_vps_manager.xray import socks, warp
 from xray_vps_manager.xray.apply import isolated_probe
+from xray_vps_manager.xray.config import routing_member, routing_rule_list
 
 
 class ProbeFailed(ManagerError):
@@ -49,7 +50,9 @@ def probe_config(config, inbound_tags, *, ready_timeout=10.0):
 def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> None:
     socks.add_inbound(config, tag, port)
     socks.remove_inbound_from_rules(config, tag)
-    rules = cascade_config.routing_rules(config)
+    routing, strategy_key = routing_member(config, "domainStrategy")
+    routing.setdefault(strategy_key, "IPIfNonMatch")
+    rules = routing_rule_list(config)
     rules.insert(0, {"type": "field", "inboundTag": [tag], "outboundTag": outbound_tag})
 
 

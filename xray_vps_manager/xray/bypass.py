@@ -17,7 +17,9 @@ from uuid import UUID, uuid5
 from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes, warp
-from xray_vps_manager.xray.config import json_field, json_string_field
+from xray_vps_manager.xray.config import (
+    effective_routing_field, json_field, json_string_field, routing_member, routing_rule_list,
+)
 
 BYPASS_TAG_PREFIX = "bypass-"
 GEOIP_WARNING_OUTBOUND_PREFIX = "geoip-warning-"
@@ -80,47 +82,10 @@ def region_from_geoip_warning_tag(tag: str | None) -> str:
     return normalize_region_code(text[len(GEOIP_WARNING_OUTBOUND_PREFIX):])
 
 
-def _field_key(obj: dict, name: str) -> str:
-    return next((key for key in reversed(obj) if key.casefold() == name.casefold()), name)
-
-
-def _routing_member(config: dict, name: str, *, create: bool = True) -> tuple[dict, str]:
-    # Повтор Routing дополняет struct. Меняем то написание поля, которое Xray прочитал последним.
-    latest = None
-    for key, section in reversed(config.items()):
-        if key.casefold() != "routing":
-            continue
-        if section is None:
-            if latest is None:
-                latest = {}
-                if create:
-                    config[key] = latest
-            break
-        if not isinstance(section, dict):
-            raise ValidationError("GeoIP routing requires a routing object.")
-        if latest is None:
-            latest = section
-        member = _field_key(section, name)
-        if member in section:
-            return section, member
-    if latest is None:
-        latest = config.setdefault("routing", {}) if create else {}
-    return latest, name
-
-
-def effective_routing_field(config: dict, name: str, default=None):
-    """Прочитать поле итогового routing без изменения конфигурации."""
-    section, key = _routing_member(config, name, create=False)
-    return section.get(key, default)
-
-
 def routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
-    routing, key = _routing_member(config, "domainStrategy")
+    routing, key = routing_member(config, "domainStrategy")
     routing.setdefault(key, "IPIfNonMatch")
-    routing, key = _routing_member(config, "rules")
-    if routing.get(key) is None:
-        routing[key] = []
-    return routing[key]
+    return routing_rule_list(config)
 
 
 def outbound_by_tag(config: dict[str, Any], tag: str) -> dict[str, Any] | None:
@@ -1128,7 +1093,7 @@ def _remove_unused_bypass_outbound(config: dict, tag: str) -> None:
 
 
 def ensure_geoip_domain_strategy(config: dict[str, Any], env_values: dict[str, str] | None = None) -> None:
-    routing, key = _routing_member(config, "domainStrategy")
+    routing, key = routing_member(config, "domainStrategy")
     previous = str(routing.get(key) or "AsIs")
     if env_values is not None and not env_values.get(GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV) and previous != "IPOnDemand":
         env_values[GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV] = previous
@@ -1138,7 +1103,7 @@ def ensure_geoip_domain_strategy(config: dict[str, Any], env_values: dict[str, s
 def restore_geoip_domain_strategy_if_unused(config: dict[str, Any], env_values: dict[str, str] | None = None) -> bool:
     if has_geoip_dependent_rules(config):
         return False
-    routing, key = _routing_member(config, "domainStrategy")
+    routing, key = routing_member(config, "domainStrategy")
     previous = ""
     if env_values is not None:
         previous = env_values.pop(GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV, "")
