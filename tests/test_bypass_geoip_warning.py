@@ -4,11 +4,12 @@ import copy
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import sqlite3
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
-from tests.test_default_outbound import vless_outbound
+from tests.test_default_outbound import VLESS_LINK, vless_outbound
 from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.commands import test as diagnostics
 from xray_vps_manager.core import settings
@@ -177,6 +178,271 @@ class BypassGeoipWarningTests(TestCase):
                         "config": box.config(), "server_env": box.env(),
                     })), "GeoIP routing warnings enabled for RU")
                     box.assert_restarted(1)
+
+    def test_decommissioning_replaced_bypass_preserves_new_region_owner(self):
+        for operation in ("disable", "remove"):
+            for standalone in (False, True):
+                with self.subTest(operation=operation, standalone=standalone), Sandbox() as box, runtime(box):
+                    self.prepare(box)
+                    if not standalone:
+                        values = box.env()
+                        values.pop(WARNING_CODE, None)
+                        settings.write_env(values)
+                    result = box.run_cli(
+                        "bypass", "add", "replacement", "--region", "RU", "--replace", stdin=VLESS_LINK,
+                    )
+                    self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                    self.assert_warning(box.config(), "bypass-replacement")
+                    config = box.config()
+                    config["routing"]["rules"].append({
+                        "type": "field", "ip": ["geoip:ru"], "outboundTag": "bypass-edge",
+                    })
+                    box.paths.config.write_text(json.dumps(config))
+                    with database.session() as connection:
+                        owner = bypass_db.get_route(connection, "bypass-replacement")
+                    original_env = box.env()
+
+                    result = box.run_cli("bypass", operation, "edge")
+
+                    self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                    config = box.config()
+                    self.assert_warning(config, "bypass-replacement")
+                    self.assertFalse(any(rule.get("outboundTag") == "bypass-edge" for rule in config["routing"]["rules"]))
+                    self.assertEqual(box.env(), original_env)
+                    with database.session() as connection:
+                        self.assertTrue(owner["enabled"])
+                        self.assertEqual(bypass_db.get_route(connection, "bypass-replacement"), owner)
+                        old = bypass_db.get_route(connection, "bypass-edge")
+                    self.assertEqual(old is None, operation == "remove")
+                    self.assertEqual(bypass.bypass_outbound(config, "bypass-edge") is None, operation == "remove")
+
+    def test_fixed_balancer_warning_follows_concrete_send_through(self):
+        with Sandbox() as box:
+            config = box.config()
+            source = bypass.outbound_by_tag(config, "direct")
+            source["sendThrough"] = "192.0.2.10"
+            config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct"]}]
+            config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "office"})
+            bypass.ensure_geoip_warning_outbound(config, "RU", {**source, "sendThrough": "192.0.2.11"})
+            bypass.ensure_geoip_warning_rule(config, "RU")
+            previous = bypass.effective_balancer_sources(config)
+
+            self.assertTrue(bypass.sync_geoip_warning_outbounds(
+                config, enabled_routes={}, previous_balancer=previous, check_wireguard_source=True,
+            ))
+
+            self.assertEqual(bypass.outbound_by_tag(config, "geoip-warning-RU")["sendThrough"], "192.0.2.10")
+
+    def test_repeated_disable_ignores_unselected_untagged_outbound(self):
+        with Sandbox() as box, runtime(box):
+            config, _ = self.prepare(box)
+            source = bypass.bypass_outbound(config, "bypass-edge")
+            config["outbounds"].append(bypass.clone_outbound_with_tag(source, "cascade-office"))
+            config["routing"]["balancers"] = [{"tag": "office", "selector": ["cascade-office"]}]
+            config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "office"})
+            box.paths.config.write_text(json.dumps(config))
+            first = box.run_cli("bypass", "disable", "edge")
+            self.assertEqual(first.exit_code, 0, first.stdout + first.stderr)
+            self.assert_warning(box.config(), "cascade-office")
+
+            config = box.config()
+            config["outbounds"].insert(-1, {"tag": "", "protocol": "blackhole"})
+            box.paths.config.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+            original = box.paths.config.read_bytes()
+            routes = box.db_rows("bypass_routes")
+            diag = SimpleNamespace(context={"config": config, "server_env": box.env()})
+            self.assertIn("config present but disabled", diagnostics.check_bypass_config(diag))
+
+            repeated = box.run_cli("bypass", "disable", "edge")
+
+            self.assertEqual(repeated.exit_code, 0, repeated.stdout + repeated.stderr)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+            self.assertEqual(box.db_rows("bypass_routes"), routes)
+            self.assert_warning(box.config(), "cascade-office")
+
+    def test_decommissioning_bypass_rejects_ambiguous_balancer_before_persisting(self):
+        for operation in OPERATIONS:
+            with self.subTest(operation=operation), Sandbox() as box, runtime(box):
+                config, _ = self.prepare(box)
+                source = bypass.bypass_outbound(config, "bypass-edge")
+                config["outbounds"].append(bypass.clone_outbound_with_tag(source, "cascade-office"))
+                balancer = {"tag": "office", "selector": ["cascade-office"], "strategy": {"type": "leastPing"}}
+                config["routing"]["balancers"] = [balancer]
+                config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "office"})
+                box.paths.config.write_text(json.dumps(config))
+                original = box.paths.config.read_bytes()
+                original_env = box.paths.server_env.read_bytes()
+                rows = box.db_rows("bypass_routes")
+
+                result = box.run_cli("bypass", operation[0], "edge", *operation[1:])
+
+                self.assertEqual(result.exit_code, 1, result.stdout + result.stderr)
+                self.assertIn("Cannot choose a fixed outbound for geoip-warning-RU from balancer office", result.stderr)
+                self.assertEqual(box.paths.config.read_bytes(), original)
+                self.assertEqual(box.paths.server_env.read_bytes(), original_env)
+                self.assertEqual(box.db_rows("bypass_routes"), rows)
+                self.assertEqual(box.processes.calls, [])
+
+                if operation[0] == "disable":
+                    balancer["strategy"]["type"] = "random"
+                else:
+                    balancer["fallbackTag"] = "cascade-office"
+                box.paths.config.write_text(json.dumps(config))
+                result = box.run_cli("bypass", operation[0], "edge", *operation[1:])
+
+                self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                self.assert_warning(box.config(), "cascade-office")
+                diag = SimpleNamespace(context={"config": box.config(), "server_env": box.env()})
+                expected = {
+                    "disable": "GeoIP bypass config present but disabled: outbounds=1, routes=1",
+                    "remove": "GeoIP bypass is not configured",
+                    "region": "GeoIP bypass config OK: active regions=DE",
+                }
+                self.assertEqual(diagnostics.check_bypass_config(diag), expected[operation[0]])
+
+    def test_disable_preserves_effective_imported_balancer_route(self):
+        for selectors, expected_tag in (
+            ({"Selector": ["cascade-office"]}, "cascade-office"),
+            ({"selector": ["cascade-office"], "Selector": ["direct"]}, "direct"),
+        ):
+            with self.subTest(selectors=selectors), Sandbox() as box, runtime(box):
+                config, _ = self.prepare(box)
+                source = bypass.bypass_outbound(config, "bypass-edge")
+                imported_outbound = {**source, "tag": "ignored-cascade", "Tag": "cascade-office"}
+                config["outbounds"].append(imported_outbound)
+                balancer = {"tag": "ignored-office", "Tag": "office", **selectors, "Strategy": {"Type": "random"}}
+                config["routing"]["balancers"] = [balancer]
+                catchall = {"Type": "field", "Network": "tcp,udp", "BalancerTag": "office"}
+                config["routing"]["rules"].append(catchall)
+                box.paths.config.write_text(json.dumps(config))
+
+                result = box.run_cli("bypass", "disable", "edge")
+
+                self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                saved = box.config()
+                marker = bypass.diagnostic_outbound_by_tag(saved, "geoip-warning-RU")
+                expected = bypass.diagnostic_outbound_by_tag(saved, expected_tag)
+                self.assertTrue(bypass.diagnostic_outbounds_equivalent(marker, expected))
+                self.assertEqual([key for key in marker if key.casefold() == "tag"], ["tag"])
+                self.assertEqual(bypass.diagnostic_outbound_by_tag(saved, "cascade-office"), imported_outbound)
+                self.assertEqual(saved["routing"]["balancers"], [balancer])
+                self.assertIn(catchall, saved["routing"]["rules"])
+                with database.session() as connection:
+                    self.assertFalse(bypass_db.get_route(connection, "bypass-edge")["enabled"])
+                diag = SimpleNamespace(context={"config": saved, "server_env": box.env()})
+                self.assertEqual(
+                    diagnostics.check_bypass_config(diag),
+                    "GeoIP bypass config present but disabled: outbounds=1, routes=1",
+                )
+
+    def test_warp_remove_keeps_effective_imported_warning_source(self):
+        marker_tag = "geoip-warning-RU"
+        for target in ({"outboundTag": "office"}, {"balancerTag": "ordinary"}):
+            with self.subTest(target=target), Sandbox() as box, runtime(box):
+                config = box.config()
+                values = box.env()
+                geoip_warning.configure_warning(config, "RU", values, enabled_routes={})
+                marker = bypass.outbound_by_tag(config, marker_tag)
+                marker["Tag"] = marker.pop("tag")
+                selected = {
+                    "tag": "ignored-office", "Tag": "office", "Protocol": "freedom",
+                    "StreamSettings": {"Sockopt": {"DialerProxy": "relay"}},
+                }
+                blocked = {"tag": "office", "Tag": "unrelated", "protocol": "blackhole"}
+                relay = {"Tag": "relay", "Protocol": "freedom"}
+                config["outbounds"].extend([
+                    selected, blocked, relay,
+                    {"tag": "warp-out", "protocol": "wireguard", "settings": {"secretKey": "fixture"}},
+                ])
+                config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", **target})
+                if "balancerTag" in target:
+                    config["routing"]["balancers"] = [{"tag": "ordinary", "Selector": ["office"]}]
+                box.paths.config.write_text(json.dumps(config))
+                settings.write_env(values)
+                rows = box.db_rows("bypass_routes")
+
+                result = box.run_cli("warp", "remove")
+
+                self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                saved = box.config()
+                expected = {
+                    "tag": marker_tag, "Protocol": "freedom", "StreamSettings": selected["StreamSettings"],
+                }
+                self.assertEqual(saved["outbounds"], [
+                    expected if item is marker else item
+                    for item in config["outbounds"] if item.get("tag") != "warp-out"
+                ])
+                # Штатное восстановление клиентских маршрутов материализует пустой список.
+                self.assertEqual(saved["routing"], {"balancers": [], **config["routing"]})
+                self.assertEqual(box.db_rows("bypass_routes"), rows)
+
+    def test_warp_remove_preserves_imported_bypass_for_its_active_region(self):
+        marker_tag = "geoip-warning-RU"
+        for active_region in ("RU", "DE", None):
+            with self.subTest(active_region=active_region), Sandbox() as box, runtime(box):
+                config, _ = self.prepare(box)
+                source = bypass.bypass_outbound(config, "bypass-edge")
+                marker = bypass.outbound_by_tag(config, marker_tag)
+                for outbound in (source, marker):
+                    outbound["Tag"] = outbound.pop("tag")
+                    outbound["Protocol"] = outbound.pop("protocol")
+                rule = next(rule for rule in config["routing"]["rules"] if rule.get("outboundTag") == marker_tag)
+                rule["OutboundTag"] = rule.pop("outboundTag")
+                box.paths.config.write_text(json.dumps(config))
+                with database.write_session() as connection:
+                    if active_region is None:
+                        bypass_db.delete_route(connection, "bypass-edge")
+                    else:
+                        route = bypass_db.get_route(connection, "bypass-edge")
+                        bypass_db.upsert_route(connection, "bypass-edge", {**route, "regionCode": active_region})
+                rows = box.db_rows("bypass_routes")
+
+                result = box.run_cli("warp", "remove")
+
+                self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+                saved = box.config()
+                expected_source = source if active_region == "RU" else bypass.outbound_by_tag(config, "direct")
+                self.assertEqual(
+                    bypass.diagnostic_outbound_by_tag(saved, marker_tag),
+                    bypass.clone_outbound_with_tag(expected_source, marker_tag),
+                )
+                self.assertEqual(bypass.diagnostic_outbound_by_tag(saved, "bypass-edge"), source)
+                self.assertIsNone(bypass.outbound_by_tag(saved, "warp-out"))
+                self.assertEqual(saved["routing"], {"balancers": [], **config["routing"]})
+                self.assertEqual(box.db_rows("bypass_routes"), rows)
+
+    def test_warp_remove_leaves_saved_state_when_active_bypass_cannot_be_resolved(self):
+        for failure, message in (
+            ("missing", "Cannot find outbound 'bypass-edge' for enabled GeoIP bypass region RU"),
+            ("wrong protocol", "must use protocol=vless"),
+            ("sqlite", "Cannot read enabled GeoIP bypass routes from SQLite"),
+        ):
+            with self.subTest(failure=failure), Sandbox() as box, runtime(box):
+                config, _ = self.prepare(box)
+                source = bypass.bypass_outbound(config, "bypass-edge")
+                if failure == "wrong protocol":
+                    source["Tag"] = source.pop("tag")
+                    source["Protocol"] = "blackhole"
+                else:
+                    config["outbounds"].remove(source)
+                box.paths.config.write_text(json.dumps(config))
+                original = box.paths.config.read_bytes()
+                original_env = box.paths.server_env.read_bytes()
+                tables = ("bypass_routes", "manager_metadata", "clients", "cascade_routes")
+                rows = box.db_rows(*tables)
+                error = sqlite3.OperationalError("failed to read bypass_routes") if failure == "sqlite" else None
+
+                with mock.patch.object(bypass_db, "list_enabled_routes", wraps=bypass_db.list_enabled_routes,
+                                       side_effect=error) as read:
+                    result = box.run_cli("warp", "remove")
+
+                read.assert_called_once()
+                self.assertEqual(result.exit_code, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(box.paths.config.read_bytes(), original)
+                self.assertEqual(box.paths.server_env.read_bytes(), original_env)
+                self.assertEqual(box.db_rows(*tables), rows)
+                self.assertEqual(box.processes.calls, [])
 
     def test_failed_operations_restore_warning_config_env_and_bypass_record(self):
         for operation in OPERATIONS:

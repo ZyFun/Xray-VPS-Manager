@@ -230,7 +230,12 @@ def sync_geoip_warning_outbounds(config, warn=None, *, previous_balancer=None, r
                                  check_wireguard_source=False, require_bypass_state=False) -> bool:
     if not bypass_config.warning_tags(config):
         return False
-    routes = _enabled_bypass_routes(warn, required=require_bypass_state) if bypass_config.bypass_outbounds(config) else {}
+    routes = {}
+    if require_bypass_state or any(
+        bypass_config.is_bypass_tag(xray_config.json_string_field(outbound, "tag"))
+        for outbound in xray_config.json_field(config, "outbounds") or ()
+    ):
+        routes = _enabled_bypass_routes(warn, required=require_bypass_state)
     return bypass_config.sync_geoip_warning_outbounds(
         config, enabled_routes=routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
         check_wireguard_source=check_wireguard_source,

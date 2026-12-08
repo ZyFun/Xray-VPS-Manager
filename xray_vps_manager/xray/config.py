@@ -12,6 +12,26 @@ from xray_vps_manager.xray.email import client_name
 from xray_vps_manager.core.paths import CONFIG_PATH
 
 
+def json_field(value: object, name: str, default: Any = None) -> Any:
+    """Найти последнее значение поля по имени без учёта регистра."""
+    if isinstance(value, dict):
+        folded = name.casefold()
+        for key, item in reversed(value.items()):
+            if key.casefold() == folded:
+                return item
+    return default
+
+
+def json_string_field(value: object, name: str, default: str = "") -> str:
+    """Прочитать скалярный string как Go encoding/json, где null его не сбрасывает."""
+    if isinstance(value, dict):
+        folded = name.casefold()
+        for key, item in reversed(value.items()):
+            if key.casefold() == folded and isinstance(item, str):
+                return item
+    return default
+
+
 def ensure_api_rule_first(config: dict) -> bool:
     """Подготовить постоянный кандидат из старого конфига с Telegram перед api.
 

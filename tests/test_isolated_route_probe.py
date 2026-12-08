@@ -233,8 +233,8 @@ class IsolatedProbeTests(TestCase):
             self.assertEqual(probe['log']['access'], str(log))
             self.assertNotEqual(log, self.box.paths.access_log)
             path = self.box.processes.probe_paths[-1]
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o710)
             request = self.box.processes.requests[-1][1]
             self.assertEqual(request['env']['XRAY_LOCATION_ASSET'], str(self.box.paths.asset_dir))
             self.assertTrue(request['start_new_session'])
@@ -445,7 +445,7 @@ class IsolatedProbeTests(TestCase):
         bypass.add_test_inbounds(config, 'bypass-ru')
         with route_test.probe_config(config, ['bypass-test-socks', 'bypass-route-test-socks']) as log:
             self.assertTrue(bypass.test_route_split(
-                'RU', 'https://target.example/', lambda _: None, config=config, routes={}, log_path=log,
+                'RU', 'https://target.example/', lambda _: None, config=config, routes={}, tag='bypass-ru', log_path=log,
             ))
         self.assert_clean(before)
 

@@ -17,24 +17,32 @@ class ProbeFailed(ManagerError):
         super().__init__(str(self.exit_code))
 
 
+def require_stopped_xray_for_wireguard() -> None:
+    limitation = (
+        "WireGuard probe requires xray.service to be confirmed stopped: "
+        "the live service's WireGuard identities cannot be verified. Temporary Xray was not started."
+    )
+    try:
+        stopped = systemd.xray_is_stopped()
+    except Cancelled:
+        raise
+    except (ManagerError, CalledProcessError, OSError) as error:
+        raise ConflictError(limitation, detail=str(error)) from error
+    if not stopped:
+        raise ConflictError(limitation)
+
+
 @contextmanager
 def probe_config(config, inbound_tags, *, ready_timeout=10.0):
     with manager_lock(purpose="route probe"):
         tags = set(inbound_tags)
-        if warp.routed_wireguard_identities(config, tags):
-            limitation = (
-                "WireGuard probe requires xray.service to be confirmed stopped: "
-                "the live service's WireGuard identities cannot be verified. Temporary Xray was not started."
-            )
-            try:
-                stopped = systemd.xray_is_stopped()
-            except Cancelled:
-                raise
-            except (ManagerError, CalledProcessError, OSError) as error:
-                raise ConflictError(limitation, detail=str(error)) from error
-            if not stopped:
-                raise ConflictError(limitation)
-        with isolated_probe(config, tags, ready_timeout=ready_timeout) as access_log:
+
+        def check_route(candidate):
+            # Изолированная конфигурация уже очищена от служебных маршрутов рабочего Xray.
+            if warp.routed_wireguard_identities(candidate, tags):
+                require_stopped_xray_for_wireguard()
+
+        with isolated_probe(config, tags, ready_timeout=ready_timeout, check_route=check_route) as access_log:
             yield access_log
 
 

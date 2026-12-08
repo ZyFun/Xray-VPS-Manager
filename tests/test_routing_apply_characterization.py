@@ -3,9 +3,11 @@
 from tests.support.route_probe import script_probe, script_xray_state, access_log
 import base64
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import socket
+import subprocess
 from subprocess import TimeoutExpired
 import sys
 import unittest
@@ -15,11 +17,14 @@ from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_default_outbound import legacy_config, VLESS_LINK
 from xray_vps_manager.routing import warp
+from xray_vps_manager.core import paths, systemd
+from xray_vps_manager.core.errors import Cancelled
 from xray_vps_manager.xray.cascade import current_catchall_tag
 from xray_vps_manager.xray.warp import endpoint_probe_config
 
 PROFILE_ENDPOINT = "profile.example:2408"
 TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
+STOPPED_QUERY = ("systemctl", "show", "--property=" + systemd.XRAY_STOPPED_PROPERTIES, "--all", "xray")
 
 
 def curl(port, url, *, bypass=False):
@@ -27,6 +32,95 @@ def curl(port, url, *, bypass=False):
     tls = ("-k",) if bypass else ()
     return ("curl", "-4", "--proxy", f"socks5h://127.0.0.1:{port}", *options,
             "--connect-timeout", "8", "--max-time", "20", *tls, "-sS", url)
+
+
+def interrupt_profile_replacement(root, phase):
+    location = paths.Paths.under(Path(root))
+    replace = os.replace
+
+    def generate(directory, _progress):
+        for path in (location.wgcf_account, location.wgcf_profile):
+            new = directory / path.name
+            new.write_bytes(b"replacement")
+            new.chmod(0o640)
+        return directory / location.wgcf_profile.name
+
+    def interrupt(source, destination):
+        replace(source, destination)
+        if phase == "publish" and destination == location.wgcf_account:
+            os._exit(86)
+        if phase == "rollback" and destination == location.wgcf_profile:
+            if Path(source).name == destination.name:
+                raise KeyboardInterrupt
+            os._exit(86)
+
+    with (
+        paths.use(location),
+        mock.patch.object(warp, "_generate_warp_profile", generate),
+        mock.patch.object(warp, "_warp_permissions", lambda path, mode: path.chmod(mode)),
+        mock.patch.object(os, "replace", interrupt),
+        warp._profile_for_create(True, lambda _message: None) as (_, publish),
+    ):
+        publish()
+
+
+class WarpProfileRecoveryTests(unittest.TestCase):
+    def test_private_recovery_set_survives_process_exit_between_replacements(self):
+        project = Path(__file__).resolve().parents[1]
+        worker = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                  "from tests.test_routing_apply_characterization import interrupt_profile_replacement; "
+                  "interrupt_profile_replacement(*sys.argv[2:])")
+        for phase, exists, account, profile in (
+            ("publish", True, True, True), ("publish", True, False, True), ("publish", True, True, False),
+            ("publish", True, False, False), ("publish", False, False, False), ("rollback", True, True, True),
+        ):
+            with self.subTest(phase=phase, exists=exists, account=account, profile=profile), TemporaryDirectory() as root:
+                location = paths.Paths.under(Path(root))
+                location.config_dir.mkdir(parents=True)
+                location.config.write_bytes(b"original config")
+                if exists:
+                    location.warp_dir.mkdir(mode=0o750)
+                files = (location.wgcf_account, location.wgcf_profile)
+                expected = {}
+                for path, present, mode in zip(files, (account, profile), (0o440, 0o600), strict=True):
+                    if present:
+                        path.write_bytes(path.name.encode())
+                        path.chmod(mode)
+                        expected[path] = path.stat()
+
+                result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", worker, str(project), root, phase],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 86, result.stderr)
+                parent = location.warp_dir if exists else location.config_dir
+                recovery, = parent.glob(".wgcf-*")
+                manifest = recovery / "originals.json"
+                self.assertEqual(recovery.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(manifest.read_bytes()), {
+                    "directoryExisted": exists,
+                    "files": {path.name: path.name + ".original" if path in expected else None for path in files},
+                })
+                for path in files:
+                    saved = recovery / (path.name + ".original")
+                    if path in expected:
+                        old = expected[path]
+                        current = saved.stat()
+                        self.assertEqual((current.st_ino, current.st_mode, current.st_uid, current.st_gid),
+                                         (old.st_ino, old.st_mode, old.st_uid, old.st_gid))
+                        self.assertEqual(saved.read_bytes(), path.name.encode())
+                    else:
+                        self.assertFalse(saved.exists())
+                self.assertEqual(location.config.read_bytes(), b"original config")
+                self.assertEqual(location.wgcf_account.read_bytes(), b"replacement")
+                self.assertEqual(location.wgcf_profile.exists(), profile)
+                if profile:
+                    self.assertEqual(location.wgcf_profile.read_bytes(), location.wgcf_profile.name.encode())
+                messages = []
+                with paths.use(location), mock.patch.object(warp, "_generate_warp_profile", side_effect=Cancelled("stop")):
+                    with self.assertRaises(Cancelled), warp._profile_for_create(True, messages.append):
+                        self.fail("generation was cancelled")
+                self.assertTrue(any(str(manifest) in message for message in messages))
+                self.assertEqual(location.wgcf_account.read_bytes(), b"replacement")
 
 
 class RoutingApplyTests(unittest.TestCase):
@@ -128,8 +222,10 @@ class RoutingApplyTests(unittest.TestCase):
         with mock.patch("ssl.SSLContext.wrap_socket"):
             result = self.box.run_cli("warp", "create", "--no-pin-hosts")
 
+        check, *registration = process.requests
+        self.assertEqual(check[0], STOPPED_QUERY)
         requests = [(argv[1:], kwargs.get("input"), kwargs["timeout"], kwargs["cwd"])
-                    for argv, kwargs in process.requests]
+                    for argv, kwargs in registration]
         cwd = str(location.warp_dir)
         self.assertEqual(requests, [
             (("register", "--accept-tos"), None, 120, cwd),
@@ -141,6 +237,279 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertEqual(result.stderr, f"registration failed\nERROR: Command failed: {binary} register\n")
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(self.restarts, [])
+
+    def warp_file_snapshot(self):
+        def snapshot(path):
+            if not path.exists():
+                return None
+            info = path.stat()
+            return path.read_bytes(), info.st_mode, info.st_uid, info.st_gid, info.st_ino
+
+        return tuple(snapshot(path) for path in (self.box.paths.wgcf_account, self.box.paths.wgcf_profile))
+
+    def script_force_registration(self, *, after_generate=None):
+        location = self.box.paths
+        processes = self.box.processes
+        location.wgcf_bin.parent.mkdir(parents=True, exist_ok=True)
+        location.wgcf_bin.touch(mode=0o755)
+        new_profile = location.wgcf_profile.read_bytes().replace(b"profile.example", b"replacement.example")
+        self.enterContext(mock.patch.object(warp.http, "tls_handshake_ok", return_value=True))
+
+        def register(_argv, *, cwd, **_kwargs):
+            directory = Path(cwd)
+            self.assertNotEqual(directory, location.warp_dir)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            (directory / location.wgcf_account.name).write_bytes(b"new account")
+            return processes.ok()
+
+        def generate(_argv, *, cwd, **_kwargs):
+            (Path(cwd) / location.wgcf_profile.name).write_bytes(new_profile)
+            return after_generate() if after_generate else processes.ok()
+
+        binary = str(location.wgcf_bin)
+        processes.script({(binary, "register", "--accept-tos"): register, (binary, "generate"): generate})
+        return new_profile
+
+    def test_force_create_requires_stopped_service_before_registration_or_preparation(self):
+        location = self.box.paths
+        location.wgcf_account.write_bytes(b"old account")
+        location.wgcf_account.chmod(0o600)
+        location.wgcf_profile.chmod(0o400)
+        before = self.warp_file_snapshot()
+        original = self.path.read_bytes()
+        for state in ({"ActiveState": "active", "SubState": "running", "MainPID": "42"},
+                      {"LoadState": "not-found"}):
+            with self.subTest(state=state):
+                offset = len(self.box.processes.calls)
+                script_xray_state(self.box, **state)
+                result = self.box.run_cli("warp", "create", "--force")
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+                self.assertEqual(self.box.processes.calls[offset:], [STOPPED_QUERY])
+                self.assertEqual(self.box.http.calls, [])
+                self.assertEqual(self.box.processes.children, [])
+                self.assertEqual(self.warp_file_snapshot(), before)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(self.restarts, [])
+
+    def test_first_create_and_enable_check_service_before_preparing_wgcf(self):
+        location = self.box.paths
+        location.wgcf_profile.unlink()
+        location.warp_dir.rmdir()
+        original = self.path.read_bytes()
+        for command in ("create", "enable"):
+            for state in ({"ActiveState": "active", "SubState": "running", "MainPID": "42"},
+                          {"LoadState": "not-found"}):
+                with self.subTest(command=command, state=state), mock.patch.object(warp, "ensure_cloudflare_api_tls") as tls:
+                    script_xray_state(self.box, **state)
+                    offset = len(self.box.processes.calls)
+                    result = self.box.run_cli("warp", command, "--pin-hosts")
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+                    self.assertEqual(self.box.processes.calls[offset:], [STOPPED_QUERY])
+                    self.assertEqual(self.box.http.calls, [])
+                    tls.assert_not_called()
+                    self.assertFalse(location.wgcf_bin.exists())
+                    self.assertFalse(location.warp_dir.exists())
+                    self.assertEqual(self.path.read_bytes(), original)
+                    self.assertEqual(self.backups(), {})
+
+    def test_first_create_and_enable_recheck_after_profile_generation(self):
+        location = self.box.paths
+        profile = location.wgcf_profile.read_bytes()
+        original = self.path.read_bytes()
+
+        def generate(directory, _progress):
+            self.assertEqual(directory, location.warp_dir)
+            location.wgcf_profile.write_bytes(profile)
+            script_xray_state(self.box, ActiveState="active", SubState="running", MainPID="42")
+            return location.wgcf_profile
+
+        for command in ("create", "enable"):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(warp, "install_wgcf"),
+                mock.patch.object(warp, "ensure_cloudflare_api_tls"),
+                mock.patch.object(warp, "_generate_warp_profile", side_effect=generate) as generated,
+            ):
+                location.wgcf_profile.unlink()
+                script_xray_state(self.box)
+                offset = len(self.box.processes.calls)
+                result = self.box.run_cli("warp", command)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("requires xray.service to be confirmed stopped", result.stderr)
+                generated.assert_called_once()
+                calls = self.box.processes.calls[offset:]
+                self.assertEqual(calls[0], STOPPED_QUERY)
+                self.assertEqual(calls[-1], STOPPED_QUERY)
+                self.assertEqual(calls.count(STOPPED_QUERY), 2)
+                self.assertEqual(self.box.processes.children, [])
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(self.restarts, [])
+
+    def test_force_create_keeps_original_files_on_generate_failure_and_rechecks_before_probe(self):
+        location = self.box.paths
+        location.wgcf_account.write_bytes(b"original account")
+        location.wgcf_account.chmod(0o400)
+        before = self.warp_file_snapshot()
+        original = self.path.read_bytes()
+        for failure, message in (("generate", "generation failed"), ("validation", "invalid candidate"),
+                                 ("service started", "confirmed stopped")):
+            def finish():
+                self.assertEqual(self.warp_file_snapshot(), before)
+                if failure == "generate":
+                    return self.box.processes.result(1, stderr="generation failed")
+                if failure == "service started":
+                    script_xray_state(self.box, ActiveState="active", SubState="running", MainPID="42")
+                return self.box.processes.ok()
+
+            with self.subTest(failure=failure):
+                children = len(self.box.processes.children)
+                self.script_force_registration(after_generate=finish)
+                if failure == "validation":
+                    test = (str(location.xray_bin), "run", "-test", "-format", "json", "-config",
+                            str(self.path.with_suffix(".json.tmp")))
+                    self.box.processes.script({test: self.box.processes.result(1, stderr=message)})
+                result = self.box.run_cli("warp", "create", "--force")
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.warp_file_snapshot(), before)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(set(location.warp_dir.iterdir()), {location.wgcf_profile, location.wgcf_account})
+                self.assertEqual(len(self.box.processes.children) - children, int(failure == "validation"))
+                self.assertEqual(self.restarts, [])
+
+    def test_force_create_publishes_both_files_after_probe_and_candidate_test(self):
+        location = self.box.paths
+        location.wgcf_account.write_bytes(b"old account")
+        before = self.warp_file_snapshot()
+        new_profile = self.script_force_registration()
+        observations = []
+
+        def observe(argv, **_kwargs):
+            self.assertEqual(self.warp_file_snapshot(), before)
+            observations.append(argv[0])
+            return self.box.processes.ok("warp=on")
+
+        self.box.processes.script({
+            curl(10809, TRACE): observe,
+            (str(location.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix(".json.tmp"))): observe,
+        })
+        self.cli("warp", "create", "--force")
+        self.assertEqual(observations, ["curl", str(location.xray_bin)])
+        self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+        self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
+        for path in (location.wgcf_account, location.wgcf_profile):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        outbound = next(item for item in self.box.config()["outbounds"] if item["tag"] == "warp-out")
+        self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "replacement.example:2408")
+        self.assertEqual(self.restarts, [self.path.read_bytes()])
+        before = self.warp_file_snapshot()
+        observations.clear()
+        self.cli("warp", "create", "--force")
+        self.assertEqual(observations, ["curl", str(location.xray_bin)])
+        self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
+        self.assertEqual(self.restarts, [self.path.read_bytes()])
+
+    def test_force_create_restores_original_files_or_absence_after_late_errors(self):
+        location = self.box.paths
+        original = self.path.read_bytes()
+        old_profile = location.wgcf_profile.read_bytes()
+        new_profile = self.script_force_registration()
+        replace = os.replace
+        stages = []
+
+        def fail_second_file(source, destination):
+            if destination == location.wgcf_profile and Path(source).name == destination.name:
+                self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+                stages.append("replace")
+                raise OSError("cannot publish profile")
+            return replace(source, destination)
+
+        def restart(_argv, **_kwargs):
+            if self.path.read_bytes() == original:
+                return self.box.processes.ok()
+            self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+            self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
+            stages.append("restart")
+            return self.box.processes.result(1, stderr="restart failed")
+
+        for missing, stage in ((None, "replace"), ("account", "restart"), ("profile", "restart"), ("directory", "restart")):
+            with self.subTest(missing=missing, stage=stage):
+                location.wgcf_account.unlink(missing_ok=True)
+                location.wgcf_account.write_bytes(b"old account")
+                location.wgcf_account.chmod(0o440)
+                location.wgcf_profile.unlink(missing_ok=True)
+                location.wgcf_profile.write_bytes(old_profile)
+                location.wgcf_profile.chmod(0o400)
+                if missing in ("account", "directory"):
+                    location.wgcf_account.unlink()
+                if missing in ("profile", "directory"):
+                    location.wgcf_profile.unlink()
+                if missing == "directory":
+                    location.warp_dir.rmdir()
+                before = self.warp_file_snapshot()
+                stages.clear()
+                self.box.processes.script({"systemctl restart xray": restart})
+                with mock.patch.object(os, "replace", side_effect=fail_second_file if stage == "replace" else replace):
+                    result = self.box.run_cli("warp", "create", "--force")
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn(stage, stages)
+                self.assertEqual(self.warp_file_snapshot(), before)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(location.warp_dir.exists(), missing != "directory")
+                self.assertFalse(list(location.warp_dir.glob(".wgcf-*")))
+
+    def test_force_create_cancellation_after_replacing_both_files_restores_pair(self):
+        location = self.box.paths
+        location.wgcf_account.write_bytes(b"old account")
+        before = self.warp_file_snapshot()
+        config = self.path.read_bytes()
+        self.script_force_registration()
+        replace = os.replace
+
+        def cancel_after_profile(source, destination):
+            replace(source, destination)
+            if destination == location.wgcf_profile and Path(source).name == destination.name:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(os, "replace", side_effect=cancel_after_profile):
+            result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 130)
+        self.assertEqual(self.warp_file_snapshot(), before)
+        self.assertEqual(self.path.read_bytes(), config)
+        self.assertEqual(self.restarts, [])
+        self.assertFalse(list(location.warp_dir.glob(".wgcf-*")))
+
+    def test_force_create_preserves_originals_when_config_rollback_cannot_be_confirmed(self):
+        location = self.box.paths
+        original = self.path.read_bytes()
+        location.wgcf_account.write_bytes(b"old account")
+        location.wgcf_account.chmod(0o400)
+        before = self.warp_file_snapshot()
+        new_profile = self.script_force_registration()
+        replace = os.replace
+
+        def fail_config_rollback(source, destination):
+            if destination == self.path and Path(source).read_bytes() == original:
+                raise OSError("config rollback failed")
+            return replace(source, destination)
+
+        self.box.processes.script({"systemctl restart xray": self.box.processes.result(1)})
+        with mock.patch.object(os, "replace", side_effect=fail_config_rollback):
+            result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 1)
+        recovery, = location.warp_dir.glob(".wgcf-*")
+        self.assertIn(str(recovery), result.stderr)
+        self.assertIn("config rollback failed", result.stderr)
+        self.assertEqual(recovery.stat().st_mode & 0o777, 0o700)
+        for path, snapshot in zip((location.wgcf_account, location.wgcf_profile), before, strict=True):
+            saved = recovery / (path.name + ".original")
+            self.assertEqual(saved.read_bytes(), snapshot[0])
+            self.assertEqual(saved.stat().st_ino, snapshot[-1])
+        self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
+        self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+        self.assertNotEqual(self.path.read_bytes(), original)
 
     def test_warp_test_waits_eight_seconds_without_working_file_changes(self):
         """XR-REV-028: таймаут временного SOCKS не требует восстановления Xray."""
@@ -294,6 +663,7 @@ class RoutingApplyTests(unittest.TestCase):
     def test_enable_with_same_active_profile_does_not_probe_or_create_second_backup(self):
         """158-R01: повторный enable не открывает второй туннель с активным ключом."""
         self.cli("warp", "enable")
+        self.assertEqual(self.box.processes.calls.count(STOPPED_QUERY), 1)
         script_xray_state(self.box, ActiveState='active', SubState='running', MainPID='4321')
         enabled = self.path.read_bytes()
         backups = self.backups()

@@ -12,12 +12,13 @@ from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray.cascade import (
     WARP_OUTBOUND_TAG, is_managed_catchall_rule, referenced_outbound_tags as _referenced_outbound_tags,
 )
-from xray_vps_manager.xray.config import inbound_port_ranges
+from xray_vps_manager.xray.config import inbound_port_ranges, json_field, json_string_field
 
 TEST_INBOUND_TAG = "warp-test-socks"
 TEST_SOCKS_PORT = 10809
 VERIFY_SOCKS_PORT = 10819
 VERIFY_INBOUND_TAG = "warp-verify-disabled-socks"
+_PROBE_NETWORKS = frozenset({"tcp", "udp"})
 
 
 def outbound_at_endpoint(outbound: dict, endpoint: str) -> dict:
@@ -45,21 +46,29 @@ def _endpoint_rule(inbound_tag: str, outbound_tag: str) -> dict:
     return {"type": "field", "inboundTag": [inbound_tag], "outboundTag": outbound_tag}
 
 
+def _selector_prefixes(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return tuple(value.split(","))
+    if isinstance(value, list):
+        return tuple(prefix for prefix in value if isinstance(prefix, str))
+    return ()
+
+
 def _balancer_selectors(config: dict) -> tuple[str, ...]:
     return tuple(
         selector
-        for balancer in (config.get("routing", {}).get("balancers") or ())
-        for selector in (balancer.get("selector") or ())
-        if isinstance(selector, str)
+        for balancer in json_field(json_field(config, "routing"), "balancers") or ()
+        for selector in _selector_prefixes(json_field(balancer, "selector"))
     )
 
 
 def wireguard_identities(outbound: dict | None) -> set[tuple[str, str]]:
-    if not outbound or outbound.get("protocol") != "wireguard":
+    if json_string_field(outbound, "protocol") != "wireguard":
         return set()
-    settings = outbound.get("settings", {})
-    key = settings.get("secretKey")
-    return {(key, peer["publicKey"]) for peer in settings.get("peers", []) if key and peer.get("publicKey")}
+    settings = json_field(outbound, "settings")
+    key = json_string_field(settings, "secretKey")
+    peers = json_field(settings, "peers") or []
+    return {(key, public) for peer in peers if key and (public := json_string_field(peer, "publicKey"))}
 
 
 def wireguard_profile_key(outbound: dict) -> frozenset[tuple[str, str]] | str:
@@ -67,61 +76,125 @@ def wireguard_profile_key(outbound: dict) -> frozenset[tuple[str, str]] | str:
     return frozenset(wireguard_identities(outbound)) or json.dumps(outbound.get("settings"), sort_keys=True)
 
 
-def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
-    """Возможные WireGuard-пиры маршрута: ключ клиента и ключ удалённого пира.
+def _rule_networks(value: object) -> frozenset[str] | None:
+    if value is None or value == []:
+        return _PROBE_NETWORKS
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(network, str) for network in value):
+        return None
+    networks = frozenset(network.lower() for network in value)
+    return networks if networks <= _PROBE_NETWORKS | {"unix"} else None
 
-    Для обычного входа учитываем все правила и балансеры консервативно: без
-    GeoIP/DNS Xray нельзя заранее исключить условную ветку. Безусловное первое
-    правило тестового входа позволяет ограничить корень заданным outbound.
-    Фоновые observer и DNS имеют собственные корни, не ограниченные SOCKS-правилом.
-    Неиспользуемый сохранённый профиль не считается активным маршрутом.
-    """
-    outbounds = config.get("outbounds", [])
-    by_tag = {item.get("tag"): item for item in outbounds}
-    rules = config.get("routing", {}).get("rules", [])
-    normal = {item.get("outboundTag") for item in rules}
-    normal.update(item.get("fallbackTag") for item in config.get("routing", {}).get("balancers", []))
-    selectors = _balancer_selectors(config)
-    normal.update(tag for tag in by_tag if isinstance(tag, str) and tag.startswith(selectors))
-    if outbounds:
-        normal.add(outbounds[0].get("tag"))
-    roots = set()
-    observer_selectors = tuple(
-        selector for key in ('observatory', 'burstObservatory')
-        for selector in ((config.get(key) or {}).get('subjectSelector') or ()) if isinstance(selector, str)
+
+def _has_no_other_conditions(rule: dict, source: str, inbounds: list[str], network_filter: object) -> bool:
+    # Проверяем все фильтры кроме уже разобранных network и inboundTag.
+    # Для портов используем всю область net.Port: тег повторного входа или DNS
+    # не доказывает конкретный локальный порт либо ненулевой исходящий порт.
+    port_fields = {"port", "sourceport", "localport"} & {key.casefold() for key in rule}
+    covered_ports = {field for field in port_fields if cascade_config.rule_port_filter_covers(rule, field, 0, 65535)}
+    if not inbounds and network_filter in (None, []) and not any(
+        json_field(rule, field) is not None for field in covered_ports
+    ):
+        return False
+    # Неоднозначные условия сохраняются и не позволяют исключить последующие маршруты.
+    checked_fields = {"type", "network", "inboundtag", "outboundtag", "balancertag"} | covered_ports
+    normalized = {key: value for key, value in rule.items() if key.casefold() not in checked_fields}
+    normalized.update(
+        type=json_string_field(rule, "type", "field"), network="tcp,udp", inboundTag=inbounds,
+        outboundTag=json_string_field(rule, "outboundTag"), balancerTag=json_string_field(rule, "balancerTag"),
     )
-    roots.update(tag for tag in by_tag if isinstance(tag, str) and tag.startswith(observer_selectors))
-    source_tags = set(inbound_tags or ())
-    dns = config.get('dns') or {}
-    for server in dns.get('servers') or ():
-        tag = (server.get('tag') if isinstance(server, dict) else None) or dns.get('tag') or ''
-        source_tags.add(tag)
-    for tag in source_tags:
-        for rule in rules:
-            sources = cascade_config.rule_values(rule, "inboundTag")
-            if sources and tag not in sources:
-                continue
-            if (tag in sources and rule.get("type") == "field" and rule.get("outboundTag")
-                    and set(rule) <= {"type", "inboundTag", "outboundTag"}):
-                roots.add(rule["outboundTag"])
-            else:
-                roots.update(normal)
-            break
+    return cascade_config.is_xray_catchall_rule(normalized, inbound_tag=source)
+
+
+def _possible_outbounds(config: dict, source: str | None, by_tag: dict[str, dict]) -> list[dict]:
+    """Собрать возможные выходы для каждого ещё не распределённого протокола."""
+    routing = json_field(config, "routing")
+    balancers = {
+        tag: row for row in json_field(routing, "balancers") or ()
+        if (tag := json_string_field(row, "tag"))
+    }
+    targets = set()
+    remaining = set(_PROBE_NETWORKS)
+    possible_default = False
+    for raw in json_field(routing, "rules") or ():
+        # При чтении источника и цели Xray принимает имена полей без учёта регистра.
+        sources = json_field(raw, "inboundTag")
+        if sources is None:
+            sources = []
+        if isinstance(sources, str):
+            sources = sources.split(",")
+        known_sources = isinstance(sources, list) and all(isinstance(item, str) for item in sources)
+        if source is not None and known_sources and sources and source not in sources:
+            continue
+        network_filter = json_field(raw, "network")
+        networks = _rule_networks(network_filter)
+        if source is not None and networks is not None and not remaining.intersection(networks):
+            continue
+        target = json_string_field(raw, "outboundTag")
+        balancer_tag = json_string_field(raw, "balancerTag")
+        terminal_rule = False
+        if target:
+            # Если явно указанный выход отсутствует, Xray завершает запрос.
+            terminal_rule = True
+            if target in by_tag:
+                targets.add(target)
+        elif balancer := balancers.get(balancer_tag):
+            # После совпадения правила Xray уже не рассматривает следующие.
+            # Ошибка балансировщика может отправить запрос на физический default.
+            terminal_rule = True
+            selectors = _selector_prefixes(json_field(balancer, "selector"))
+            selected = {tag for tag in by_tag if tag.startswith(selectors)}
+            targets.update(selected)
+            fallback = cascade_config.balancer_fallback_tag(balancer)
+            if fallback and fallback in by_tag:
+                targets.add(fallback)
+            possible_default |= cascade_config.balancer_may_use_default(balancer, has_candidates=bool(selected))
         else:
-            roots.update(normal)
-    if inbound_tags is None:
-        roots.update(normal)
+            # Неподтверждённая ссылка на балансировщик не доказывает покрытие.
+            possible_default = True
+        if (source is not None and known_sources and networks is not None and terminal_rule
+                and _has_no_other_conditions(raw, source, sources, network_filter)):
+            remaining.difference_update(networks)
+            if not remaining:
+                break
+    outbounds = json_field(config, "outbounds") or []
+    candidates = [by_tag[tag] for tag in targets]
+    if (remaining or possible_default) and outbounds:
+        candidates.append(outbounds[0])
+    return candidates
+
+
+def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
+    """Пиры WireGuard на возможных путях пробы, DNS и фоновых наблюдателей."""
+    by_tag = {
+        tag: item for item in json_field(config, "outbounds") or ()
+        if (tag := json_string_field(item, "tag"))
+    }
+    selectors = tuple(
+        selector for key in ("observatory", "burstObservatory")
+        for selector in _selector_prefixes(json_field(json_field(config, key), "subjectSelector"))
+    )
+    pending = [outbound for tag, outbound in by_tag.items() if tag.startswith(selectors)]
+    sources = set(inbound_tags) if inbound_tags is not None else {None}
+    dns = json_field(config, "dns")
+    for server in json_field(dns, "servers") or ():
+        sources.add(json_string_field(server, "tag") or json_string_field(dns, "tag"))
+    for source in sources:
+        pending.extend(_possible_outbounds(config, source, by_tag))
     seen = set()
     identities = set()
-    while roots:
-        tag = roots.pop()
-        if tag in seen:
+    while pending:
+        outbound = pending.pop()
+        if id(outbound) in seen:
             continue
-        seen.add(tag)
-        outbound = by_tag.get(tag)
-        if not outbound:
-            continue
-        roots.update(_referenced_outbound_tags({"outbounds": [outbound]}))
+        seen.add(id(outbound))
+        references = _referenced_outbound_tags({"outbounds": [outbound]})
+        pending.extend(by_tag[tag] for tag in references if tag in by_tag)
+        if json_string_field(outbound, "protocol") == "loopback":
+            # Без явной метки повторной маршрутизации оставляем все возможные источники.
+            source = json_string_field(json_field(outbound, "settings"), "inboundTag")
+            pending.extend(_possible_outbounds(config, source or None, by_tag))
         identities.update(wireguard_identities(outbound))
     return identities
 
@@ -136,7 +209,7 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
     selectors = _balancer_selectors(config)
     referenced_tags = _referenced_outbound_tags(config)
     if outbounds:
-        referenced_tags.add(outbounds[0].get("tag"))
+        referenced_tags.add(json_string_field(outbounds[0], "tag"))
     removed_inbounds = set()
     removed_outbounds = set()
     removed_rules = set()
@@ -155,8 +228,8 @@ def remove_endpoint_probe_artifacts(config: dict) -> bool:
         if rule != _endpoint_rule(inbound_tag, outbound_tag):
             continue
         if any(index != other and (
-            candidate.get("outboundTag") == outbound_tag
-            or inbound_tag in (candidate.get("inboundTag") or [])
+            json_string_field(candidate, "outboundTag") == outbound_tag
+            or inbound_tag in _selector_prefixes(json_field(candidate, "inboundTag"))
         ) for other, candidate in enumerate(rules)):
             continue
         removed_inbounds.add(inbound_tag)
@@ -177,7 +250,7 @@ def endpoint_probe_config(config: dict, outbound: dict, endpoints: list[str], po
     outbounds = probe.setdefault("outbounds", [])
     if not outbounds:
         raise ConflictError("Cannot probe WARP without an existing default outbound.")
-    tags = {item.get("tag") for item in (*inbounds, *outbounds)} | _referenced_outbound_tags(probe)
+    tags = {json_string_field(item, "tag") for item in (*inbounds, *outbounds)} | _referenced_outbound_tags(probe)
     selectors = _balancer_selectors(probe)
     if "warp-test-".startswith(selectors) or all(
         f"warp-test-{digit}".startswith(selectors) for digit in range(1, 10)

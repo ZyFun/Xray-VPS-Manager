@@ -2401,13 +2401,14 @@ class RoutingT6Tests(TestCase):
                 self.cli("warp", "enable", processes=(1, 1), backups=1)
                 self.assert_warning("RU", "warp-out")
 
-    def test_warp_skips_bypass_table_when_config_has_no_bypass_or_no_marker(self):
+    def test_warp_reads_bypass_table_only_when_config_has_marker(self):
+        """R21: активная строка может сохраниться в SQLite после утраты её outbound."""
         geoip_warning.enable_region("RU")
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
-        with mock.patch.object(bypass_db, "list_enabled_routes") as read:
+        with mock.patch.object(bypass_db, "list_enabled_routes", wraps=bypass_db.list_enabled_routes) as read:
             self.cli("warp", "enable", processes=(1, 1), backups=1)
-            read.assert_not_called()
+            read.assert_called_once()
         self.assert_warning("RU", "warp-out")
         geoip_warning.disable_region()
         self.add_bypass("DE")

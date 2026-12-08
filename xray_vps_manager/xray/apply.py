@@ -387,12 +387,13 @@ def _probe_log_detail(root: Path) -> str:
 
 
 @contextmanager
-def isolated_probe(config: dict, inbound_tags: set[str], *, ready_timeout: float = 10.0):
+def isolated_probe(config: dict, inbound_tags: set[str], *, ready_timeout: float = 10.0,
+                   check_route: Callable[[dict], None] | None = None):
     """Запустить временный Xray, не записывая и не перезапуская установленный.
 
-    Все файлы, включая access/error log, закрыты каталогом 0700. Готовность
-    проверяется только после запуска принадлежащего нам процесса; занятый порт
-    отвергается заранее. Рабочие outbound, balancer, DNS и порядок правил копируются.
+    Каталог принадлежит менеджеру. Служба может читать конфиг и писать в
+    подготовленные журналы. После запуска проверяем принадлежность сокета
+    дочернему процессу. Рабочие outbound, balancer, DNS и порядок правил копируются.
     """
     from xray_vps_manager.xray import socks
     with process.cancellation_signals():
@@ -422,42 +423,48 @@ def isolated_probe(config: dict, inbound_tags: set[str], *, ready_timeout: float
             candidate = root / 'config.json'
             candidate.write_text(json.dumps(probe, indent=2, ensure_ascii=False) + '\n')
             try:
-                fs.set_owner_mode(root, uid=identity.uid, gid=identity.gid, mode=0o700)
-                fs.set_owner_mode(candidate, uid=identity.uid, gid=identity.gid, mode=0o600)
-                for name in ('access.log', 'access.log.error', 'process.log'):
+                owner = os.geteuid()
+                fs.set_owner_mode(candidate, uid=owner, gid=identity.gid, mode=0o640)
+                for name in ('access.log', 'access.log.error'):
                     log = root / name
-                    log.touch(mode=0o600)
-                    fs.set_owner_mode(log, uid=identity.uid, gid=identity.gid, mode=0o600)
+                    log.touch(mode=0o600, exist_ok=False)
+                    fs.set_owner_mode(log, uid=owner, gid=identity.gid, mode=0o620)
+                process_log = root / 'process.log'
+                with process.defer_cancellation():
+                    output = resources.enter_context(process_log.open('xb'))
+                fs.set_owner_mode(process_log, uid=owner, gid=os.getegid(), mode=0o600)
+                fs.set_owner_mode(root, uid=owner, gid=identity.gid, mode=0o710)
             except OSError as error:
                 raise ApplyConfigError('Cannot prepare private Xray probe files for service user', stage='start',
                                        detail=str(error)) from error
             env = {**os.environ, 'XRAY_LOCATION_ASSET': str(paths.paths().asset_dir)}
             try:
-                with (root / 'process.log').open('wb') as output:
-                    with process.background(command, output=output, env=env) as child:
-                        deadline = time.monotonic() + ready_timeout
-                        pending = {item['port'] for item in inbounds}
-                        while pending:
+                if check_route is not None:
+                    check_route(probe)
+                with process.background(command, output=output, env=env) as child:
+                    deadline = time.monotonic() + ready_timeout
+                    pending = {item['port'] for item in inbounds}
+                    while pending:
+                        returncode = child.poll()
+                        if returncode is not None:
+                            raise ApplyConfigError('Temporary Xray did not start', stage='verify',
+                                                   detail=f'Xray exit code: {returncode}')
+                        pending = {port for port in pending if not (
+                            process.tcp_listener_owned_by(child.pid, socks.SOCKS_HOST, port)
+                            and process.tcp_endpoint_open(socks.SOCKS_HOST, port)
+                        )}
+                        if not pending:
                             returncode = child.poll()
                             if returncode is not None:
-                                raise ApplyConfigError('Temporary Xray did not start', stage='verify',
+                                raise ApplyConfigError('Temporary Xray exited during startup', stage='verify',
                                                        detail=f'Xray exit code: {returncode}')
-                            pending = {port for port in pending if not (
-                                process.tcp_listener_owned_by(child.pid, socks.SOCKS_HOST, port)
-                                and process.tcp_endpoint_open(socks.SOCKS_HOST, port)
-                            )}
-                            if not pending:
-                                returncode = child.poll()
-                                if returncode is not None:
-                                    raise ApplyConfigError('Temporary Xray exited during startup', stage='verify',
-                                                           detail=f'Xray exit code: {returncode}')
-                                break
-                            if time.monotonic() >= deadline:
-                                raise ApplyConfigError('Temporary SOCKS inbound did not become ready.', stage='verify',
-                                                       detail=f'SOCKS ports {sorted(pending)} not ready after {ready_timeout:g}s; '
-                                                              f'listener ownership by PID {child.pid} was not confirmed')
-                            time.sleep(0.2)
-                        yield access_log
+                            break
+                        if time.monotonic() >= deadline:
+                            raise ApplyConfigError('Temporary SOCKS inbound did not become ready.', stage='verify',
+                                                   detail=f'SOCKS ports {sorted(pending)} not ready after {ready_timeout:g}s; '
+                                                          f'listener ownership by PID {child.pid} was not confirmed')
+                        time.sleep(0.2)
+                    yield access_log
             except ApplyConfigError as error:
                 error.detail = '\n'.join(filter(None, (error.detail, _probe_log_detail(root))))
                 raise

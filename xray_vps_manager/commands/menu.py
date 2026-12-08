@@ -35,7 +35,7 @@ from xray_vps_manager.routing import bypass
 from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
-MENU_UPDATED = "2026-12-06 13:34 UTC"
+MENU_UPDATED = "2026-12-08 09:31 UTC"
 
 
 class RestartMenu(Exception):
