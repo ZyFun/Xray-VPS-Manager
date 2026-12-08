@@ -16,6 +16,7 @@ from tests.support.sandbox import Sandbox
 from xray_vps_manager.core import clock, fs, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, ConfigInvariantError
 from xray_vps_manager.xray import apply as apply_module
+from xray_vps_manager.xray import cascade
 from xray_vps_manager.xray.apply import apply_config
 from xray_vps_manager.xray.invariants import validate
 
@@ -109,6 +110,33 @@ class InvariantTests(unittest.TestCase):
                 if tag == "warp-out":
                     candidate["outbounds"].append({"tag": tag, "protocol": "wireguard"})
             self.rejected(candidate)
+
+    def test_client_routes_require_the_first_global_rule_to_select_a_cascade(self):
+        config = self.routed_config()
+        config["outbounds"].append({"tag": "office", "protocol": "freedom"})
+        client_rule = config["routing"]["rules"][-2]
+        office = {"network": ["tcp", "udp"], "outboundTag": "office", "user": []}
+        config["routing"]["rules"].append(office)
+        validate(config)
+        config["routing"]["rules"].remove(office)
+        config["routing"]["rules"].insert(-1, office)
+        self.rejected(config)
+        config["routing"]["rules"].remove(client_rule)
+        self.rejected(config)
+
+    def test_empty_user_does_not_remove_other_routing_conditions(self):
+        rule = {"type": "field", "network": "udp,tcp", "outboundTag": "direct", "user": []}
+        self.assertTrue(cascade.is_xray_catchall_rule(rule))
+        self.assertTrue(cascade.is_xray_catchall_rule({**rule, "user": None, "domain": [], "attrs": {}}))
+        for key, value in (
+            ("user", "alice"), ("user", ["alice"]), ("user", ""), ("user", [""]),
+            ("domain", ["example.com"]), ("domains", ["example.com"]), ("sourceIP", ["192.0.2.1"]),
+            ("port", 0), ("sourcePort", "1000-2000"), ("localIP", ["127.0.0.1"]), ("localPort", 443),
+            ("vlessRoute", 1), ("attrs", {"path": "internal"}), ("inboundTag", ["api"]),
+            ("process", ["curl"]), ("localOS", ["linux"]), ("unknownFilter", []),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(cascade.is_xray_catchall_rule({**rule, key: value}))
 
     def test_protection_rules_precede_warning_when_present(self):
         for field, value in (("protocol", "bittorrent"), ("ip", "geoip:private")):

@@ -26,7 +26,7 @@ def outbound_address(outbound):
 
 
 def cascade_rows(config):
-    active = cascade_config.active_cascade_tag(config)
+    active = cascade_config.effective_cascade_tag(config)
     rows = []
     for index, (outbound, country) in enumerate(cascade.cascade_entries(config), start=1):
         tag = outbound.get("tag", "")
@@ -166,9 +166,12 @@ def cmd_add(args):
 def cmd_use(args):
     config = cascade.load_config()
     tag = cascade.tag_for_input(args[0]) if args else choose_cascade_tag(config, "Active cascade")
-    backup = cascade.use(tag, warn=report_error)
-    print(f"Active cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
-    print(f"Backup: {backup}")
+    result = cascade.use(tag, warn=report_error)
+    if result.route == tag:
+        print(f"Active cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")
+    else:
+        print(f"Cascade rule configured for {tag}. Current catch-all route: {result.route}")
+    print(f"Backup: {result.backup}")
 
 
 def cmd_country(args, choose=False):

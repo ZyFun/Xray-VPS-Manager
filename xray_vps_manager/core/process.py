@@ -54,7 +54,8 @@ class UnexpectedProcessError(AssertionError):
 
 
 class _SignalCancellation:
-    def __init__(self):
+    def __init__(self, signals):
+        self.signals = signals
         self.depth = 0
         self.pending = None
         self.delivered = False
@@ -70,7 +71,7 @@ class _SignalCancellation:
             return
         self.delivered = True
         # Повторный сигнал не должен прервать остановку группы и уборку файлов.
-        for sig in _CANCELLATION_SIGNALS:
+        for sig in self.signals:
             signal.signal(sig, signal.SIG_IGN)
         error = Cancelled(f"Операция прервана сигналом {signal.Signals(self.pending).name}")
         error.exit_code = 128 + self.pending
@@ -78,7 +79,7 @@ class _SignalCancellation:
 
 
 @contextmanager
-def cancellation_signals():
+def cancellation_signals(*, signals: tuple[signal.Signals, ...] = _CANCELLATION_SIGNALS):
     """На время пробы превратить INT/TERM/HUP в отмену с выполнением finally.
 
     Обработчики восстанавливаются; вложенный контекст использует владельца.
@@ -89,8 +90,8 @@ def cancellation_signals():
         return
     if threading.current_thread() is not threading.main_thread():
         raise StateError("Диагностическую пробу нужно запускать в главном потоке.")
-    scope = _SignalCancellation()
-    previous = {sig: signal.getsignal(sig) for sig in _CANCELLATION_SIGNALS}
+    scope = _SignalCancellation(signals)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
     token = _cancellation.set(scope)
     try:
         for sig in previous:

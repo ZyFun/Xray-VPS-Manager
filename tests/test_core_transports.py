@@ -1,8 +1,8 @@
 """R1.3: канонические процессы, systemd, HTTP и вложенные песочницы."""
 from contextlib import redirect_stdout, redirect_stderr
+from hashlib import sha256
 import io
 import subprocess
-import tempfile
 import unittest
 from unittest import mock
 from urllib.error import URLError
@@ -195,46 +195,40 @@ class SystemdTests(unittest.TestCase):
 
 
 class HTTPTests(unittest.TestCase):
-    def test_wgcf_failed_download_removes_the_temporary_file(self):
+    def test_wgcf_failed_download_keeps_the_previous_file(self):
         with Sandbox() as box:
-            url = 'https://example.invalid/wgcf-linux-amd64'
-            box.http.script({
-                warp.GITHUB_API_LATEST: box.http.json({'assets': [
-                    {'name': 'wgcf_linux_amd64', 'browser_download_url': url},
-                ]}),
-                url: URLError('offline'),
-            })
-            tmp_dir = box.root / 'download'
-            tmp_dir.mkdir()
-            with mock.patch('platform.machine', return_value='x86_64'), \
-                    mock.patch.object(tempfile, 'tempdir', str(tmp_dir)):
+            url = 'https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64'
+            box.http.script({url: URLError('offline')})
+            binary = box.paths.wgcf_bin
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_bytes(b'previous')
+            binary.chmod(0o600)
+            with mock.patch('platform.machine', return_value='x86_64'):
                 with self.assertRaisesRegex(URLError, 'offline'):
                     warp.install_wgcf(progress=lambda _message: None)
-            self.assertEqual(list(tmp_dir.iterdir()), [])
-            self.assertFalse(box.paths.wgcf_bin.exists())
+            self.assertEqual(list(binary.parent.glob('.wgcf.*')), [])
+            self.assertEqual(binary.read_bytes(), b'previous')
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o600)
 
-    def install_wgcf_in(self, box, payload):
-        url = 'https://example.invalid/wgcf-linux-amd64'
-        binary = box.root / 'usr/local/bin/wgcf'
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        box.http.script({
-            warp.GITHUB_API_LATEST: box.http.json({'assets': [{
-                'name': 'wgcf_2.2.22_linux_amd64', 'browser_download_url': url}]}),
-            url: payload,
-        })
-        with mock.patch('platform.machine', return_value='x86_64'), \
-                mock.patch.object(tempfile, 'tempdir', str(box.root)), \
+    def install_wgcf_in(self, box, payload, *, machine='x86_64', arch='amd64'):
+        url = f'https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_{arch}'
+        binary = box.paths.wgcf_bin
+        box.http.script({url: payload})
+        with mock.patch('platform.machine', return_value=machine), \
+                mock.patch.dict(warp.WGCF_ASSETS, {arch: (len(payload), sha256(payload).hexdigest())}), \
                 redirect_stdout(io.StringIO()):
             warp.install_wgcf(progress=print)
         self.assertEqual(binary.read_bytes(), payload)
         self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
-        self.assertEqual(box.http.calls[-2:], [
-            (warp.GITHUB_API_LATEST, {'User-agent': 'xray-vps-manager'}, 30),
-            (url, {'User-agent': 'xray-vps-manager'}, 120),
-        ])
+        self.assertEqual(box.http.calls, [(url, {'User-agent': 'xray-vps-manager'}, 120)])
         return binary
 
-    def test_wgcf_json_and_binary_download_use_current_nested_sandbox(self):
+    def test_wgcf_verifies_and_installs_each_pinned_linux_asset(self):
+        for machine, arch in (('x86_64', 'amd64'), ('aarch64', 'arm64'), ('armv7l', 'armv7')):
+            with self.subTest(machine=machine), Sandbox() as box:
+                self.install_wgcf_in(box, f'{arch} fixture'.encode(), machine=machine, arch=arch)
+
+    def test_wgcf_download_uses_current_nested_sandbox(self):
         with Sandbox() as outer:
             with Sandbox() as inner:
                 self.install_wgcf_in(inner, b'inner wgcf binary')
@@ -246,11 +240,36 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(outer.http.calls, calls)
             self.assertEqual(binary.read_bytes(), b'outer wgcf binary')
 
+    def test_wgcf_failed_candidate_preparation_leaves_previous_file(self):
+        with Sandbox() as box:
+            binary = box.paths.wgcf_bin
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_bytes(b'previous')
+            binary.chmod(0o600)
+            version = 'https://github.com/ViRb3/wgcf/releases/download/v2.3.1'
+            payload = b'armv7 fixture'
+            box.http.script({f'{version}/wgcf_2.3.1_linux_armv7': payload})
+
+            def fail_preparation(candidate):
+                self.assertEqual(candidate.parent.parent, binary.parent)
+                self.assertEqual(candidate.read_bytes(), payload)
+                self.assertEqual(binary.read_bytes(), b'previous')
+                raise OSError('cannot set owner')
+
+            with mock.patch('platform.machine', return_value='armv7l'), \
+                    mock.patch.dict(warp.WGCF_ASSETS, {'armv7': (len(payload), sha256(payload).hexdigest())}), \
+                    mock.patch('xray_vps_manager.core.fs.set_root_executable', side_effect=fail_preparation):
+                with self.assertRaisesRegex(OSError, 'cannot set owner'):
+                    warp.install_wgcf(progress=lambda _message: None)
+            self.assertEqual(list(binary.parent.glob('.wgcf.*')), [])
+            self.assertEqual(binary.read_bytes(), b'previous')
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o600)
+
     def test_nested_sandbox_http_restores_outer_after_error(self):
         url = 'https://example.invalid/release'
         with Sandbox() as outer:
             outer.http.script({url: outer.http.json({'name': 'outer'})})
-            for helper in (manager_update.http_json, update.http_json, warp.http_json):
+            for helper in (manager_update.http_json, update.http_json):
                 self.assertEqual(helper(url), {'name': 'outer'})
                 with self.assertRaisesRegex(ValueError, 'inner'):
                     with Sandbox() as inner:
@@ -258,7 +277,7 @@ class HTTPTests(unittest.TestCase):
                         self.assertEqual(helper(url), {'name': 'inner'})
                         raise ValueError('inner')
                 self.assertEqual(helper(url), {'name': 'outer'})
-            self.assertEqual(len(outer.http.calls), 6)
+            self.assertEqual(len(outer.http.calls), 4)
 
     def test_unknown_http_is_detected_even_if_caller_swallows_it(self):
         with self.assertRaisesRegex(AssertionError, 'Незапланированные'):

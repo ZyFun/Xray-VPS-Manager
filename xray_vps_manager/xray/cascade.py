@@ -65,27 +65,60 @@ def referenced_outbound_tags(config: dict) -> set[str]:
         tags.add((outbound.get("proxySettings") or {}).get("tag"))
         sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
         tags.add(sockopt.get("dialerProxy"))
-    return {tag for tag in tags if isinstance(tag, str)}
+    return {tag for tag in tags if isinstance(tag, str) and tag}
 
 
-def is_catchall_rule(rule: dict[str, Any], tag: str | None = None) -> bool:
-    if rule.get("type") != "field":
+_RULE_METADATA = {"type", "network", "outboundTag", "balancerTag", "ruleTag", "webhook"}
+_LIST_FILTERS = {"user", "domain", "domains", "ip", "source", "sourceIP", "localIP", "inboundTag",
+                 "protocol", "process", "localOS"}
+_PORT_FILTERS = {"port", "localPort", "sourcePort", "vlessRoute"}
+
+
+def is_xray_catchall_rule(rule: dict[str, Any], tag: str | None = None) -> bool:
+    if rule.get("type", "field") != "field":
         return False
     if tag and rule.get("outboundTag") != tag:
         return False
-    if rule.get("network") != "tcp,udp":
+    networks = rule.get("network")
+    if isinstance(networks, str):
+        networks = networks.split(",")
+    if not isinstance(networks, list) or not all(isinstance(network, str) for network in networks):
         return False
-    for key in ("domain", "ip", "protocol", "inboundTag", "port", "source", "sourcePort", "attrs"):
-        if key in rule:
-            return False
-    return True
+    # Xray не убирает пробелы и делит по запятым только строку, а не элементы списка.
+    if {network.lower() for network in networks} != {"tcp", "udp"}:
+        return False
+    # Xray создаёт фильтры списков и attrs только при наличии элементов. Даже пустая
+    # строка в user — элемент списка. Порт создаёт условие при любом значении, кроме null.
+    for key in rule.keys() - _RULE_METADATA:
+        value = rule[key]
+        if key in _LIST_FILTERS and (value is None or value == []):
+            continue
+        if key == "attrs" and (value is None or value == {}):
+            continue
+        if key in _PORT_FILTERS and value is None:
+            continue
+        return False
+    return bool(rule.get("outboundTag") or rule.get("balancerTag"))
 
 
-def current_catchall_tag(config: dict[str, Any]) -> str:
-    for rule in reversed(routing_rules(config)):
-        if is_catchall_rule(rule):
-            return str(rule.get("outboundTag") or "")
-    return ""
+is_catchall_rule = is_xray_catchall_rule
+
+
+def effective_catchall_rule(config: dict[str, Any]) -> dict[str, Any] | None:
+    rules = config.get("routing", {}).get("rules", [])
+    return next((rule for rule in rules if is_xray_catchall_rule(rule)), None)
+
+
+def effective_catchall_tag(config: dict[str, Any]) -> str:
+    return str((effective_catchall_rule(config) or {}).get("outboundTag") or "")
+
+
+current_catchall_tag = effective_catchall_tag
+
+
+def effective_balancer_tag(config: dict[str, Any]) -> str:
+    rule = effective_catchall_rule(config)
+    return str(rule.get("balancerTag") or "") if rule and not rule.get("outboundTag") else ""
 
 
 def cascade_outbounds(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -112,11 +145,15 @@ def first_cascade_tag(config: dict[str, Any]) -> str:
     return tags[0] if tags else ""
 
 
-def active_cascade_tag(config: dict[str, Any]) -> str:
-    tag = current_catchall_tag(config)
+def effective_cascade_tag(config: dict[str, Any]) -> str:
+    """Каскад из первого глобального правила Xray."""
+    tag = effective_catchall_tag(config)
     if is_cascade_tag(tag) and cascade_outbound(config, tag):
         return tag
     return ""
+
+
+active_cascade_tag = effective_cascade_tag
 
 
 def selected_cascade_tag(config: dict[str, Any]) -> str:
@@ -154,6 +191,13 @@ def default_route_label(config: dict[str, Any]) -> str:
     return f"default {outbound.get('tag') or DIRECT_TAG}"
 
 
+def effective_route_label(config: dict[str, Any]) -> str:
+    rule = effective_catchall_rule(config)
+    if rule is None:
+        return default_route_label(config)
+    return rule.get("outboundTag") or f"balancer {rule['balancerTag']}"
+
+
 def ensure_blocked_outbound(config: dict[str, Any]) -> dict[str, Any]:
     outbounds = config.setdefault("outbounds", [])
     for outbound in outbounds:
@@ -174,13 +218,13 @@ def is_managed_catchall_tag(tag: str | None) -> bool:
     return str(tag or "") in MANAGED_CATCHALL_FIXED_TAGS or is_cascade_tag(tag)
 
 
+def is_managed_catchall_rule(rule: dict[str, Any]) -> bool:
+    return is_managed_catchall_tag(rule.get("outboundTag")) and is_xray_catchall_rule(rule)
+
+
 def remove_managed_catchall_routes(config: dict[str, Any]) -> bool:
     rules = routing_rules(config)
-    kept = [
-        rule
-        for rule in rules
-        if not (is_managed_catchall_tag(rule.get("outboundTag")) and is_catchall_rule(rule))
-    ]
+    kept = [rule for rule in rules if not is_managed_catchall_rule(rule)]
     config["routing"]["rules"] = kept
     return len(kept) != len(rules)
 
@@ -198,8 +242,21 @@ def append_catchall_route(config: dict[str, Any], tag: str) -> None:
 def activate_cascade_route(config: dict[str, Any], tag: str) -> None:
     if not cascade_outbound(config, tag):
         raise ValueError(f"Cascade outbound is not configured: {tag}")
-    remove_managed_catchall_routes(config)
+    replace_managed_catchall_route(config, tag).update(type="field", network="tcp,udp")
+
+
+def replace_managed_catchall_route(config: dict[str, Any], tag: str) -> dict[str, Any]:
+    rules = routing_rules(config)
+    for index, rule in enumerate(rules):
+        if is_managed_catchall_rule(rule):
+            replacement = {**rule, "outboundTag": tag}
+            config["routing"]["rules"] = [
+                *rules[:index], replacement,
+                *(other for other in rules[index + 1:] if not is_managed_catchall_rule(other)),
+            ]
+            return replacement
     append_catchall_route(config, tag)
+    return rules[-1]
 
 
 def move_cascade_to_front(config: dict[str, Any], tag: str) -> None:

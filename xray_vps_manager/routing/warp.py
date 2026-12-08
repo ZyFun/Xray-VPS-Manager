@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from hashlib import sha256
 from itertools import islice
 import json
 import locale
@@ -12,21 +13,29 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import socket
 from subprocess import CalledProcessError, TimeoutExpired
-from tempfile import NamedTemporaryFile
+import threading
 import time
 
+from xray_vps_manager.clients import repository
 from xray_vps_manager.clients import routes as client_route_service
 from xray_vps_manager.core import clock, fs, http, process
-from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, ManagerError, NotFoundError, ValidationError
+from xray_vps_manager.core.compensation import compensate
+from xray_vps_manager.core.errors import (
+    ApplyConfigError, Cancelled, ConflictError, ManagerError, NotFoundError, StateError, ValidationError,
+)
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
-from xray_vps_manager.routing.cascade import apply_route_config, load_route_db
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import settings as sqlite_settings
+from xray_vps_manager.routing.cascade import load_route_db, sync_geoip_warning_outbounds
 from xray_vps_manager.routing.route_test import ProbeFailed, add_forced_inbound, curl_probe, probe_config
+from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config, client_routes, config as xray_config
 from xray_vps_manager.xray import warp as warp_config
-from xray_vps_manager.xray.apply import ApplyResult, apply_config
+from xray_vps_manager.xray.apply import ApplyResult, apply_config, restore_config_backup
 from xray_vps_manager.xray.config import ensure_api_rule_first
 from xray_vps_manager.xray.socks import SOCKS_HOST
 from xray_vps_manager.xray.warp import (
@@ -37,13 +46,172 @@ from xray_vps_manager.xray.warp import (
 API_HOST = "api.cloudflareclient.com"
 HOSTS_PIN_COMMENT = "# xray-vps-manager WARP API pin"
 FALLBACK_API_IPS = ("8.47.69.1", "8.6.112.1")
-GITHUB_API_LATEST = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
+WGCF_VERSION = "2.3.1"
+WGCF_RELEASE_URL = f"https://github.com/ViRb3/wgcf/releases/download/v{WGCF_VERSION}/"
+WGCF_ASSETS = {
+    "amd64": (14987424, "4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8"),
+    "arm64": (13959328, "710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301"),
+    "armv7": (14614688, "de57cf6cdc8678cb15ae1cde75dacca39959e30a3a27482a14b9828da2308f03"),
+}
+PREVIOUS_CATCHALL_KEY = "warp.previousCatchall"
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 MANAGER_LOCK_TIMEOUT = 60
 PROFILE_MISSING = "WARP profile is missing. Run: xray-warp create"
 
 Report = Callable[[str], None]
 ConfirmPin = Callable[[Path, str], bool]
+
+
+@dataclass(frozen=True)
+class CatchallHistory:
+    before: str | None
+    after: str | None
+
+
+def _read_previous_catchall(connection) -> str | None:
+    value = sqlite_settings.get_metadata(connection, PREVIOUS_CATCHALL_KEY)
+    if not value:
+        return None
+    # Пустая JSON-строка означает отсутствие правила, а отсутствие ключа — legacy WARP.
+    try:
+        tag = json.loads(value)
+    except ValueError as exc:
+        raise StateError("Invalid saved catch-all for WARP.") from exc
+    if not isinstance(tag, str) or tag == WARP_OUTBOUND_TAG:
+        raise StateError("Invalid saved catch-all for WARP.")
+    return tag
+
+
+def _load_previous_catchall() -> str | None:
+    with database.report_errors(), closing(database.connect(read_only=True)) as connection:
+        return _read_previous_catchall(connection)
+
+
+def _write_previous_catchall(connection, tag: str | None) -> None:
+    if tag is None:
+        sqlite_settings.delete_metadata(connection, PREVIOUS_CATCHALL_KEY)
+    else:
+        sqlite_settings.set_metadata(connection, PREVIOUS_CATCHALL_KEY, json.dumps(tag))
+
+
+def _persist_existing_catchall(connection, record: tuple[str, str]) -> None:
+    # Предыдущая версия могла сохранить эту строку с synchronous=NORMAL. Запись
+    # с тем же значением может не изменить страницу. Обе операции входят в один устойчивый COMMIT.
+    sqlite_settings.set_metadata(connection, PREVIOUS_CATCHALL_KEY, record[0] + " ")
+    sqlite_settings.restore_metadata_record(connection, PREVIOUS_CATCHALL_KEY, record)
+
+
+def _apply_warp_route(
+    config: dict, *, reason: str, db=None, history: CatchallHistory | None = None,
+) -> ApplyResult:
+    """Закрепить прежний маршрут до установки WARP и очистить его после возврата."""
+    ensure_api_rule_first(config)
+    update_clients = db is not None and db != db.original
+    save_history = history is not None and history.after is not None
+    clear_history = history is not None and history.before is not None and history.after is None
+    if not (update_clients or save_history or clear_history):
+        return apply_config(config, reason=reason)
+
+    cancellation = (
+        process.cancellation_signals(signals=(signal.SIGTERM, signal.SIGHUP))
+        if threading.current_thread() is threading.main_thread() else nullcontext()
+    )
+    with cancellation, ExitStack() as resources:
+        applied = None
+        client_undo = None
+        history_before = history_after = None
+        original = None
+        writes_complete = False
+
+        def remember_apply(result: ApplyResult) -> None:
+            nonlocal applied
+            applied = result
+
+        def change_history(connection) -> None:
+            nonlocal history_before, history_after
+            if _read_previous_catchall(connection) != history.before:
+                raise ConflictError("Saved catch-all changed before WARP apply.")
+            history_before = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
+            if save_history and history.before == history.after:
+                _persist_existing_catchall(connection, history_before)
+            else:
+                _write_previous_catchall(connection, history.after)
+            history_after = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
+
+        def prepare_history() -> None:
+            nonlocal original
+            original = paths().config.read_bytes()
+            with database.report_errors(), database.write_session(durable=True) as connection:
+                change_history(connection)
+
+        def restore_history(connection) -> None:
+            current = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
+            if current == history_before:
+                if clear_history:
+                    _persist_existing_catchall(connection, current)
+                return
+            if current != history_after:
+                raise ConflictError("Saved catch-all changed before WARP rollback.")
+            sqlite_settings.restore_metadata_record(connection, PREVIOUS_CATCHALL_KEY, history_before)
+
+        def restore_after_apply() -> None:
+            nonlocal history_before
+            with database.report_errors(), database.write_session(durable=clear_history) as connection:
+                if writes_complete and client_undo is not None:
+                    client_undo.restore(connection)
+                if clear_history:
+                    if not writes_complete:
+                        if _read_previous_catchall(connection) != history.before:
+                            raise ConflictError("Saved catch-all changed before WARP rollback.")
+                        history_before = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
+                    restore_history(connection)
+
+        def rollback_history_and_config() -> None:
+            if applied is not None:
+                if clear_history or writes_complete:
+                    # Без подтверждённой истории нельзя вновь устанавливать конфиг с WARP.
+                    restore_after_apply()
+                restore_config_backup(applied.backup, durable=clear_history or save_history)
+            if save_history and history_after is not None:
+                path = paths().config
+                if path.read_bytes() != original:
+                    raise ConflictError("Original Xray configuration not confirmed; saved catch-all retained.")
+                fs.sync_path(path)
+                fs.sync_path(path.parent)
+                with database.report_errors(), database.write_session(durable=True) as connection:
+                    restore_history(connection)
+
+        try:
+            try:
+                applied = apply_config(config, reason=reason, on_applied=remember_apply,
+                                       before_install=prepare_history if save_history else None,
+                                       durable=save_history or clear_history)
+            except ApplyConfigError as error:
+                # Ошибку собственного применения компенсирует apply_config.
+                applied = None
+                if isinstance(error.__cause__, Cancelled):
+                    error.exit_code = error.__cause__.exit_code
+                raise
+            if not (update_clients or clear_history):
+                return applied
+            with database.report_errors(), database.write_session(durable=clear_history) as connection:
+                if update_clients:
+                    client_undo = repository.write_client_change(connection, db, db.original, undo_resources=resources)
+                if clear_history:
+                    change_history(connection)
+                writes_complete = True
+            return applied
+        except BaseException as error:
+            uncertain = isinstance(error, ApplyConfigError) and error.stage == "rollback"
+            if applied is None and (history_after is None or uncertain):
+                raise
+            if save_history or clear_history:
+                actions = [("Возврат маршрута WARP", rollback_history_and_config)]
+            else:
+                actions = [("Конфигурация Xray", lambda: restore_config_backup(applied.backup))]
+                if writes_complete:
+                    actions.insert(0, ("Клиентские маршруты", restore_after_apply))
+            compensate(error, actions)
 
 
 def ipv4_endpoint_candidates(value: str) -> list[str]:
@@ -92,27 +260,30 @@ def trace_normal_route() -> tuple[bool, str, bool]:
     return False, detail, False
 
 
-def apply_disabled_route(config: dict, db) -> tuple[ApplyResult, tuple[bool, str, bool]]:
+def apply_disabled_route(config: dict, db, history: CatchallHistory) -> tuple[ApplyResult, tuple[bool, str, bool]]:
     """Проверить выключенный маршрут и сохранить его даже при отрицательном trace."""
-    trace_result = (False, "No trace result.", False)
+    probe_started = False
+    try:
+        with probe_config(disabled_probe_config(config), [warp_config.VERIFY_INBOUND_TAG]):
+            probe_started = True
+            trace_result = trace_normal_route()
+    except (ApplyConfigError, ConflictError) as error:
+        if probe_started or error.exit_code != 1 or (
+            isinstance(error, ApplyConfigError) and error.stage not in ("start", "verify")
+        ):
+            raise
+        trace_result = (False, f"Temporary Xray did not start: {error.detail or error}", False)
 
-    def apply(candidate: dict) -> ApplyResult:
-        nonlocal trace_result
-        try:
-            with probe_config(disabled_probe_config(candidate), [warp_config.VERIFY_INBOUND_TAG]):
-                trace_result = trace_normal_route()
-        except (ApplyConfigError, ConflictError) as error:
-            trace_result = (False, f"Temporary Xray did not start: {error.detail or error}", False)
-        return apply_config(candidate, reason="WARP disable")
-
-    return apply_route_config(config, db, apply=apply), trace_result
+    return _apply_warp_route(config, reason="WARP disable", db=db, history=history), trace_result
 
 
 def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict], None], *,
-                         required: bool, progress: Callable[[str], None]) -> tuple[str, ApplyResult]:
+                         required: bool, progress: Callable[[str], None],
+                         history: CatchallHistory | None = None) -> tuple[str, ApplyResult]:
     """Проверить профиль и IPv4 в одном запуске, применить только выбранный endpoint."""
     profile = outbound["settings"]["peers"][0]["endpoint"]
     endpoints = [profile, *ipv4_endpoint_candidates(profile)]
+    previous_balancer = bypass_config.effective_balancer_sources(config)
     remove_endpoint_probe_artifacts(config)
     available = (port for port in endpoint_probe_ports(config) if not process.tcp_port_in_use(port, SOCKS_HOST))
     ports = list(islice(available, len(endpoints)))
@@ -144,13 +315,15 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
                 raise ManagerError(message)
             progress(f"WARN: {message} Keeping profile endpoint in config; do not enable WARP until test passes.")
         configure(outbound_at_endpoint(outbound, selected))
-        ensure_api_rule_first(config)
+        if (required or cascade_config.effective_catchall_tag(config) == WARP_OUTBOUND_TAG
+                or WARP_OUTBOUND_TAG in bypass_config.effective_balancer_sources(config).outbounds):
+            sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer, require_bypass_state=True)
         return config
 
     with probe_config(probe, [item["tag"] for item in probe["inbounds"]
                               if item.get("port") in ports]):
         finalize()
-    applied = apply_config(config, reason="WARP endpoint")
+    applied = _apply_warp_route(config, reason="WARP endpoint", history=history)
     return selected, applied
 
 
@@ -260,9 +433,6 @@ def ensure_cloudflare_api_tls(*, pin_hosts: bool | None, confirm_pin: ConfirmPin
     progress(f"WARN: Could not find a working IPv4 for {API_HOST}. Continuing; wgcf may fail.")
 
 
-http_json = partial(http.http_json, timeout=30)
-
-
 def _machine_arch() -> str:
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
@@ -281,32 +451,14 @@ def install_wgcf(*, progress: Report) -> None:
         return
 
     arch = _machine_arch()
-    progress("Downloading latest wgcf release from GitHub...")
-    release = http_json(GITHUB_API_LATEST)
-    candidates = []
-    for asset in release.get("assets", []):
-        name = str(asset.get("name", "")).lower()
-        url = asset.get("browser_download_url", "")
-        if "linux" in name and arch in name and url:
-            candidates.append((name, url))
-    if not candidates:
-        raise NotFoundError(f"Could not find linux_{arch} wgcf asset in latest release.")
-
-    name, url = min(candidates, key=lambda item: len(item[0]))
-    tmp_path = None
-    try:
-        with NamedTemporaryFile(delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            with http.open_url(url, 120) as response:
-                shutil.copyfileobj(response, tmp)
-        tmp_path.chmod(0o755)
-        shutil.move(str(tmp_path), binary)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-
-    shutil.chown(binary, user="root", group="root")
-    binary.chmod(0o755)
+    name = f"wgcf_{WGCF_VERSION}_linux_{arch}"
+    size, digest = WGCF_ASSETS[arch]
+    progress(f"Downloading wgcf v{WGCF_VERSION} from GitHub...")
+    with http.open_url(f"{WGCF_RELEASE_URL}{name}", 120) as response:
+        payload = response.read(size + 1)
+    if len(payload) != size or sha256(payload).hexdigest() != digest:
+        raise ValidationError(f"wgcf SHA-256 verification failed: {name}")
+    fs.replace_file(binary, payload, prepare=fs.set_root_executable, staging_mode=0o600, unique_staging=True)
     progress(f"Installed wgcf: {binary} ({name})")
 
 
@@ -398,7 +550,7 @@ def status() -> WarpStatus:
     location = paths()
     config = _load_config()
     outbound = next((item for item in config.get("outbounds", []) if item.get("tag") == WARP_OUTBOUND_TAG), None)
-    catchall = cascade_config.current_catchall_tag(config)
+    catchall = cascade_config.effective_catchall_tag(config)
     profile = location.wgcf_profile if location.wgcf_profile.exists() else None
     profile_endpoint = ""
     profile_error = None
@@ -418,7 +570,7 @@ def status() -> WarpStatus:
         config_endpoint=config_endpoint,
         configured=bool(outbound),
         enabled=enabled,
-        route_label=catchall or cascade_config.default_route_label(config),
+        route_label=cascade_config.effective_route_label(config),
         stale_client_rules=client_routes.client_route_rule_count(config) if enabled else 0,
         profile_error=profile_error,
     )
@@ -442,37 +594,51 @@ def enable(*, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = No
         _ensure_warp_profile(force=False, pin_hosts=pin_hosts, confirm_pin=confirm_pin, progress=progress)
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
         config = _load_config()
-        return apply_endpoint_route(
+        current = warp_config.catchall_to_restore(config)
+        history = None if current == WARP_OUTBOUND_TAG else CatchallHistory(_load_previous_catchall(), current)
+        result = apply_endpoint_route(
             config, read_profile_outbound(), lambda outbound: warp_config.enable_warp_route(config, outbound),
-            required=True, progress=progress,
+            required=True, progress=progress, history=history,
         )
+        effective = cascade_config.effective_catchall_tag(config)
+        if effective == WARP_OUTBOUND_TAG:
+            progress("WARP is enabled for Xray outbound traffic.")
+            progress("All managed catch-all tcp/udp traffic now goes through tag: warp-out")
+        else:
+            progress(f"WARP rule configured. Effective catch-all remains {cascade_config.effective_route_label(config)}.")
+        return result
 
 
-def disable_warp_route(config: dict, db) -> bool:
-    changed = warp_config.disable_warp_route(config)
+def disable_warp_route(config: dict, db, previous_catchall: str | None = None, *, remove_outbound=False) -> bool:
+    previous_balancer = bypass_config.effective_balancer_sources(config)
+    changed = warp_config.disable_warp_route(config, previous_catchall)
+    removed = remove_outbound and warp_config.remove_warp_outbound(config)
     if db is not None:
         # При включённом WARP клиентские правила убраны, выбранные каскады остались в БД.
         changed = client_route_service.ensure_all_client_route_config(config, db) or changed
-    return changed
+    warnings_changed = sync_geoip_warning_outbounds(
+        config, previous_balancer=previous_balancer, removed_tag=WARP_OUTBOUND_TAG if removed else None,
+        check_wireguard_source=True, require_bypass_state=True,
+    )
+    return changed or removed or warnings_changed
 
 
-def remove_warp(config: dict, db) -> bool:
-    changed = disable_warp_route(config, db)
-    return warp_config.remove_warp_outbound(config) or changed
+def remove_warp(config: dict, db, previous_catchall: str | None = None) -> bool:
+    return disable_warp_route(config, db, previous_catchall, remove_outbound=True)
 
 
 def disable(*, progress: Report) -> tuple[bool, str, bool]:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
         config = _load_config()
         db = load_route_db()
-        if not disable_warp_route(config, db):
+        previous = _load_previous_catchall()
+        if not disable_warp_route(config, db, previous) and previous is None:
             progress("WARP route is already disabled.")
             return verify_disabled(progress=progress)
-        applied, verification = apply_disabled_route(config, db)
+        applied, verification = apply_disabled_route(config, db, CatchallHistory(previous, None))
         progress("WARP route is disabled.")
-        cascade_tag = cascade_config.active_cascade_tag(config)
-        if cascade_tag:
-            progress(f"Catch-all traffic restored to {cascade_tag}.")
+        if cascade_config.effective_catchall_rule(config) is not None:
+            progress(f"Catch-all traffic restored to {cascade_config.effective_route_label(config)}.")
         else:
             progress("Catch-all traffic restored to default direct outbound.")
         progress(f"Backup: {applied.backup}")
@@ -484,9 +650,10 @@ def remove(*, progress: Report) -> None:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
         config = _load_config()
         db = load_route_db()
-        changed = remove_warp(config, db)
+        previous = _load_previous_catchall()
+        changed = remove_warp(config, db, previous) or previous is not None
         if changed:
-            applied = apply_route_config(config, db)
+            applied = _apply_warp_route(config, reason="WARP remove", db=db, history=CatchallHistory(previous, None))
     if changed:
         progress("WARP outbound removed from Xray config. Local wgcf profile files were kept.")
         progress(f"Backup: {applied.backup}")

@@ -48,11 +48,9 @@ def validate(config: dict) -> None:
     _require("blocked" in outbound_tags, "Отсутствует outbound blocked.")
 
     # 2. Допускается отсутствие catch-all (неявный direct), но не два маршрута.
-    catchalls = [rule for rule in rules if cascade.is_catchall_rule(rule)
-                and (rule.get("outboundTag") in ("direct", "warp-out")
-                     or cascade.is_cascade_tag(rule.get("outboundTag")))]
+    catchalls = [rule for rule in rules if cascade.is_managed_catchall_rule(rule)]
     _require(len(catchalls) <= 1, "Допускается не более одного управляемого catch-all.")
-    catchall_tag = catchalls[0].get("outboundTag", "") if catchalls else ""
+    active_cascade = cascade.effective_cascade_tag(config)
 
     # 3. API — виртуальный outbound Xray; остальные ссылки должны разрешаться.
     api = config.get("api", {})
@@ -76,7 +74,7 @@ def validate(config: dict) -> None:
             _require(isinstance(tag, str) and tag in balancer_tags,
                      "Правило ссылается на неизвестный балансер.")
             if tag.startswith("client-route-"):
-                _require(cascade.is_cascade_tag(catchall_tag),
+                _require(bool(active_cascade),
                          "Клиентские маршруты разрешены только при каскадном catch-all.")
     for balancer in balancers:
         if str(balancer.get("tag", "")).startswith("client-route-"):
@@ -84,7 +82,7 @@ def validate(config: dict) -> None:
             _require(isinstance(selectors, list) and bool(selectors)
                      and all(isinstance(tag, str) and tag in outbound_tags for tag in selectors),
                      "Клиентский балансер должен ссылаться на существующие outbounds.")
-            _require(cascade.is_cascade_tag(catchall_tag),
+            _require(bool(active_cascade),
                      "Клиентский балансер разрешён только при каскадном catch-all.")
 
     # 4. Включённые запреты должны срабатывать раньше GeoIP-предупреждений.

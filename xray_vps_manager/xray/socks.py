@@ -1,7 +1,8 @@
 """Конфигурация локального SOCKS-входа для проб маршрутизации."""
 
 from xray_vps_manager.core.errors import ConflictError
-from xray_vps_manager.xray.cascade import referenced_outbound_tags
+from xray_vps_manager.xray import blocklist
+from xray_vps_manager.xray.cascade import referenced_outbound_tags, rule_values
 
 SOCKS_HOST = "127.0.0.1"
 
@@ -21,6 +22,28 @@ def add_inbound(config: dict, tag: str, port: int, *, udp: bool = True) -> None:
     inbounds = [item for item in config.get("inbounds", []) if item.get("tag") != tag]
     inbounds.append(inbound(tag, port, udp=udp))
     config["inbounds"] = inbounds
+
+
+def remove_inbound_from_rules(config: dict, tag: str) -> bool:
+    rules = config.get("routing", {}).get("rules", [])
+    kept = []
+    for rule in rules:
+        tags = rule_values(rule, "inboundTag")
+        if tag not in tags:
+            kept.append(rule)
+        elif remaining := [item for item in tags if item != tag]:
+            kept.append({**rule, "inboundTag": remaining})
+    if kept == rules:
+        return False
+    rules[:] = kept
+    return True
+
+
+def add_ordinary_inbound(config: dict, tag: str, port: int) -> None:
+    add_inbound(config, tag, port)
+    remove_inbound_from_rules(config, tag)
+    rules = config.setdefault("routing", {}).setdefault("rules", [])
+    blocklist.include_ordinary_probe(rules, tag)
 
 
 def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> dict:

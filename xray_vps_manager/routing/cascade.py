@@ -8,7 +8,7 @@ import time
 
 from xray_vps_manager.clients import repository, routes as client_route_service
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import NotFoundError, StateError, ValidationError
+from xray_vps_manager.core.errors import Cancelled, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -95,25 +95,34 @@ def tag_for_input(value: str) -> str:
         raise ValidationError(str(error)) from None
 
 
-def _enabled_bypass_routes(warn: Report | None):
+def _enabled_bypass_routes(warn: Report | None, *, required: bool):
     try:
         with database.session(database.database_path()) as connection:
             return sqlite_bypass.list_enabled_routes(connection)
+    except Cancelled:
+        raise
     except Exception as error:
+        if required:
+            raise StateError(f"Cannot read enabled GeoIP bypass routes from SQLite: {error}") from error
         if warn is not None:
             warn(f"WARN: bypass route DB sync skipped: {error}")
         return None
 
 
-def _sync_geoip_warning_outbounds(config, warn, source_outbound=None):
-    if bypass_config.warning_tags(config):
-        bypass_config.sync_geoip_warning_outbounds(
-            config, source_outbound=source_outbound, enabled_routes=_enabled_bypass_routes(warn),
-        )
+def sync_geoip_warning_outbounds(config, warn=None, *, previous_balancer=None, removed_tag=None,
+                                 check_wireguard_source=False, require_bypass_state=False) -> bool:
+    if not bypass_config.warning_tags(config):
+        return False
+    routes = _enabled_bypass_routes(warn, required=require_bypass_state) if bypass_config.bypass_outbounds(config) else {}
+    return bypass_config.sync_geoip_warning_outbounds(
+        config, enabled_routes=routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
+        check_wireguard_source=check_wireguard_source,
+    )
 
 
 def configure_cascade(config, outbound, *, warn: Report | None = None):
     tag = outbound["tag"]
+    previous_balancer = bypass_config.effective_balancer_sources(config)
     had_cascades_before = bool(cascade_config.cascade_tags(config))
     cascade_config.ensure_base_outbounds(config)
     previous_index = next(
@@ -138,63 +147,66 @@ def configure_cascade(config, outbound, *, warn: Report | None = None):
     if not had_cascades_before:
         cascade_config.activate_cascade_route(config, tag)
         cascade_config.sync_telegram_cascade_rules(config, tag)
-        _sync_geoip_warning_outbounds(config, warn, outbound)
+        sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
         return True
 
     active_tag = cascade_config.active_cascade_tag(config)
     if active_tag:
         cascade_config.sync_telegram_cascade_rules(config, active_tag)
-    _sync_geoip_warning_outbounds(config, warn)
+    sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
     return False
 
 
 def set_active_cascade(config, tag, *, warn: Report | None = None):
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
+    previous_balancer = bypass_config.effective_balancer_sources(config)
     cascade_config.move_cascade_to_front(config, tag)
     cascade_config.ensure_direct_first(config)
     cascade_config.activate_cascade_route(config, tag)
     cascade_config.sync_telegram_cascade_rules(config, tag)
-    _sync_geoip_warning_outbounds(config, warn, cascade_config.cascade_outbound(config, tag))
+    sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
 
 
 def disable_cascade(config, *, warn: Report | None = None):
+    previous_balancer = bypass_config.effective_balancer_sources(config)
     rules = cascade_config.routing_rules(config)
     config["routing"]["rules"] = [
         rule
         for rule in rules
-        if not (cascade_config.is_cascade_tag(rule.get("outboundTag")) and cascade_config.is_catchall_rule(rule))
+        if not (cascade_config.is_cascade_tag(rule.get("outboundTag")) and cascade_config.is_xray_catchall_rule(rule))
     ]
     client_routes.remove_all_client_route_config(config)
     cascade_config.ensure_base_outbounds(config)
-    _sync_geoip_warning_outbounds(config, warn)
+    sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
 
 
 def remove_cascade(config, tag, *, warn: Report | None = None):
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
-    was_active = cascade_config.active_cascade_tag(config) == tag
+    active_rule = cascade_config.effective_catchall_rule(config)
+    previous_balancer = bypass_config.effective_balancer_sources(config)
     bypass_config.remove_tagged_outbounds(config, tag)
     cascade_config.ensure_direct_first(config)
-    client_routes.remove_unavailable_client_route_config(config)
+    client_routes.remove_unavailable_client_route_config(config, removed_tag=tag)
     replacement = cascade_config.first_cascade_tag(config)
     kept_rules = []
     for rule in cascade_config.routing_rules(config):
         if rule.get("outboundTag") != tag:
             kept_rules.append(rule)
-            continue
-        if replacement and cascade_config.TELEGRAM_SOCKS_TAG in cascade_config.rule_values(rule, "inboundTag"):
-            rule["outboundTag"] = replacement
-            kept_rules.append(rule)
+        elif cascade_config.is_xray_catchall_rule(rule):
+            if rule is active_rule and replacement:
+                kept_rules.append({**rule, "type": "field", "network": "tcp,udp", "outboundTag": replacement})
+        elif replacement and cascade_config.TELEGRAM_SOCKS_TAG in cascade_config.rule_values(rule, "inboundTag"):
+            kept_rules.append({**rule, "outboundTag": replacement})
     config["routing"]["rules"] = kept_rules
-    if was_active and replacement:
-        set_active_cascade(config, replacement, warn=warn)
-    else:
-        _sync_geoip_warning_outbounds(config, warn)
+    if replacement and active_rule and active_rule.get("outboundTag") == tag:
+        cascade_config.sync_telegram_cascade_rules(config, replacement)
+    sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer, removed_tag=tag)
 
 
 def current_route_label(config: dict) -> str:
-    return cascade_config.current_catchall_tag(config) or cascade_config.default_route_label(config)
+    return cascade_config.effective_route_label(config)
 
 
 def cascade_entries(config: dict) -> list[tuple[dict, str]]:
@@ -233,7 +245,7 @@ def add(name: str, country: str, uri: str, *, warn: Report) -> CascadeAdded:
     )
 
 
-def use(tag: str, *, warn: Report) -> Path | None:
+def use(tag: str, *, warn: Report) -> CascadeChange:
     with manager_lock(purpose="use"):
         config = load_config()
         db = load_route_db()
@@ -246,7 +258,7 @@ def use(tag: str, *, warn: Report) -> Path | None:
         if db is not None:
             client_route_service.ensure_all_client_route_config(config, db)
         applied = apply_route_config(config, db)
-    return applied.backup
+    return CascadeChange(applied.backup, current_route_label(config))
 
 
 def set_country(name: str, value: str) -> tuple[str, str]:
@@ -281,8 +293,8 @@ def remove(tag: str, *, warn: Report) -> CascadeChange:
             repository.db_cascade_routes(db).pop(tag, None)
             for entry in repository.db_clients(db).values():
                 if isinstance(entry, dict) and entry.get("selectedCascadeTag") == tag:
-                    entry["selectedCascadeTag"] = cascade_config.active_cascade_tag(config)
-            client_route_service.assign_default_client_routes(config, db)
+                    entry["selectedCascadeTag"] = cascade_config.effective_cascade_tag(config)
+            client_route_service.ensure_all_client_route_config(config, db, after_cascade_removal=True)
         applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)))
     return CascadeChange(applied.backup, current_route_label(config))
 

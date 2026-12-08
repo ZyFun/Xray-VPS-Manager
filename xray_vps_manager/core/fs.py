@@ -134,6 +134,15 @@ def replace_directory(source: Path, destination: Path, prepare: Optional[Callabl
         _remove_tree(old_dir)
 
 
+def sync_path(path: Path) -> None:
+    """Дождаться записи данных файла или изменений имён в каталоге."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def replace_file(
     destination: Path, data: bytes, prepare: Optional[Callable[[Path], None]] = None, *, staging_mode: int = 0o666,
     unique_staging: bool = False,

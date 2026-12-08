@@ -77,7 +77,7 @@ def print_payment_summary():
 
 def print_route_options(config, db):
     rows = []
-    active = cascade_config.active_cascade_tag(config)
+    active = cascade_config.effective_cascade_tag(config)
     for item in client_route_service.route_options(db, config):
         tag = item["tag"]
         rows.append(

@@ -59,8 +59,6 @@ def cmd_create(force=False, pin_hosts=None):
 
 def cmd_enable(pin_hosts=None):
     endpoint, applied = warp.enable(pin_hosts=pin_hosts, confirm_pin=_interactive_pin(), progress=print)
-    print("WARP is enabled for Xray outbound traffic.")
-    print("All managed catch-all tcp/udp traffic now goes through tag: warp-out")
     print(f"WARP endpoint: {endpoint}")
     print(f"Backup: {applied.backup}")
 
