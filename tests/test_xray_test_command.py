@@ -79,6 +79,16 @@ class XrayTestCommandTests(unittest.TestCase):
         bypass_config.apply_bypass_route(config, "bypass-ru", "RU")
         return config
 
+    def test_bypass_diagnostics_accept_flat_vless_peer(self):
+        config = self.bypass_config()
+        for item in config["outbounds"]:
+            if item.get("protocol") == "vless":
+                peer, = item["settings"]["vnext"]
+                item["settings"] = {"address": peer["address"], "port": peer["port"], **peer["users"][0]}
+        result = SimpleNamespace(context={"config": config})
+        with mock.patch.object(test_command, "sqlite_connection", return_value=self.bypass_db()):
+            self.assertEqual(test_command.check_bypass_config(result), "GeoIP bypass config OK: active regions=RU")
+
     def bypass_db(self) -> sqlite3.Connection:
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row

@@ -142,7 +142,7 @@ def run_backfill(
                 end=end,
                 scan_stats=file_stats,
             ):
-                activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes)
+                activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes, record_tag=False)
                 stats["matched"] += 1
                 stats["clients"][event.get("client") or ""] = stats["clients"].get(event.get("client") or "", 0) + 1
                 for risk in event.get("risks", []):

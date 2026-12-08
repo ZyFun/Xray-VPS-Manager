@@ -62,6 +62,8 @@ class ExternalCommandError(ManagerError):
 class ApplyConfigError(ManagerError):
     """config.json could not be applied (section 3.2)."""
 
+    installation_not_started = False
+
     def __init__(
         self,
         message: str,

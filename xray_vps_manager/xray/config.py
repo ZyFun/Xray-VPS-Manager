@@ -85,6 +85,32 @@ def effective_slice_values(
     return slots[:size]
 
 
+def _dns_server_tag(server: object, previous: str | None) -> str | None:
+    if server is None:
+        return None
+    if isinstance(server, str):
+        # Адрес в краткой форме обновляет только Address прежнего NameServerConfig.
+        return previous or ""
+    if isinstance(server, dict):
+        # Полная форма присваивает Tag из заново декодированной структуры.
+        return json_string_field(server, "tag")
+    raise ValidationError("Expected an address or an object in DNS servers.")
+
+
+def dns_source_tags(config: dict, *, include_default: bool = False) -> set[str]:
+    sections = tuple(effective_struct_sections(config, "dns"))
+    default_tag = ""
+    for section in sections:
+        default_tag = json_string_field(section, "tag", default_tag)
+    tags = effective_slice_values(sections, "servers", None, _dns_server_tag)
+    if None in tags:
+        raise ValidationError("Cannot determine the route of a null DNS server.")
+    sources = {tag or default_tag for tag in tags}
+    if include_default and default_tag:
+        sources.add(default_tag)
+    return sources
+
+
 def _balancer_selector(value: object) -> list[str]:
     if value is None or isinstance(value, str):
         return list(json_string_list(value))
@@ -162,6 +188,17 @@ def routing_rule_list(config: dict) -> list[dict]:
     return section[key]
 
 
+def is_api_rule(rule: object, tag: str) -> bool:
+    """Определить фактический вход и выход правила API с учётом порядка полей."""
+    # Предикат разбирает правила с помощью низкоуровневых полей этого модуля.
+    from xray_vps_manager.xray.cascade import is_xray_catchall_rule
+
+    return (
+        json_string_list(json_field(rule, "inboundTag")) == (tag,)
+        and is_xray_catchall_rule(rule, tag, inbound_tag=tag)
+    )
+
+
 def ensure_api_rule_first(config: dict) -> bool:
     """Подготовить постоянный кандидат из старого конфига с Telegram перед api.
 
@@ -170,15 +207,14 @@ def ensure_api_rule_first(config: dict) -> bool:
     Временные диагностические пробы эту подготовку не выполняют.
     """
     api = config.get("api")
-    routing = config.get("routing")
-    if not isinstance(api, dict) or not isinstance(routing, dict):
+    if not isinstance(api, dict):
         return False
     tag = api.get("tag")
-    rules = routing.get("rules")
+    rules = effective_routing_field(config, "rules")
     if not isinstance(tag, str) or not tag or not isinstance(rules, list):
         return False
     for index, rule in enumerate(rules):
-        if isinstance(rule, dict) and rule.get("inboundTag") == [tag] and rule.get("outboundTag") == tag:
+        if is_api_rule(rule, tag):
             if index:
                 rules.insert(0, rules.pop(index))
                 return True
@@ -265,10 +301,44 @@ NON_NEGATIVE_RANGE_RE = re.compile(r"^(0|[1-9][0-9]*)(?:-(0|[1-9][0-9]*))?$")
 INTEGER_RE = re.compile(r"^-?(0|[1-9][0-9]*)$")
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
+class _ObjectPairs(list):
+    """Отличает исходные пары объекта от элементов JSON-массива."""
+
+
+def parse_config(data: bytes | str) -> dict[str, Any]:
+    """Прочитать config.json, сохранив порядок полей и проверив точные повторы до свёртки."""
+    def decode(node, location: str):
+        if isinstance(node, _ObjectPairs):
+            obj = {}
+            for key, value in node:
+                if key in obj:
+                    raise ValidationError(f"Повтор поля {json.dumps(key, ensure_ascii=True)} в {location or '$'}. "
+                                          "Оставьте одно однозначное определение поля.")
+                if key.isidentifier():
+                    child = f"{location}.{key}" if location else key
+                else:
+                    child = f"{location}[{json.dumps(key, ensure_ascii=True)}]"
+                obj[key] = decode(value, child)
+            return obj
+        if isinstance(node, list):
+            return [decode(value, f"{location}[{index}]") for index, value in enumerate(node)]
+        return node
+
+    root = json.loads(data, object_pairs_hook=_ObjectPairs)
+    if not isinstance(root, _ObjectPairs):
+        raise ValidationError("Конфигурация Xray должна быть объектом JSON.")
+    return decode(root, "")
+
+
+def read_config_snapshot(path: Path) -> tuple[bytes, dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"Config not found: {path}")
-    return json.loads(path.read_text())
+    original = path.read_bytes()
+    return original, parse_config(original)
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
+    return read_config_snapshot(path)[1]
 
 
 def save_config(config: dict[str, Any], path: Path = CONFIG_PATH) -> Path:

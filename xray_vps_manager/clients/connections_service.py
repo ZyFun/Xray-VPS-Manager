@@ -264,7 +264,7 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                 if caddy_package is not None:
                     actions.extend(caddy_package.rollback_actions())
                 if applied is not None and applied.backup is not None:
-                    actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied.backup)))
+                    actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied)))
                 actions.append(("Данные подключений SQLite", lambda: settle_db(restore=True)))
                 compensate(error, actions)
 
@@ -449,7 +449,7 @@ def update_transport(identifier, transport, **options):
                 raise
             actions = []
             if not isinstance(error, ApplyConfigError) and applied is not None and applied.backup is not None:
-                actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied.backup)))
+                actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied)))
             actions.append(("Данные подключений SQLite", restore_transport))
             compensate(error, actions)
 
@@ -560,7 +560,7 @@ def _update_reality(purpose: str, tag: str, *, port: int | None = None, sni: str
                 raise
             actions = []
             if not isinstance(error, ApplyConfigError) and applied is not None and applied.backup is not None:
-                actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied.backup)))
+                actions.append(("Конфигурация Xray", lambda: xray_apply.restore_config_backup(applied)))
             actions.append(("Данные подключения SQLite", restore_connection))
             compensate(error, actions)
 

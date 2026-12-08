@@ -248,6 +248,8 @@ def _alert_dedupe_key(event: dict[str, Any], risk: str) -> str:
             str(risk),
         ]
     )
+    if risk.startswith("xray-geoip:") and "bypassTag" in event:
+        payload += "|bypass:" + str(event["bypassTag"])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -265,6 +267,8 @@ def add_alert_event(
     normalized_severity = severity if severity in {"info", "warning", "critical"} else _risk_severity(risk)
     count = _event_count(event)
     extra_json = dict(extra or {})
+    if risk.startswith("xray-geoip:") and "bypassTag" in event:
+        extra_json["bypassTag"] = event["bypassTag"]
     if event.get("event_count") is not None:
         extra_json["eventCount"] = count
     with database.transaction(connection):
@@ -1018,13 +1022,37 @@ def iter_events(
         yield _event_from_row(connection, row)
 
 
+def iter_bypass_alerts(connection: sqlite3.Connection, start: str, end: str,
+                      region_for_warning: Callable[[str], str]) -> Iterable[dict[str, Any]]:
+    """Вернуть оповещения с сохранённым выходом или привязкой к отмеченной подробной записи."""
+    connection.create_function("bypass_warning_region", 1, region_for_warning, deterministic=True)
+    rows = connection.execute(
+        """
+        SELECT alert.*, saved.risk AS linked_risk, detail.event_time AS linked_time
+        FROM activity_alert_events AS alert
+        LEFT JOIN activity_events AS detail ON detail.id = alert.raw_ref_event_id
+        LEFT JOIN activity_event_risks AS saved
+            ON saved.event_id = detail.id AND saved.risk = 'xray-bypass:' || bypass_warning_region(alert.outbound)
+        WHERE alert.event_time >= ? AND alert.event_time < ? AND alert.risk GLOB 'xray-geoip:*'
+          AND (saved.risk IS NOT NULL OR
+               CASE WHEN json_valid(alert.extra_json) THEN json_extract(alert.extra_json, '$.bypassTag') END != '')
+        """, (start, end),
+    )
+    for row in rows:
+        event = _alert_from_row(row)
+        if "bypassTag" not in event and row["linked_risk"]:
+            # Ссылка одного почасового агрегата удостоверяет лишь одно обращение.
+            event["risks"].append(row["linked_risk"])
+            event["event_count"] = 1
+            event["last_seen_at"] = event["time"] = row["linked_time"]
+        yield event
+
+
 def iter_bypass_events(
     connection: sqlite3.Connection,
     *,
     start: str,
     end: str,
-    active_regions: set[str],
-    excluded_outbounds: set[str],
     warning_prefix: str,
     risk_prefix: str,
     region_for_warning: Callable[[str], str],
@@ -1041,13 +1069,12 @@ def iter_bypass_events(
               AND event_time < :end
               AND client_name != ''
               AND outbound GLOB :warning_tags
-              AND outbound NOT IN (SELECT value FROM json_each(:excluded_outbounds))
         )
         SELECT warnings.*, json_group_array(saved.risk) FILTER (WHERE saved.risk IS NOT NULL) AS bypass_risks
         FROM warnings
         LEFT JOIN activity_event_risks AS saved
             ON saved.event_id = warnings.id AND saved.risk GLOB :risk_tags
-        WHERE warning_region IN (SELECT value FROM json_each(:active_regions))
+        WHERE (CASE WHEN json_valid(warnings.raw_json) THEN json_extract(warnings.raw_json, '$.bypassTag') END) != ''
            OR EXISTS (
                SELECT 1 FROM activity_event_risks
                WHERE event_id = warnings.id AND risk = :risk_prefix || warnings.warning_region
@@ -1059,8 +1086,6 @@ def iter_bypass_events(
             "start": start,
             "end": end,
             "warning_tags": f"{warning_prefix}*",
-            "active_regions": encode_json(sorted(active_regions)),
-            "excluded_outbounds": encode_json(sorted(excluded_outbounds)),
             "risk_prefix": risk_prefix,
             "risk_tags": f"{risk_prefix}*",
         },

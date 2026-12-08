@@ -6,7 +6,9 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from xray_vps_manager.xray.config import effective_routing_field, json_field, json_string_field, literal_port_ranges
+from xray_vps_manager.xray.config import (
+    effective_routing_field, json_field, json_string_field, literal_port_ranges, routing_member, routing_rule_list,
+)
 
 CASCADE_TAG_PREFIX = "cascade-"
 DEFAULT_CASCADE_NAME = "upstream"
@@ -49,9 +51,9 @@ def cascade_name_from_tag(tag: str | None) -> str:
 
 
 def routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
-    routing = config.setdefault("routing", {})
-    routing.setdefault("domainStrategy", "IPIfNonMatch")
-    return routing.setdefault("rules", [])
+    section, key = routing_member(config, "domainStrategy")
+    section.setdefault(key, "IPIfNonMatch")
+    return routing_rule_list(config)
 
 
 def rule_values(rule: dict[str, Any], key: str) -> list[Any]:
@@ -111,7 +113,7 @@ def balancer_may_use_default(balancer: dict, *, has_candidates: bool) -> bool:
     return strategy_type.lower() not in {"", "random", "roundrobin"}
 
 
-_RULE_METADATA = {"type", "network", "outboundTag", "balancerTag", "ruleTag", "webhook"}
+_RULE_METADATA = {"type", "network", "outboundtag", "balancertag", "ruletag", "webhook"}
 _LIST_FILTERS = {"user", "domain", "domains", "ip", "source", "sourceIP", "localIP", "inboundTag",
                  "protocol", "process", "localOS"}
 _PORT_FILTERS = {"port", "localPort", "sourcePort", "vlessRoute"}
@@ -132,16 +134,16 @@ def is_empty_rule_filter(key: str, value: Any) -> bool:
 
 def is_xray_catchall_rule(rule: dict[str, Any], tag: str | None = None, *, inbound_tag: str | None = None) -> bool:
     """Покрывает ли правило весь трафик, при указании входа — весь трафик этого входа."""
-    if rule.get("type", "field") != "field":
+    if json_string_field(rule, "type", "field") != "field":
         return False
-    if tag and rule.get("outboundTag") != tag:
+    outbound = json_string_field(rule, "outboundTag")
+    if tag and outbound != tag:
         return False
-    matches_inbound = inbound_tag is not None and inbound_tag in rule_values(rule, "inboundTag")
-    networks = rule.get("network")
+    filters = routing_rule_filters(rule)
+    matches_inbound = inbound_tag is not None and inbound_tag in (filters.get("inboundTag") or ())
+    networks = filters.pop("network", None)
     if matches_inbound and networks in (None, []):
         networks = ["tcp", "udp"]
-    if isinstance(networks, str):
-        networks = networks.split(",")
     if not isinstance(networks, list) or not all(isinstance(network, str) for network in networks):
         return False
     # Xray не убирает пробелы и делит по запятым только строку, а не элементы списка.
@@ -149,27 +151,26 @@ def is_xray_catchall_rule(rule: dict[str, Any], tag: str | None = None, *, inbou
         return False
     # Xray создаёт фильтры списков и attrs только при наличии элементов. Даже пустая
     # строка в user — элемент списка. Порт создаёт условие при любом значении, кроме null.
-    for key in rule.keys() - _RULE_METADATA:
-        # Аннотации Xray не задают условий отбора, в том числе в импортированном JSON.
-        if key.casefold() in {"ruletag", "webhook"}:
-            continue
+    if any(key.casefold() not in _RULE_METADATA and key.casefold() not in _RULE_FILTERS for key in rule):
+        return False
+    for key, value in filters.items():
         if key == "inboundTag" and matches_inbound:
             continue
-        if not is_empty_rule_filter(key, rule[key]):
+        if not is_empty_rule_filter(key, value):
             return False
-    return bool(rule.get("outboundTag") or rule.get("balancerTag"))
+    return bool(outbound or json_string_field(rule, "balancerTag"))
 
 
 is_catchall_rule = is_xray_catchall_rule
 
 
 def effective_catchall_rule(config: dict[str, Any]) -> dict[str, Any] | None:
-    rules = config.get("routing", {}).get("rules", [])
+    rules = effective_routing_field(config, "rules") or []
     return next((rule for rule in rules if is_xray_catchall_rule(rule)), None)
 
 
 def effective_catchall_tag(config: dict[str, Any]) -> str:
-    return str((effective_catchall_rule(config) or {}).get("outboundTag") or "")
+    return json_string_field(effective_catchall_rule(config), "outboundTag")
 
 
 current_catchall_tag = effective_catchall_tag
@@ -177,7 +178,7 @@ current_catchall_tag = effective_catchall_tag
 
 def effective_balancer_tag(config: dict[str, Any]) -> str:
     rule = effective_catchall_rule(config)
-    return str(rule.get("balancerTag") or "") if rule and not rule.get("outboundTag") else ""
+    return json_string_field(rule, "balancerTag") if not json_string_field(rule, "outboundTag") else ""
 
 
 def cascade_outbounds(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -269,7 +270,7 @@ def effective_route_label(config: dict[str, Any]) -> str:
     rule = effective_catchall_rule(config)
     if rule is None:
         return default_route_label(config)
-    return rule.get("outboundTag") or f"balancer {rule['balancerTag']}"
+    return json_string_field(rule, "outboundTag") or f"balancer {json_string_field(rule, 'balancerTag')}"
 
 
 def ensure_blocked_outbound(config: dict[str, Any]) -> dict[str, Any]:
@@ -293,14 +294,15 @@ def is_managed_catchall_tag(tag: str | None) -> bool:
 
 
 def is_managed_catchall_rule(rule: dict[str, Any]) -> bool:
-    return is_managed_catchall_tag(rule.get("outboundTag")) and is_xray_catchall_rule(rule)
+    return is_managed_catchall_tag(json_string_field(rule, "outboundTag")) and is_xray_catchall_rule(rule)
 
 
 def remove_managed_catchall_routes(config: dict[str, Any]) -> bool:
     rules = routing_rules(config)
     kept = [rule for rule in rules if not is_managed_catchall_rule(rule)]
-    config["routing"]["rules"] = kept
-    return len(kept) != len(rules)
+    changed = len(kept) != len(rules)
+    rules[:] = kept
+    return changed
 
 
 def append_catchall_route(config: dict[str, Any], tag: str) -> None:
@@ -319,12 +321,17 @@ def activate_cascade_route(config: dict[str, Any], tag: str) -> None:
     replace_managed_catchall_route(config, tag).update(type="field", network="tcp,udp")
 
 
+def with_outbound_tag(rule: dict[str, Any], tag: str) -> dict[str, Any]:
+    """Заменить все варианты имени одного поля, сохранив фильтры и аннотации."""
+    return {**{key: value for key, value in rule.items() if key.casefold() != "outboundtag"}, "outboundTag": tag}
+
+
 def replace_managed_catchall_route(config: dict[str, Any], tag: str) -> dict[str, Any]:
     rules = routing_rules(config)
     for index, rule in enumerate(rules):
         if is_managed_catchall_rule(rule):
-            replacement = {**rule, "outboundTag": tag}
-            config["routing"]["rules"] = [
+            replacement = with_outbound_tag(rule, tag)
+            rules[:] = [
                 *rules[:index], replacement,
                 *(other for other in rules[index + 1:] if not is_managed_catchall_rule(other)),
             ]
@@ -486,14 +493,19 @@ def sync_telegram_cascade_rules(config: dict[str, Any], tag: str, *, managed_onl
             if not _covers_telegram_tcp(rule, earlier_ports):
                 continue
             # Нижние маршруты затенены. Менять можно только штатное выделенное правило.
-            if set(inbounds) != {TELEGRAM_SOCKS_TAG} or not is_xray_catchall_rule(rule, inbound_tag=TELEGRAM_SOCKS_TAG):
+            if (set(inbounds) != {TELEGRAM_SOCKS_TAG}
+                    or any(_RULE_FILTERS.get(key.casefold(), key) != key for key in rule)
+                    or not is_xray_catchall_rule(rule, inbound_tag=TELEGRAM_SOCKS_TAG)):
                 break
             if any(_covers_port_range(ranges, *_TELEGRAM_PORT_BOUNDS[key]) for key, ranges in earlier_ports.items()):
                 break
         elif TELEGRAM_SOCKS_TAG not in inbounds:
             continue
-        if is_cascade_tag(rule.get("outboundTag")) and rule["outboundTag"] != tag:
-            rule["outboundTag"] = tag
+        current = json_string_field(rule, "outboundTag")
+        if is_cascade_tag(current) and current != tag:
+            # Xray читает последнее написание поля. Обновляем его на месте.
+            key = next(k for k in reversed(rule) if k.casefold() == "outboundtag")
+            rule[key] = tag
             changed = True
         if managed_only:
             break

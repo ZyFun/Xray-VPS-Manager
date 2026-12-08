@@ -108,9 +108,30 @@ def _persist_existing_catchall(connection, record: tuple[str, str]) -> None:
     sqlite_settings.restore_metadata_record(connection, PREVIOUS_CATCHALL_KEY, record)
 
 
+def _can_undo_warp_preparation(original: bytes, error: BaseException, *, preparing: bool) -> bool:
+    """После отказа до rename разрешить постороннюю правку только раздела log."""
+    if isinstance(error, ApplyConfigError) and error.stage == "rollback":
+        return False
+    try:
+        current = paths().config.read_bytes()
+        if current == original:
+            return True
+        if not (preparing or isinstance(error, ApplyConfigError) and error.installation_not_started):
+            return False
+
+        def without_log(data: bytes) -> str:
+            # Сохраняем порядок ключей: регистровые варианты могут перекрывать друг друга.
+            config = xray_config.parse_config(data)
+            return json.dumps({key: value for key, value in config.items() if key.lower() != "log"})
+
+        return without_log(original) == without_log(current)
+    except (OSError, ValueError):
+        return False
+
+
 def _apply_warp_route(
     config: dict, *, reason: str, db=None, history: CatchallHistory | None = None,
-    before_install: Callable[[], None] | None = None,
+    before_install: Callable[[bytes], None] | None = None, expected_original: bytes | None = None,
 ) -> ApplyResult:
     """Закрепить прежний маршрут до установки WARP и очистить его после возврата."""
     ensure_api_rule_first(config)
@@ -122,8 +143,11 @@ def _apply_warp_route(
     update_cascades = cascades is not None and tags != cascades.recent
     recover_cascades = cascades is not None and cascades.original is not None
     durable = save_history or clear_history or update_cascades or recover_cascades
+    if expected_original is None and (save_history or before_install):
+        expected_original = paths().config.read_bytes()
     if not (update_clients or durable):
-        return apply_config(config, reason=reason, before_install=before_install)
+        publish = (lambda: before_install(expected_original)) if before_install is not None else None
+        return apply_config(config, reason=reason, before_install=publish, expected_original=expected_original)
 
     cancellation = (
         process.cancellation_signals(signals=(signal.SIGTERM, signal.SIGHUP))
@@ -133,7 +157,7 @@ def _apply_warp_route(
         applied = None
         client_undo = None
         history_before = history_after = None
-        original = None
+        preparing = False
         writes_complete = False
 
         def remember_apply(result: ApplyResult) -> None:
@@ -152,16 +176,16 @@ def _apply_warp_route(
             history_after = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
 
         def prepare_history() -> None:
-            nonlocal original
-            if save_history:
-                original = paths().config.read_bytes()
+            nonlocal preparing
+            preparing = True
             if cascades is not None:
                 cascades.prepare(change_history if save_history else None)
             elif save_history:
                 with database.report_errors(), database.write_session(durable=True) as connection:
                     change_history(connection)
             if before_install is not None:
-                before_install()
+                before_install(expected_original)
+            preparing = False
 
         def restore_history(connection) -> None:
             current = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
@@ -187,15 +211,15 @@ def _apply_warp_route(
                         history_before = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
                     restore_history(connection)
 
-        def rollback_history_and_config() -> None:
+        def rollback_history_and_config(failure: BaseException) -> None:
             if applied is not None:
                 if clear_history or writes_complete:
                     # Без подтверждённой истории нельзя вновь устанавливать конфиг с WARP.
                     restore_after_apply()
-                restore_config_backup(applied.backup, durable=durable)
+                restore_config_backup(applied, durable=durable)
             if save_history and history_after is not None:
                 path = paths().config
-                if path.read_bytes() != original:
+                if not _can_undo_warp_preparation(expected_original, failure, preparing=preparing):
                     raise ConflictError("Original Xray configuration not confirmed; saved catch-all retained.")
                 fs.sync_path(path)
                 fs.sync_path(path.parent)
@@ -206,7 +230,7 @@ def _apply_warp_route(
             try:
                 applied = apply_config(config, reason=reason, on_applied=remember_apply,
                                        before_install=prepare_history if save_history or recover_cascades or before_install else None,
-                                       durable=durable)
+                                       durable=durable, expected_original=expected_original)
             except ApplyConfigError as error:
                 # Ошибку собственного применения компенсирует apply_config.
                 applied = None
@@ -229,9 +253,9 @@ def _apply_warp_route(
             if applied is None and (history_after is None or uncertain):
                 raise
             if durable:
-                actions = [("Возврат маршрута WARP", rollback_history_and_config)]
+                actions = [("Возврат маршрута WARP", lambda: rollback_history_and_config(error))]
             else:
-                actions = [("Конфигурация Xray", lambda: restore_config_backup(applied.backup))]
+                actions = [("Конфигурация Xray", lambda: restore_config_backup(applied))]
                 if writes_complete:
                     actions.insert(0, ("Клиентские маршруты", restore_after_apply))
             compensate(error, actions)
@@ -283,7 +307,8 @@ def trace_normal_route() -> tuple[bool, str, bool]:
     return False, detail, False
 
 
-def apply_disabled_route(config: dict, db, history: CatchallHistory) -> tuple[ApplyResult, tuple[bool, str, bool]]:
+def apply_disabled_route(config: dict, db, history: CatchallHistory, *,
+                         expected_original: bytes | None = None) -> tuple[ApplyResult, tuple[bool, str, bool]]:
     """Проверить выключенный маршрут и сохранить его даже при отрицательном trace."""
     probe_started = False
     try:
@@ -297,13 +322,16 @@ def apply_disabled_route(config: dict, db, history: CatchallHistory) -> tuple[Ap
             raise
         trace_result = (False, f"Temporary Xray did not start: {error.detail or error}", False)
 
-    return _apply_warp_route(config, reason="WARP disable", db=db, history=history), trace_result
+    applied = _apply_warp_route(config, reason="WARP disable", db=db, history=history,
+                                expected_original=expected_original)
+    return applied, trace_result
 
 
 def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict], None], *,
                          required: bool, progress: Callable[[str], None],
                          history: CatchallHistory | None = None,
-                         before_install: Callable[[], None] | None = None) -> tuple[str, ApplyResult]:
+                         before_install: Callable[[bytes], None] | None = None,
+                         expected_original: bytes | None = None) -> tuple[str, ApplyResult]:
     """Проверить профиль и IPv4 в одном запуске, применить только выбранный endpoint."""
     profile = outbound["settings"]["peers"][0]["endpoint"]
     endpoints = [profile, *ipv4_endpoint_candidates(profile)]
@@ -348,7 +376,8 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
     added_inbounds = probe["inbounds"][-len(ports):]
     with probe_config(probe, [xray_config.json_string_field(item, "tag") for item in added_inbounds]):
         finalize()
-    applied = _apply_warp_route(config, reason="WARP endpoint", history=history, before_install=before_install)
+    applied = _apply_warp_route(config, reason="WARP endpoint", history=history, before_install=before_install,
+                                expected_original=expected_original)
     return selected, applied
 
 
@@ -562,6 +591,7 @@ def _profile_for_create(force: bool, progress: Report):
     undo = ExitStack()
     keep_originals = False
     original_config = None
+    publishing = False
 
     def restore_original(original: Path, path: Path) -> None:
         # Оригинал остаётся в комплекте и при прерывании самой компенсации.
@@ -569,9 +599,10 @@ def _profile_for_create(force: bool, progress: Report):
         os.link(original, restoring, follow_symlinks=False)
         os.replace(restoring, path)
 
-    def publish() -> None:
-        nonlocal original_config, keep_originals
-        original_config = location.config.read_bytes()
+    def publish(checked_original: bytes) -> None:
+        nonlocal original_config, keep_originals, publishing
+        original_config = checked_original
+        publishing = True
         keep_originals = True
         credentials = (location.wgcf_account, location.wgcf_profile)
         directory_existed = location.warp_dir.exists()
@@ -602,6 +633,7 @@ def _profile_for_create(force: bool, progress: Report):
             else:
                 undo.callback(restore_original, directory / originals[path.name], path)
             os.replace(directory / path.name, path)
+        publishing = False
 
     def restore_files() -> None:
         nonlocal keep_originals
@@ -615,11 +647,7 @@ def _profile_for_create(force: bool, progress: Report):
         keep_originals = False
     except BaseException as error:
         if keep_originals:
-            try:
-                original_installed = location.config.read_bytes() == original_config
-            except OSError:
-                original_installed = False
-            if not original_installed:
+            if not _can_undo_warp_preparation(original_config, error, preparing=publishing):
                 raise StateError("Не подтверждён возврат исходной конфигурации Xray при замене профиля WARP",
                                  detail=f"Исходные файлы WARP сохранены в {directory}.\n{error}\n"
                                         f"{getattr(error, 'detail', '')}") from error
@@ -635,11 +663,15 @@ def _profile_for_create(force: bool, progress: Report):
                 fs.remove_path(directory)
 
 
-def _load_config() -> dict:
+def _config_snapshot() -> tuple[bytes, dict]:
     path = paths().config
     if not path.exists():
         raise NotFoundError(f"Config not found: {path}")
-    return xray_config.load_config(path)
+    return xray_config.read_config_snapshot(path)
+
+
+def _load_config() -> dict:
+    return _config_snapshot()[1]
 
 
 def read_profile_outbound(profile: Path | None = None) -> dict:
@@ -701,36 +733,35 @@ def status() -> WarpStatus:
 
 def create(*, force: bool = False, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = None,
            progress: Report) -> tuple[str, ApplyResult]:
+    _load_config()
     _prepare_wgcf(pin_hosts, confirm_pin, progress)
     cancellation = process.cancellation_signals() if force else nullcontext()
-    with (
-        manager_lock(MANAGER_LOCK_TIMEOUT, purpose="create"),
-        cancellation,
-        _profile_for_create(force, progress) as (profile, publish),
-    ):
-        config = _load_config()
-        return apply_endpoint_route(
-            config, read_profile_outbound(profile), lambda outbound: warp_config.upsert_warp_outbound(config, outbound),
-            required=False, progress=progress, before_install=publish,
-        )
+    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="create"), cancellation:
+        original, config = _config_snapshot()
+        with _profile_for_create(force, progress) as (profile, publish):
+            return apply_endpoint_route(
+                config, read_profile_outbound(profile), lambda outbound: warp_config.upsert_warp_outbound(config, outbound),
+                required=False, progress=progress, before_install=publish, expected_original=original,
+            )
 
 
 def enable(*, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = None,
            progress: Report) -> tuple[str, ApplyResult]:
     create_profile = not paths().wgcf_profile.exists()
     if create_profile:
+        _load_config()
         progress("WARP profile is missing. Creating it first...")
         _prepare_wgcf(pin_hosts, confirm_pin, progress)
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
+        original, config = _config_snapshot()
         if create_profile and not paths().wgcf_profile.exists():
             _prepare_warp_directory()
             _generate_warp_profile(paths().warp_dir, progress)
-        config = _load_config()
         current = warp_config.catchall_to_restore(config)
         history = None if current == WARP_OUTBOUND_TAG else _load_warp_and_cascade_history(config, current)
         result = apply_endpoint_route(
             config, read_profile_outbound(), lambda outbound: warp_config.enable_warp_route(config, outbound),
-            required=True, progress=progress, history=history,
+            required=True, progress=progress, history=history, expected_original=original,
         )
         effective = cascade_config.effective_catchall_tag(config)
         if effective == WARP_OUTBOUND_TAG:
@@ -764,14 +795,14 @@ def remove_warp(config: dict, db, previous_catchall: str | None = None, *, casca
 
 def disable(*, progress: Report) -> tuple[bool, str, bool]:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
-        config = _load_config()
+        original, config = _config_snapshot()
         db = load_route_db()
         history = _load_warp_and_cascade_history(config)
         changed = disable_warp_route(config, db, history.before, cascade_history=history.cascades.recent)
         if not changed and history.before is None:
             progress("WARP route is already disabled.")
             return verify_disabled(progress=progress)
-        applied, verification = apply_disabled_route(config, db, history)
+        applied, verification = apply_disabled_route(config, db, history, expected_original=original)
         progress("WARP route is disabled.")
         if cascade_config.effective_catchall_rule(config) is not None:
             progress(f"Catch-all traffic restored to {cascade_config.effective_route_label(config)}.")
@@ -784,13 +815,14 @@ def disable(*, progress: Report) -> tuple[bool, str, bool]:
 
 def remove(*, progress: Report) -> None:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
-        config = _load_config()
+        original, config = _config_snapshot()
         db = load_route_db()
         history = _load_warp_and_cascade_history(config)
         changed = remove_warp(config, db, history.before, cascade_history=history.cascades.recent)
         changed = changed or history.before is not None
         if changed:
-            applied = _apply_warp_route(config, reason="WARP remove", db=db, history=history)
+            applied = _apply_warp_route(config, reason="WARP remove", db=db, history=history,
+                                        expected_original=original)
     if changed:
         progress("WARP outbound removed from Xray config. Local wgcf profile files were kept.")
         progress(f"Backup: {applied.backup}")
@@ -817,7 +849,7 @@ def test(*, progress: Report, report_failure: Report) -> None:
     if not paths().wgcf_profile.exists():
         raise NotFoundError(PROFILE_MISSING)
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="test"):
-        test_config = json.loads(paths().config.read_text())
+        test_config = _load_config()
         outbound = read_profile_outbound()
         warp_config.upsert_warp_outbound(test_config, outbound, replace=False, keep_order=True)
         add_forced_inbound(test_config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, WARP_OUTBOUND_TAG)

@@ -185,7 +185,7 @@ def apply_route(config, record, env_values, *, conflict=None, delete=False):
             settings.write_env(env_values)
         except BaseException as error:
             actions = [("Метаданные bypass", lambda: _restore_records(previous)),
-                       ("Конфигурация Xray", lambda: restore_config_backup(applied.backup))]
+                       ("Конфигурация Xray", lambda: restore_config_backup(applied))]
             if env_started:
                 actions.append(("server.env", lambda: settings.restore_env(original_env)))
             compensate(error, actions)
@@ -247,6 +247,7 @@ def add(
     except ValueError as exc:
         raise BypassError(str(exc)) from exc
     region, label = read_region()
+    load_config()
     with database.session() as connection:
         target = read_target(record_test_target(sqlite_bypass.get_route(connection, tag)))
         confirmed_tag = _confirm_region_conflict(connection, tag, region, replace, confirm_replace)

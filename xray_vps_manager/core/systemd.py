@@ -122,6 +122,7 @@ def restart_unit(
     verify_timeout: float = DEFAULT_VERIFY_TIMEOUT,
     ports: Iterable[tuple[str, int]] = (),
     poll_interval: float = DEFAULT_POLL_INTERVAL,
+    before_start: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Перезапускает unit и проверяет фактический старт (XR-REV-010).
 
@@ -137,12 +138,22 @@ def restart_unit(
     сохранять счётчик при ручном restart из auto-restart (70-R07). Stop исключает гонку со старым процессом
     между reset-failed и новым запуском. Выгруженный после stop сервис допускается только после
     подтверждения его загрузки, покоя и нулевого счётчика через show (VIREI-251).
-    При отключённой проверке сохраняется обычный restart.
+    При отключённой проверке сохраняется обычный restart. Если передан before_start,
+    он проверяет условия вызывающего сценария перед подготовкой и каждым запросом restart.
     """
+    def start():
+        if before_start is not None:
+            before_start()
+        return _run_systemctl(unit, ["restart", unit], timeout=timeout)
+
+    if before_start is not None and verify_timeout > 0:
+        before_start()
     if verify_timeout > 0:
         _prepare_verified_restart(unit, timeout)
-    result = _run_systemctl(unit, ["restart", unit], timeout=timeout)
+    result = start()
     if result.returncode != 0:
+        if before_start is not None:
+            before_start()
         if verify_timeout > 0:
             _prepare_verified_restart(unit, timeout)
         else:
@@ -150,7 +161,7 @@ def restart_unit(
         if retry_delay > 0:
             time.sleep(retry_delay)
 
-        retry = _run_systemctl(unit, ["restart", unit], timeout=timeout)
+        retry = start()
         if retry.returncode != 0:
             stdout = "\n".join(part for part in (result.stdout, retry.stdout) if part).strip()
             stderr = "\n".join(part for part in (result.stderr, retry.stderr) if part).strip()

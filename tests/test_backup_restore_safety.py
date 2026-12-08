@@ -58,6 +58,44 @@ class WriterUnitsTests(unittest.TestCase):
 class RestoreSafetyTests(unittest.TestCase):
     ACTIVE = ("xray-traffic-sync.timer", "xray-telegram-poller.service")
 
+    def test_restore_checks_raw_pairs_in_archive_and_installed_file_before_stopping_writers(self):
+        duplicate = '{"routing":{"rules":[{"inboundTag":"api","InboundTag":"vless-reality","inboundTag":"future-vpn"}]}}'
+        for source in ("archive", "installed"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp_dir:
+                sandbox = RestoreSandbox(tmp_dir, active=self.ACTIVE)
+                archived = dict(ARCHIVED)
+                if source == "archive":
+                    archived[CONFIG_ARCNAME] = duplicate
+                else:
+                    sandbox.targets[CONFIG_ARCNAME].write_text(duplicate)
+                before = sandbox.files()
+                code, _, stderr = sandbox.restore(sandbox.make_archive(archived))
+                self.assertEqual(code, 1)
+                self.assertIn("routing.rules[0]", stderr)
+                self.assertIn('"inboundTag"', stderr)
+                self.assertEqual(sandbox.files(), before)
+                self.assertEqual(sandbox.event_names(), ["lock", "unlock"])
+                self.assertEqual(sandbox.systemctl_calls, [])
+
+    def test_restore_preserves_existing_future_rule_and_refuses_new_reference(self):
+        for inherited in (True, False):
+            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory() as tmp_dir:
+                sandbox = RestoreSandbox(tmp_dir)
+                rules = {"routing": {"rules": [{"inboundTag": ["future-vpn"], "outboundTag": "direct"}]}}
+                if inherited:
+                    sandbox.targets[CONFIG_ARCNAME].write_text(json.dumps(rules))
+                archive = sandbox.make_archive({**ARCHIVED, CONFIG_ARCNAME: json.dumps({**rules, "log": {}})})
+                before = sandbox.files()
+                code, _, stderr = sandbox.restore(archive)
+                if inherited:
+                    self.assertIsNone(code, stderr)
+                    self.assertEqual(json.loads(sandbox.files()[CONFIG_ARCNAME])["routing"], rules["routing"])
+                else:
+                    self.assertEqual(code, 1)
+                    self.assertIn("неизвестный inbound", stderr)
+                    self.assertEqual(sandbox.systemctl_calls, [])
+                    self.assertEqual(sandbox.files(), before)
+
     def test_successful_restore_stops_writers_under_lock_and_starts_only_active_units(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             sandbox = RestoreSandbox(tmp_dir, active=self.ACTIVE)

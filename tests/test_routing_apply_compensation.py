@@ -1,17 +1,21 @@
 """VIREI-125: временные пробы, точечная компенсация и порядок блокировок."""
 
 from tests.support.route_probe import script_probe, access_log
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import json
+import sqlite3
 from io import StringIO
 from pathlib import Path
 from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
+from tests.test_connections_service import prepare_schema_7
+from tests.test_default_outbound import VLESS_LINK
 from xray_vps_manager.activity import blocklist as activity_blocks
 from xray_vps_manager.clients import repository as clients
+from xray_vps_manager.clients import service as client_service
 from xray_vps_manager.commands import menu, menu_activity_actions, menu_xray_actions
 from xray_vps_manager.core import settings
 from xray_vps_manager.core.errors import ApplyConfigError, ManagerError
@@ -47,6 +51,114 @@ def free_lock(path):
 
 
 class TemporaryConfigTests(TestCase):
+    def test_temporary_context_restarts_original_if_operator_already_restored_bytes(self):
+        with Sandbox() as box, runtime(box):
+            original = box.paths.config.read_bytes()
+            probe = box.config()
+            probe["log"]["loglevel"] = "debug"
+            with apply.temporary_config(probe):
+                box.paths.config.write_bytes(original)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+            box.assert_restarted(2)
+
+    def test_external_return_to_original_stops_running_probe(self):
+        with Sandbox() as box, runtime(box):
+            original = box.paths.config.read_bytes()
+            probe = box.config()
+            probe["log"]["loglevel"] = "debug"
+
+            def finish():
+                box.paths.config.write_bytes(original)
+                return json.loads(original)
+
+            with self.assertRaises(ApplyConfigError) as failure:
+                apply.apply_config_after_probe(probe, finish)
+            self.assertTrue(failure.exception.restored)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+            box.assert_restarted(2)
+
+    def test_failed_final_callback_after_external_change_ends_probe_only_for_known_original(self):
+        for restored in (True, False):
+            with self.subTest(restored=restored), Sandbox() as box, runtime(box):
+                original = box.paths.config.read_bytes()
+                probe = box.config()
+                probe["log"]["loglevel"] = "debug"
+                external = original if restored else original + b"\n"
+
+                def fail():
+                    box.paths.config.write_bytes(external)
+                    raise OSError("prepare final failed")
+
+                with self.assertRaises(OSError if restored else ApplyConfigError) as failure:
+                    apply.apply_config_after_probe(probe, fail)
+                if not restored:
+                    self.assertEqual(failure.exception.stage, "rollback")
+                self.assertEqual(box.paths.config.read_bytes(), external)
+                box.assert_restarted(2 if restored else 1)
+
+    def test_probe_does_not_start_external_version_saved_during_original_validation(self):
+        for temporary in (True, False):
+            with self.subTest(temporary=temporary), Sandbox() as box, runtime(box):
+                path = box.paths.config
+                original = path.read_bytes()
+                external = original + b"\n"
+                probe = box.config()
+                probe["log"]["loglevel"] = "debug"
+                real_test = apply.test_config_file
+
+                def validate(path_arg=None, **kwargs):
+                    tested = real_test(path_arg, **kwargs)
+                    if path_arg is None:
+                        path.write_bytes(external)
+                    return tested
+
+                def restore_original():
+                    path.write_bytes(original)
+                    return json.loads(original)
+
+                with mock.patch.object(apply, "test_config_file", side_effect=validate), self.assertRaises(ApplyConfigError) as failure:
+                    if temporary:
+                        with apply.temporary_config(probe):
+                            restore_original()
+                    else:
+                        apply.apply_config_after_probe(probe, restore_original)
+                self.assertEqual(failure.exception.stage, "rollback")
+                self.assertEqual(path.read_bytes(), external)
+                box.assert_restarted(1)
+
+    def test_probe_restart_retry_refuses_config_changed_during_delay(self):
+        for temporary in (True, False):
+            with self.subTest(temporary=temporary), Sandbox() as box, runtime(box):
+                path = box.paths.config
+                original = path.read_bytes()
+                external = original + b"\n"
+                probe = box.config()
+                probe["log"]["loglevel"] = "debug"
+                attempts = []
+
+                def start(argv, **kwargs):
+                    attempts.append(path.read_bytes())
+                    return box.processes.result(1) if len(attempts) == 2 else box.processes.ok()
+
+                def delay(seconds):
+                    if len(attempts) == 2:
+                        path.write_bytes(external)
+
+                def finish():
+                    path.write_bytes(original)
+                    return json.loads(original)
+
+                box.processes.script({"systemctl restart xray": start})
+                with mock.patch("xray_vps_manager.core.systemd.time.sleep", side_effect=delay), self.assertRaises(ApplyConfigError) as failure:
+                    if temporary:
+                        with apply.temporary_config(probe, verify_timeout=0):
+                            finish()
+                    else:
+                        apply.apply_config_after_probe(probe, finish, verify_timeout=0)
+                self.assertEqual(failure.exception.stage, "rollback")
+                self.assertEqual([json.loads(data) for data in attempts], [probe, json.loads(original)])
+                self.assertEqual(path.read_bytes(), external)
+
     def test_probe_accepts_legacy_order_and_restores_exact_bytes_without_backup(self):
         with Sandbox() as box, runtime(box):
             config = box.config()
@@ -224,6 +336,104 @@ class NewMenuErrorTests(TestCase):
 
 
 class CompensationTests(TestCase):
+    def test_late_client_db_failure_keeps_operator_file_and_recovery_copy(self):
+        with Sandbox() as box, runtime(box):
+            original = box.paths.config.read_bytes()
+            config = box.config()
+            config["log"]["loglevel"] = "debug"
+            manual = box.config()
+            manual["log"]["loglevel"] = "none"
+            edited = json.dumps(manual).encode()
+
+            def fail(*args, **kwargs):
+                box.paths.config.write_bytes(edited)
+                raise OSError("SQLite write failed")
+
+            with mock.patch.object(clients, "save_db", side_effect=fail), self.assertRaises(ManagerError) as failure:
+                client_service.apply_config_and_save_db(config, clients.load_db_sql())
+            self.assertIn("SQLite write failed", str(failure.exception))
+            self.assertIn("Рабочий конфиг изменился", failure.exception.detail)
+            self.assertEqual(box.paths.config.read_bytes(), edited)
+            backup, = box.paths.config_dir.glob("config.json.bak.*")
+            self.assertEqual(backup.read_bytes(), original)
+            box.assert_restarted(1)
+
+    def test_blocklist_uses_current_config_after_database_change(self):
+        with Sandbox() as box, runtime(box):
+            add = activity_blocks.add_block
+            def add_and_edit(*args, **kwargs):
+                item = add(*args, **kwargs)
+                config = box.config()
+                config["log"]["loglevel"] = "none"
+                box.paths.config.write_text(json.dumps(config))
+                return item
+
+            with mock.patch.object(activity_blocks, "add_block", side_effect=add_and_edit):
+                _, backup = blocklist.add_block("blocked.example")
+            self.assertEqual(box.config()["log"]["loglevel"], "none")
+            self.assertEqual(json.loads(backup.read_bytes())["log"]["loglevel"], "none")
+
+    def test_ambiguous_config_is_rejected_before_schema_migration(self):
+        actions = (setup.setup, lambda: setup.apply_route_mode("direct"), blocklist.reconcile_xray_config,
+                   lambda: blocklist.add_block("blocked.example"),
+                   lambda: bypass.add("new", "bypass-new", VLESS_LINK, lambda: ("RU", "Россия"),
+                                      lambda target: target, lambda *args: False))
+        for action in actions:
+            with self.subTest(action=action), Sandbox() as box, runtime(box):
+                prepare_schema_7()
+                raw = b'{"routing":{"rules":[{"inboundTag":"api","inboundTag":"future"}]}}'
+                box.paths.config.write_bytes(raw)
+                with self.assertRaisesRegex(ValueError, "routing.rules"):
+                    action()
+                with closing(sqlite3.connect(box.paths.manager_db)) as db:
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+                    index = db.execute("SELECT 1 FROM sqlite_schema WHERE name='idx_activity_blocklist_source_event'")
+                    self.assertIsNone(index.fetchone())
+                self.assertEqual(box.paths.config.read_bytes(), raw)
+                box.assert_restarted(0)
+
+    def test_telegram_mode_preserves_manual_edit_during_sqlite_read_or_write(self):
+        for moment in ("load", "save"):
+            with self.subTest(moment=moment), Sandbox() as box, runtime(box):
+                legacy_telegram_config(box)
+                telegram.save_db_sections({"routeMode": "cascade"}, ("routeMode",))
+                config = box.config()
+                config["log"]["loglevel"] = "none"
+                edited = json.dumps(config).encode()
+                name = "load_db_sql" if moment == "load" else "save_db_sections"
+                real = getattr(telegram, name)
+
+                def edit(*args, **kwargs):
+                    value = real(*args, **kwargs)
+                    box.paths.config.write_bytes(edited)
+                    return value
+
+                with mock.patch.object(telegram, name, side_effect=edit), self.assertRaises(ApplyConfigError):
+                    setup.apply_route_mode("direct")
+                self.assertEqual(box.paths.config.read_bytes(), edited)
+                self.assertEqual(telegram.load_db_sql()["routeMode"], "cascade")
+                box.assert_restarted(0)
+
+    def test_telegram_setup_prompt_cannot_migrate_database_after_operator_edit(self):
+        with Sandbox() as box, runtime(box):
+            prepare_schema_7()
+            raw = b'{"routing":{"rules":[{"inboundTag":"api","inboundTag":"future"}]}}'
+            def answer(prompt):
+                if prompt == "BOT_TOKEN: ":
+                    box.paths.config.write_bytes(raw)
+                    return "123:test"
+                return ""
+
+            with closing(sqlite3.connect(box.paths.manager_db)) as db:
+                before = db.execute("SELECT * FROM telegram_settings ORDER BY key").fetchall()
+            with mock.patch("builtins.input", side_effect=answer), self.assertRaisesRegex(ValueError, "routing.rules"):
+                setup.setup()
+            with closing(sqlite3.connect(box.paths.manager_db)) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(db.execute("SELECT * FROM telegram_settings ORDER BY key").fetchall(), before)
+            self.assertEqual(box.paths.config.read_bytes(), raw)
+            box.assert_restarted(0)
+
     def test_numeric_block_value_does_not_snapshot_another_record_by_id(self):
         """125-SR-001: add ищет прежнюю запись по value, даже если value совпадает с ID."""
         for existing in (False, True):

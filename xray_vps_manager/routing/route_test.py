@@ -47,8 +47,8 @@ def probe_config(config, inbound_tags, *, ready_timeout=10.0):
             yield access_log
 
 
-def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> None:
-    socks.add_inbound(config, tag, port)
+def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str, *, udp: bool = True) -> None:
+    socks.add_inbound(config, tag, port, udp=udp)
     socks.remove_inbound_from_rules(config, tag)
     routing, strategy_key = routing_member(config, "domainStrategy")
     routing.setdefault(strategy_key, "IPIfNonMatch")
@@ -57,9 +57,7 @@ def add_forced_inbound(config: dict, tag: str, port: int, outbound_tag: str) -> 
 
 
 def curl_probe(proxy: str, url: str, *, bypass: bool = False, capture_body: bool = True) -> CompletedProcess[str]:
-    command = ["curl", "-4", "--proxy", proxy]
-    if bypass:
-        command.extend(["--noproxy", ""])
+    command = ["curl", "-4", "--proxy", proxy, "--noproxy", ""]
     command.extend(["--connect-timeout", "8", "--max-time", "20"])
     if bypass:
         command.append("-k")

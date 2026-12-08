@@ -640,7 +640,7 @@ class WarpProbeStartFailureTests(unittest.TestCase):
             'systemctl reset-failed xray': box.processes.ok(),
             'systemctl restart xray': restart,
             'systemctl show --property=ActiveState,SubState,NRestarts xray': show,
-            ('curl', '-4', '--proxy', 'socks5h://127.0.0.1:10809', '--connect-timeout', '8', '--max-time', '20', '-sS', 'https://www.cloudflare.com/cdn-cgi/trace'): box.processes.ok('ip=192.0.2.1\nwarp=on\n'),
+            ('curl', '-4', '--proxy', 'socks5h://127.0.0.1:10809', '--noproxy', '', '--connect-timeout', '8', '--max-time', '20', '-sS', 'https://www.cloudflare.com/cdn-cgi/trace'): box.processes.ok('ip=192.0.2.1\nwarp=on\n'),
         })
         stack.enter_context(mock.patch.object(systemd, 'time', FakeClock()))
         stack.enter_context(mock.patch('time.sleep'))

@@ -393,7 +393,7 @@ def bypass_events(days_value="7"):
         print("No GeoIP bypass events found.")
         return
     print_table(
-        ["CLIENT", "LAST", "HOST/IP", "PORT", "REGION", "BYPASS", "EVENTS"],
+        ["CLIENT", "LAST", "HOST/IP", "PORT", "REGION", "BYPASS", "ALERT EVENTS", "DETAIL EVENTS"],
         [
             [
                 row.get("client", ""),
@@ -402,7 +402,8 @@ def bypass_events(days_value="7"):
                 row.get("port", ""),
                 row.get("region", ""),
                 row.get("bypassTag", ""),
-                row.get("events", 0),
+                row["alerts"],
+                row["details"],
             ]
             for row in rows
         ],

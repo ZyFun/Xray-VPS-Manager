@@ -62,7 +62,7 @@ class CascadeHistory:
         original = None
         if stored != recent:
             original = paths().config.read_bytes()
-            if json.loads(original) != config:
+            if json.dumps(xray_config.parse_config(original)) != json.dumps(config):
                 raise ConflictError("Installed Xray configuration changed before cascade history recovery.")
         return cls(record, recent, original)
 
@@ -168,7 +168,7 @@ def _apply_route_with_history(config, db, history, tags, deletions):
         except BaseException as error:
             if applied is None:
                 raise
-            actions = [("Конфигурация Xray", lambda: restore_config_backup(applied.backup, durable=True))]
+            actions = [("Конфигурация Xray", lambda: restore_config_backup(applied, durable=True))]
             if records_written:
                 actions.insert(0, ("Метаданные маршрутов и история каскада", restore_records))
             compensate(error, actions)
@@ -191,7 +191,7 @@ def apply_route_config(config, db=None, *, deletions=None, apply=None, history=N
         except BaseException as error:
             compensate(error, [
                 ("Метаданные маршрутов", lambda: _restore_route_records(previous, desired, deletions)),
-                ("Конфигурация Xray", lambda: restore_config_backup(applied.backup)),
+                ("Конфигурация Xray", lambda: restore_config_backup(applied)),
             ])
         return applied
 
@@ -293,10 +293,10 @@ def set_active_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Repo
 def disable_cascade(config, *, warn: Report | None = None):
     previous_balancer = bypass_config.effective_balancer_sources(config)
     rules = cascade_config.routing_rules(config)
-    config["routing"]["rules"] = [
+    rules[:] = [
         rule
         for rule in rules
-        if not (cascade_config.is_cascade_tag(rule.get("outboundTag")) and cascade_config.is_xray_catchall_rule(rule))
+        if not (cascade_config.is_cascade_tag(xray_config.json_string_field(rule, "outboundTag")) and cascade_config.is_xray_catchall_rule(rule))
     ]
     client_routes.remove_all_client_route_config(config)
     cascade_config.ensure_base_outbounds(config)
@@ -313,16 +313,18 @@ def remove_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Report |
     client_routes.remove_unavailable_client_route_config(config, removed_tag=tag)
     replacement = cascade_config.selected_cascade_tag(config, history)
     kept_rules = []
-    for rule in cascade_config.routing_rules(config):
-        if rule.get("outboundTag") != tag:
+    rules = cascade_config.routing_rules(config)
+    for rule in rules:
+        if xray_config.json_string_field(rule, "outboundTag") != tag:
             kept_rules.append(rule)
         elif cascade_config.is_xray_catchall_rule(rule):
             if rule is active_rule and replacement:
-                kept_rules.append({**rule, "type": "field", "network": "tcp,udp", "outboundTag": replacement})
+                replaced = cascade_config.with_outbound_tag(rule, replacement)
+                kept_rules.append({**replaced, "type": "field", "network": "tcp,udp"})
         elif replacement and cascade_config.TELEGRAM_SOCKS_TAG in cascade_config.rule_values(rule, "inboundTag"):
-            kept_rules.append({**rule, "outboundTag": replacement})
-    config["routing"]["rules"] = kept_rules
-    if replacement and active_rule and active_rule.get("outboundTag") == tag:
+            kept_rules.append(cascade_config.with_outbound_tag(rule, replacement))
+    rules[:] = kept_rules
+    if replacement and xray_config.json_string_field(active_rule, "outboundTag") == tag:
         cascade_config.sync_telegram_cascade_rules(config, replacement)
     sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer, removed_tag=tag)
 
@@ -332,10 +334,11 @@ def current_route_label(config: dict) -> str:
 
 
 def cascade_entries(config: dict) -> list[tuple[dict, str]]:
-    db = load_route_db()
-    if db is not None:
-        client_route_service.sync_routes_from_config(config, db)
-    records = repository.db_cascade_routes(db) if db is not None else {}
+    path = database.database_path()
+    with database.report_errors(), closing(database.connect(path, read_only=True)) as connection:
+        with database.transaction(connection):
+            version = database.initialized_schema_version(connection, path)
+            records = sqlite_cascades.list_routes(connection) if version >= 2 else {}
     entries = []
     for outbound in cascade_config.cascade_outbounds(config):
         tag = outbound.get("tag", "")
@@ -454,7 +457,7 @@ def test(tag: str | None, *, progress: Report, report_error: Report) -> None:
         selected_tag = _select_probe_tag(config, tag)
         port = TEST_SOCKS_PORT
         for attempt in range(PROBE_PORT_ATTEMPTS):
-            route_test.add_forced_inbound(config, TEST_INBOUND_TAG, port, selected_tag)
+            route_test.add_forced_inbound(config, TEST_INBOUND_TAG, port, selected_tag, udp=False)
             started = False
             try:
                 with route_test.probe_config(config, [TEST_INBOUND_TAG]):
