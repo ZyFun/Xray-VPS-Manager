@@ -4,7 +4,8 @@ from xray_vps_manager.core.errors import ConflictError
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.cascade import referenced_outbound_tags
 from xray_vps_manager.xray.config import (
-    effective_routing_field, effective_struct_sections, json_field, json_string_field, json_string_list, routing_rule_list,
+    effective_routing_field, effective_slice_values, effective_struct_sections,
+    json_field, json_string_field, json_string_list, probe_balancers, probe_outbounds, routing_rule_list,
 )
 
 SOCKS_HOST = "127.0.0.1"
@@ -50,29 +51,25 @@ def add_ordinary_inbound(config: dict, tag: str, port: int) -> None:
 
 
 def _reverse_portal_tags(config: dict) -> set[str]:
-    tags: list[str] = []
-    size = 0
-    for section in effective_struct_sections(config, 'reverse'):
-        for key, portals in section.items():
-            if key.casefold() != 'portals':
-                continue
-            if portals is None or portals == []:
-                tags.clear()
-                size = 0
-            elif isinstance(portals, list):
-                # Go декодирует непустой список поверх прежних структур по их индексам.
-                size = len(portals)
-                tags.extend([''] * (size - len(tags)))
-                for index, portal in enumerate(portals):
-                    tags[index] = json_string_field(portal, 'tag', tags[index])
-    return set(tags[:size]) - {''}
+    sections = effective_struct_sections(config, 'reverse')
+    tags = effective_slice_values(sections, 'portals', '', lambda portal, old: json_string_field(portal, 'tag', old))
+    return set(tags) - {''}
 
 
 def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> dict:
     """Копия маршрута с тестовыми входами и отдельными журналами, без служб API."""
     from copy import deepcopy
     probe = deepcopy(config)
-    inbounds = [item for item in probe.get('inbounds', []) if item.get('tag') in inbound_tags]
+    inbounds = []
+    selected_tags = set()
+    for item in probe.get('inbounds', []):
+        tag = json_string_field(item, 'tag')
+        if tag not in inbound_tags:
+            continue
+        if tag in selected_tags:
+            raise ConflictError(f'Temporary SOCKS inbound tag is ambiguous: {tag}.')
+        selected_tags.add(tag)
+        inbounds.append(item)
     api_tag = ''
     for section in effective_struct_sections(probe, 'api'):
         api_tag = json_string_field(section, 'tag', api_tag)
@@ -80,18 +77,20 @@ def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> di
     if api_tag and rules:
         rules[:] = [rule for rule in rules if json_string_field(rule, 'outboundTag') != api_tag]
     portals = _reverse_portal_tags(probe)
-    references = referenced_outbound_tags(probe)
-    references.update(json_string_field(rule, 'outboundTag') for rule in rules)
-    selectors = tuple(
-        selector for balancer in effective_routing_field(probe, 'balancers') or ()
-        for selector in json_string_list(json_field(balancer, 'selector'))
-    )
-    required_portals = portals & references | {tag for tag in portals if tag.startswith(selectors)}
-    if required_portals:
-        raise ConflictError(
-            f"Cannot probe routing that references reverse portals: {', '.join(sorted(required_portals))}. "
-            "Temporary Xray cannot reuse the live reverse connection; it was not started."
+    if portals:
+        balancers = probe_balancers(probe)
+        references = referenced_outbound_tags({'outbounds': probe_outbounds(probe)}, balancers=balancers)
+        references.update(json_string_field(rule, 'outboundTag') for rule in rules)
+        selectors = tuple(
+            selector for balancer in balancers
+            for selector in balancer.get('selector') or ()
         )
+        required_portals = portals & references | {tag for tag in portals if tag.startswith(selectors)}
+        if required_portals:
+            raise ConflictError(
+                f"Cannot probe routing that references reverse portals: {', '.join(sorted(required_portals))}. "
+                "Temporary Xray cannot reuse the live reverse connection; it was not started."
+            )
     for key in tuple(probe):
         if key.casefold() in {'api', 'stats', 'metrics', 'reverse', 'inbounds', 'log'}:
             del probe[key]

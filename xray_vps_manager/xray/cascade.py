@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from xray_vps_manager.xray.config import effective_routing_field, json_field, json_string_field, literal_port_ranges
@@ -74,9 +75,11 @@ def _xhttp_download_dialer(stream: dict) -> str:
     return json_string_field(json_field(download, "sockopt"), "dialerProxy")
 
 
-def referenced_outbound_tags(config: dict) -> set[str]:
+def referenced_outbound_tags(config: dict, *, balancers: Iterable[dict] | None = None) -> set[str]:
     """Зависимости outbound и запасные маршруты балансеров."""
-    tags = {balancer_fallback_tag(item) for item in effective_routing_field(config, "balancers") or ()}
+    if balancers is None:
+        balancers = effective_routing_field(config, "balancers") or ()
+    tags = {balancer_fallback_tag(item) for item in balancers}
     for outbound in json_field(config, "outbounds") or ():
         tags.add(json_string_field(json_field(outbound, "proxySettings"), "tag"))
         stream = json_field(outbound, "streamSettings") or {}

@@ -22,7 +22,7 @@ from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError
 from xray_vps_manager.routing import route_test
 from xray_vps_manager.xray import socks, warp as warp_config
-from xray_vps_manager.xray.config import effective_routing_field
+from xray_vps_manager.xray.config import effective_routing_field, probe_outbounds
 
 FIXTURES = Path(__file__).parent / 'fixtures/routing'
 IP_URLS = ('https://ifconfig.me/ip', 'https://icanhazip.com', 'https://checkip.amazonaws.com')
@@ -87,6 +87,81 @@ class IsolatedProbeConfigTests(TestCase):
                     expected = socks.isolated_config(canonical, {'probe'}, '/tmp/test-probe-access.log')
                     self.assertEqual(socks.isolated_config(config, {'probe'}, '/tmp/test-probe-access.log'), expected)
                 self.assertEqual(config, original)
+
+    def test_reverse_guard_reads_inherited_outbound_links(self):
+        base = {'inbounds': [socks.inbound('probe', 10808)],
+                'routing': {'rules': [{'type': 'field', 'OutboundTag': 'relayed'}]}}
+        direct = {'tag': 'direct', 'protocol': 'freedom'}
+        relayed = {'tag': 'relayed', 'protocol': 'freedom'}
+        portal = 'portal-live'
+        log_path = '/tmp/test-probe-access.log'
+        for late_proxy, effective_target, live_portal, guarded in (
+            ({'TransportLayer': True}, portal, True, True),
+            ({'TransportLayer': True}, portal, False, False),
+            ({'TransportLayer': True, 'Tag': 'direct'}, 'direct', True, False),
+        ):
+            with self.subTest(late_proxy=late_proxy, live_portal=live_portal):
+                first = [direct, {**relayed, 'proxySettings': {'tag': portal}}]
+                late = [None, {'ProxySettings': late_proxy}]
+                effective = [direct, {**relayed, 'proxySettings': {'tag': effective_target, 'transportLayer': True}}]
+                common = base.copy()
+                if live_portal:
+                    common['reverse'] = {'portals': [{'tag': portal, 'domain': 'portal.fixture.invalid'}]}
+                else:
+                    ordinary = {'tag': portal, 'protocol': 'freedom'}
+                    first.append(ordinary)
+                    late.append(None)
+                    effective.append(ordinary)
+                canonical = {**common, 'outbounds': effective}
+                split = {**common, 'outbounds': first, 'Outbounds': late}
+                reverse_order = {**common, 'Outbounds': first, 'outbounds': late}
+                self.assertEqual(probe_outbounds(split), probe_outbounds(canonical))
+                configs = (canonical, split, reverse_order)
+                originals = deepcopy(configs)
+                for config in configs:
+                    if guarded:
+                        with self.assertRaisesRegex(ConflictError, 'references reverse portals: portal-live'):
+                            socks.isolated_config(config, {'probe'}, log_path)
+                    else:
+                        probe = socks.isolated_config(config, {'probe'}, log_path)
+                        self.assertEqual(probe_outbounds(probe), probe_outbounds(canonical))
+                        self.assertEqual(probe['routing'], base['routing'])
+                        self.assertNotIn('reverse', probe)
+                self.assertEqual(configs, originals)
+
+    def test_reverse_guard_reads_inherited_balancer_links(self):
+        base = {'inbounds': [socks.inbound('probe', 10808)],
+                'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}],
+                'reverse': {'portals': [{'tag': 'portal-live', 'domain': 'portal.fixture.invalid'}]}}
+        rules = [{'type': 'field', 'balancerTag': 'pool'}]
+        log_path = '/tmp/test-probe-access.log'
+        for early, late, effective, guarded in (
+            ({'selector': ['portal-']}, {}, {'selector': ['portal-']}, True),
+            ({'selector': ['direct'], 'fallbackTag': 'portal-live'}, {},
+             {'selector': ['direct'], 'fallbackTag': 'portal-live'}, True),
+            ({'selector': ['portal-']}, {'Selector': ['direct']}, {'selector': ['direct']}, False),
+            ({'selector': ['direct'], 'fallbackTag': 'portal-live'}, {'FallbackTag': ''},
+             {'selector': ['direct'], 'fallbackTag': ''}, False),
+        ):
+            with self.subTest(early=early, late=late):
+                first = {'rules': rules, 'balancers': [{'tag': 'pool', **early}]}
+                second = {'Balancers': [{'Strategy': {'Type': 'random'}, **late}]}
+                canonical = {'rules': rules, 'balancers': [{'tag': 'pool', 'strategy': {'type': 'random'}, **effective}]}
+                configs = (
+                    {**base, 'routing': canonical},
+                    {**base, 'routing': first, 'Routing': second},
+                    {**base, 'Routing': first, 'routing': second},
+                )
+                originals = deepcopy(configs)
+                for config in configs:
+                    if guarded:
+                        with self.assertRaisesRegex(ConflictError, 'references reverse portals: portal-live'):
+                            socks.isolated_config(config, {'probe'}, log_path)
+                    else:
+                        probe = socks.isolated_config(config, {'probe'}, log_path)
+                        self.assertEqual(effective_routing_field(probe, 'rules'), rules)
+                        self.assertNotIn('reverse', probe)
+                self.assertEqual(configs, originals)
 
     def test_copy_replaces_all_aliases_of_inbounds_and_log(self):
         inbound = socks.inbound('probe', 10808)

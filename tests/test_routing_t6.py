@@ -2162,14 +2162,26 @@ class RoutingT6Tests(TestCase):
         self.path.write_text(json.dumps(config))
         geoip_warning.enable_region("RU")
         self.assert_warning("RU", "warp-out")
+        original = self.path.read_bytes()
 
-        self.cli("warp", "create", processes=(1, 1), backups=1)
+        for split in (False, True):
+            with self.subTest(split=split):
+                config = json.loads(original)
+                if split:
+                    config["Routing"] = {"Balancers": [{"Strategy": {"Type": "random"}}]}
+                else:
+                    config["routing"]["balancers"][0]["strategy"] = {"type": "random"}
+                self.path.write_text(json.dumps(config))
 
-        config = self.box.config()
-        outbound = bypass_config.outbound_by_tag(config, "warp-out")
-        self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "profile.example:2408")
-        self.assertEqual(cascade_config.effective_catchall_rule(config), rule)
-        self.assert_warning("RU", "warp-out")
+                self.cli("warp", "create", processes=(1, 1), backups=1)
+
+                applied = self.box.config()
+                outbound = bypass_config.outbound_by_tag(applied, "warp-out")
+                self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "profile.example:2408")
+                self.assertEqual(cascade_config.effective_catchall_rule(applied), rule)
+                self.assertEqual(applied["routing"]["balancers"], config["routing"]["balancers"])
+                self.assertEqual(applied.get("Routing"), config.get("Routing"))
+                self.assert_warning("RU", "warp-out")
 
     def legacy_warp_warning_config(self):
         self.add_bypass("DE")

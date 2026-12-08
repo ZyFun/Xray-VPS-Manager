@@ -18,7 +18,7 @@ from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes, warp
 from xray_vps_manager.xray.config import (
-    effective_routing_field, json_field, json_string_field, routing_member, routing_rule_list,
+    effective_routing_field, json_field, json_string_field, probe_balancers, routing_member, routing_rule_list,
 )
 
 BYPASS_TAG_PREFIX = "bypass-"
@@ -405,7 +405,7 @@ class RoutingTargetIndex:
 
     @cached_property
     def _balancers(self) -> dict[str, dict]:
-        return self._by_tag(effective_routing_field(self.config, "balancers") or ())
+        return self._by_tag(probe_balancers(self.config))
 
     @staticmethod
     def _by_tag(items: Iterable[dict]) -> dict[str, dict]:
@@ -427,16 +427,12 @@ class RoutingTargetIndex:
         balancer = self._balancers.get(tag) if tag else None
         if balancer is None:
             return BalancerSources(tag or "", {}, "")
-        selectors = json_field(balancer, "selector")
-        if isinstance(selectors, str):
-            selectors = selectors.split(",")
         selected = set()
-        for prefix in selectors or ():
-            if isinstance(prefix, str):
-                i = bisect_left(self._sorted_tags, prefix)
-                while i < len(self._sorted_tags) and self._sorted_tags[i].startswith(prefix):
-                    selected.add(self._sorted_tags[i])
-                    i += 1
+        for prefix in balancer["selector"]:
+            i = bisect_left(self._sorted_tags, prefix)
+            while i < len(self._sorted_tags) and self._sorted_tags[i].startswith(prefix):
+                selected.add(self._sorted_tags[i])
+                i += 1
         fallback = cascade_config.balancer_fallback_tag(balancer)
         if fallback in self.outbounds:
             selected.add(fallback)

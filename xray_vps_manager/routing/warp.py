@@ -344,8 +344,9 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
             sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer, require_bypass_state=True)
         return config
 
-    with probe_config(probe, [item["tag"] for item in probe["inbounds"]
-                              if item.get("port") in ports]):
+    # Построитель добавляет по одному временному входу в конец списка на каждый выделенный порт.
+    added_inbounds = probe["inbounds"][-len(ports):]
+    with probe_config(probe, [xray_config.json_string_field(item, "tag") for item in added_inbounds]):
         finalize()
     applied = _apply_warp_route(config, reason="WARP endpoint", history=history, before_install=before_install)
     return selected, applied
