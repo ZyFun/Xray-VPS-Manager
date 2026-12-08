@@ -13,7 +13,7 @@ import time
 from subprocess import CalledProcessError, TimeoutExpired
 
 from xray_vps_manager.core import clock, fs, paths, process, systemd
-from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError, ProbePortConflict
 
 CONFIG_BACKUP_KEEP = 20
 
@@ -411,7 +411,7 @@ def isolated_probe(config: dict, inbound_tags: set[str], *, ready_timeout: float
                 if item.get('listen') != socks.SOCKS_HOST or item.get('protocol') != 'socks':
                     raise ConflictError('Temporary inbound must be local SOCKS.')
                 if process.tcp_port_in_use(item['port'], socks.SOCKS_HOST):
-                    raise ConflictError(f"Temporary SOCKS port conflict: {item['port']}")
+                    raise ProbePortConflict(f"Temporary SOCKS port conflict: {item['port']}")
             try:
                 identity = systemd.xray_execution_identity()
                 command = identity.command([str(paths.paths().xray_bin), 'run', '-config', str(root / 'config.json')])
