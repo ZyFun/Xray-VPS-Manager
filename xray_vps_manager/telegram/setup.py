@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import closing
 from datetime import datetime, timezone
 
 from xray_vps_manager.activity import repository as activity_repository
@@ -12,11 +13,13 @@ from xray_vps_manager.core.errors import ConflictError
 from xray_vps_manager.xray import apply as xray_apply
 from xray_vps_manager.core.locks import manager_lock, telegram_poller_lock
 from xray_vps_manager.core.paths import CONFIG_PATH
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import cascades as sqlite_cascades
 from xray_vps_manager.telegram import api, bot_commands, poller, settings
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray.config import ensure_api_rule_first
 
-TELEGRAM_SOCKS_TAG = "telegram-bot-socks"
+TELEGRAM_SOCKS_TAG = cascade_config.TELEGRAM_SOCKS_TAG
 TELEGRAM_SOCKS_HOST = api.TELEGRAM_SOCKS_HOST
 TELEGRAM_SOCKS_PORT = api.TELEGRAM_SOCKS_PORT
 MANAGER_LOCK_TIMEOUT = 60
@@ -68,8 +71,8 @@ def telegram_proxy_configured(config):
     return has_inbound and has_route
 
 
-def ensure_telegram_proxy_config(config):
-    cascade_tag = cascade_config.selected_cascade_tag(config)
+def ensure_telegram_proxy_config(config, *, history: tuple[str, ...] = ()):
+    cascade_tag = cascade_config.selected_cascade_tag(config, history)
     if not cascade_tag:
         raise RuntimeError("Cascade outbound is not configured. Add cascade first or use direct Telegram route mode.")
 
@@ -102,7 +105,12 @@ def apply_route_mode(mode):
         db = settings.load_db_sql()
         previous_mode = db.get("routeMode", "direct")
         config = load_config()
-        cascade_tag = ensure_telegram_proxy_config(config) if mode == "cascade" else ""
+        history = ()
+        if mode == "cascade" and not cascade_config.active_cascade_tag(config):
+            with database.report_errors(), closing(database.connect(read_only=True)) as connection:
+                record = sqlite_cascades.activation_history_record(connection)
+                history = sqlite_cascades.activation_history_tags(record)
+        cascade_tag = ensure_telegram_proxy_config(config, history=history) if mode == "cascade" else ""
         changed = True if mode == "cascade" else remove_telegram_proxy_config(config)
         changed = ensure_api_rule_first(config) or changed
         try:

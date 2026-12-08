@@ -166,6 +166,7 @@ class MenuXrayActionsTests(unittest.TestCase):
                     self.assertIn("MANAGER BACKUPS", result.stdout)
 
     def test_cascade_menu_lists_selects_tests_and_removes_without_child_cli(self) -> None:
+        """VIREI-230: main остаётся №1 после выбора backup, видимый номер используется для теста и удаления."""
         with Sandbox() as box, runtime(box):
             for name in ("main", "backup"):
                 added = box.run_cli("cascade", "add", name, stdin=CASCADE_LINK)
@@ -176,11 +177,14 @@ class MenuXrayActionsTests(unittest.TestCase):
             box.processes.script({"/usr/local/bin/xray version": box.processes.ok("Xray 26.1.1\n")})
 
             # Маршрутизация → Каскад: список, выбор backup, проба main, удаление main.
-            result = box.run_menu(("3", "1", "1", "3", "2", "5", "y", "2", "6", "2", "0", "0", "0"))
+            result = box.run_menu(("3", "1", "1", "3", "2", "5", "y", "1", "6", "1", "0", "0", "0"))
             self.assertEqual(result.exit_code, 0, result.stderr)
             self.assertEqual(result.stderr, "")
             self.assertIn("Current catch-all route: cascade-main", result.stdout)
             self.assertIn("Active cascade: backup (cascade-backup)", result.stdout)
+            after_selection = result.stdout.split("Active cascade: backup (cascade-backup)", 1)[1]
+            self.assertRegex(after_selection, r"\| 1 \| main\s+\| main\s+\| cascade-main\s+\| -\s+\|")
+            self.assertRegex(after_selection, r"\| 2 \| backup\s+\| backup\s+\| cascade-backup\s+\| active \|")
             self.assertIn("Testing outbound through Xray cascade: cascade-main", result.stdout)
             self.assertIn("Cascade removed: main (cascade-main)", result.stdout)
             self.assertFalse(any(argv[0] == "xray-set-cascade" for argv in box.processes.calls))

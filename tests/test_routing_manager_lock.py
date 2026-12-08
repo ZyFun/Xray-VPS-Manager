@@ -744,7 +744,11 @@ class ExecStopTrafficSyncTests(RoutingLockTestCase):
 
     def test_routing_writes_happen_under_lock(self) -> None:
         checks = {
-            "routing/cascade.py": ({"apply_config", "apply_route_config", "probe_config", "save_db"}, ("_restore_route_records",)),
+            "routing/cascade.py": (
+                {"apply_config", "apply_route_config", "probe_config", "save_db", "write_client_change",
+                 "save_activation_history", "restore_metadata_record"},
+                ("_restore_route_records",),
+            ),
             "routing/bypass.py": (
                 {"apply_route", "apply_config", "write_env", "_probe", "upsert_route", "set_enabled", "delete_route"},
                 ("_restore_records",),

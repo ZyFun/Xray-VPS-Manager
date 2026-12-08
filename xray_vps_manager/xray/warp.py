@@ -287,7 +287,7 @@ def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, 
 
 def catchall_to_restore(config: dict) -> str:
     """Запомнить заменяемое правило, сохранив приоритет отдельного пользовательского."""
-    for rule in cascade_config.routing_rules(config):
+    for rule in config.get("routing", {}).get("rules", []):
         if is_managed_catchall_rule(rule):
             return rule["outboundTag"]
     return cascade_config.effective_catchall_tag(config)
@@ -300,26 +300,31 @@ def enable_warp_route(config: dict, outbound: dict) -> None:
     cascade_config.replace_managed_catchall_route(config, WARP_OUTBOUND_TAG)
 
 
-def disable_warp_route(config: dict, previous_catchall: str | None = None) -> bool:
+def disable_warp_route(
+    config: dict, previous_catchall: str | None = None, *, cascade_history: tuple[str, ...] = (),
+) -> bool:
     changed = remove_temporary_warp_test_config(config)
     changed = cascade_config.ensure_direct_first(config) or changed
     rules = cascade_config.routing_rules(config)
     for index, rule in enumerate(rules):
         if not cascade_config.is_xray_catchall_rule(rule, WARP_OUTBOUND_TAG):
             continue
+        was_effective = rule is cascade_config.effective_catchall_rule(config)
         kept = [candidate for candidate in rules[index + 1:]
                 if not cascade_config.is_xray_catchall_rule(candidate, WARP_OUTBOUND_TAG)]
         other_rules = [*rules[:index], *kept]
         if previous_catchall is None or (previous_catchall and not any(
             outbound.get("tag") == previous_catchall for outbound in config.get("outbounds", [])
         )):
-            previous_catchall = cascade_config.first_cascade_tag(config)
+            previous_catchall = cascade_config.selected_cascade_tag(config, cascade_history)
         if previous_catchall and not any(
             is_managed_catchall_rule(candidate) or cascade_config.is_xray_catchall_rule(candidate, previous_catchall)
             for candidate in other_rules
         ):
             other_rules.insert(index, {**rule, "outboundTag": previous_catchall})
         config["routing"]["rules"] = other_rules
+        if was_effective and (restored := cascade_config.effective_cascade_tag(config)):
+            cascade_config.sync_telegram_cascade_rules(config, restored, managed_only=True)
         return True
     return changed
 

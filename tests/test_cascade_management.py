@@ -77,6 +77,7 @@ class CascadeManagementTests(unittest.TestCase):
         self.assertEqual(catchalls, ["cascade-upstream"])
 
     def test_multiple_cascades_are_kept_and_active_can_switch(self) -> None:
+        """VIREI-230: use переключает catch-all и сохраняет порядок каскадов."""
         config = base_config()
         cascade_routing.configure_cascade(config, cascade_outbound("main"))
         cascade_routing.configure_cascade(config, cascade_outbound("backup"))
@@ -88,7 +89,7 @@ class CascadeManagementTests(unittest.TestCase):
         cascade_routing.set_active_cascade(config, "cascade-backup")
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-backup")
-        self.assertEqual(cascade_config.cascade_tags(config)[0], "cascade-backup")
+        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-main", "cascade-backup"])
 
     def test_adding_later_cascade_keeps_disabled_cascade_route_disabled(self) -> None:
         config = base_config()

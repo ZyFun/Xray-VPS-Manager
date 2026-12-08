@@ -30,7 +30,7 @@ from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import settings as sqlite_settings
-from xray_vps_manager.routing.cascade import load_route_db, sync_geoip_warning_outbounds
+from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db, sync_geoip_warning_outbounds
 from xray_vps_manager.routing.route_test import ProbeFailed, add_forced_inbound, curl_probe, probe_config
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config, client_routes, config as xray_config
@@ -66,6 +66,7 @@ ConfirmPin = Callable[[Path, str], bool]
 class CatchallHistory:
     before: str | None
     after: str | None
+    cascades: CascadeHistory | None = None
 
 
 def _read_previous_catchall(connection) -> str | None:
@@ -82,9 +83,11 @@ def _read_previous_catchall(connection) -> str | None:
     return tag
 
 
-def _load_previous_catchall() -> str | None:
-    with database.report_errors(), closing(database.connect(read_only=True)) as connection:
-        return _read_previous_catchall(connection)
+def _load_warp_and_cascade_history(config: dict, target: str | None = None) -> CatchallHistory:
+    with database.report_errors(), closing(database.connect()) as connection:
+        previous = _read_previous_catchall(connection)
+        cascades = CascadeHistory.read(connection, config)
+        return CatchallHistory(previous, target, cascades)
 
 
 def _write_previous_catchall(connection, tag: str | None) -> None:
@@ -109,7 +112,12 @@ def _apply_warp_route(
     update_clients = db is not None and db != db.original
     save_history = history is not None and history.after is not None
     clear_history = history is not None and history.before is not None and history.after is None
-    if not (update_clients or save_history or clear_history):
+    cascades = history.cascades if history is not None else None
+    tags = cascade_config.applied_cascade_history(config, cascades.recent) if cascades else ()
+    update_cascades = cascades is not None and tags != cascades.recent
+    recover_cascades = cascades is not None and cascades.original is not None
+    durable = save_history or clear_history or update_cascades or recover_cascades
+    if not (update_clients or durable):
         return apply_config(config, reason=reason)
 
     cancellation = (
@@ -140,9 +148,13 @@ def _apply_warp_route(
 
         def prepare_history() -> None:
             nonlocal original
-            original = paths().config.read_bytes()
-            with database.report_errors(), database.write_session(durable=True) as connection:
-                change_history(connection)
+            if save_history:
+                original = paths().config.read_bytes()
+            if cascades is not None:
+                cascades.prepare(change_history if save_history else None)
+            elif save_history:
+                with database.report_errors(), database.write_session(durable=True) as connection:
+                    change_history(connection)
 
         def restore_history(connection) -> None:
             current = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
@@ -156,9 +168,11 @@ def _apply_warp_route(
 
         def restore_after_apply() -> None:
             nonlocal history_before
-            with database.report_errors(), database.write_session(durable=clear_history) as connection:
+            with database.report_errors(), database.write_session(durable=clear_history or update_cascades) as connection:
                 if writes_complete and client_undo is not None:
                     client_undo.restore(connection)
+                if writes_complete and update_cascades:
+                    cascades.restore(connection)
                 if clear_history:
                     if not writes_complete:
                         if _read_previous_catchall(connection) != history.before:
@@ -171,7 +185,7 @@ def _apply_warp_route(
                 if clear_history or writes_complete:
                     # Без подтверждённой истории нельзя вновь устанавливать конфиг с WARP.
                     restore_after_apply()
-                restore_config_backup(applied.backup, durable=clear_history or save_history)
+                restore_config_backup(applied.backup, durable=durable)
             if save_history and history_after is not None:
                 path = paths().config
                 if path.read_bytes() != original:
@@ -184,28 +198,30 @@ def _apply_warp_route(
         try:
             try:
                 applied = apply_config(config, reason=reason, on_applied=remember_apply,
-                                       before_install=prepare_history if save_history else None,
-                                       durable=save_history or clear_history)
+                                       before_install=prepare_history if save_history or recover_cascades else None,
+                                       durable=durable)
             except ApplyConfigError as error:
                 # Ошибку собственного применения компенсирует apply_config.
                 applied = None
                 if isinstance(error.__cause__, Cancelled):
                     error.exit_code = error.__cause__.exit_code
                 raise
-            if not (update_clients or clear_history):
+            if not (update_clients or clear_history or update_cascades):
                 return applied
-            with database.report_errors(), database.write_session(durable=clear_history) as connection:
+            with database.report_errors(), database.write_session(durable=clear_history or update_cascades) as connection:
                 if update_clients:
                     client_undo = repository.write_client_change(connection, db, db.original, undo_resources=resources)
                 if clear_history:
                     change_history(connection)
+                if update_cascades:
+                    cascades.written = cascades.write(connection, tags)
                 writes_complete = True
             return applied
         except BaseException as error:
             uncertain = isinstance(error, ApplyConfigError) and error.stage == "rollback"
             if applied is None and (history_after is None or uncertain):
                 raise
-            if save_history or clear_history:
+            if durable:
                 actions = [("Возврат маршрута WARP", rollback_history_and_config)]
             else:
                 actions = [("Конфигурация Xray", lambda: restore_config_backup(applied.backup))]
@@ -595,7 +611,7 @@ def enable(*, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = No
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
         config = _load_config()
         current = warp_config.catchall_to_restore(config)
-        history = None if current == WARP_OUTBOUND_TAG else CatchallHistory(_load_previous_catchall(), current)
+        history = None if current == WARP_OUTBOUND_TAG else _load_warp_and_cascade_history(config, current)
         result = apply_endpoint_route(
             config, read_profile_outbound(), lambda outbound: warp_config.enable_warp_route(config, outbound),
             required=True, progress=progress, history=history,
@@ -609,9 +625,12 @@ def enable(*, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = No
         return result
 
 
-def disable_warp_route(config: dict, db, previous_catchall: str | None = None, *, remove_outbound=False) -> bool:
+def disable_warp_route(
+    config: dict, db, previous_catchall: str | None = None, *,
+    cascade_history: tuple[str, ...] = (), remove_outbound=False,
+) -> bool:
     previous_balancer = bypass_config.effective_balancer_sources(config)
-    changed = warp_config.disable_warp_route(config, previous_catchall)
+    changed = warp_config.disable_warp_route(config, previous_catchall, cascade_history=cascade_history)
     removed = remove_outbound and warp_config.remove_warp_outbound(config)
     if db is not None:
         # При включённом WARP клиентские правила убраны, выбранные каскады остались в БД.
@@ -623,19 +642,20 @@ def disable_warp_route(config: dict, db, previous_catchall: str | None = None, *
     return changed or removed or warnings_changed
 
 
-def remove_warp(config: dict, db, previous_catchall: str | None = None) -> bool:
-    return disable_warp_route(config, db, previous_catchall, remove_outbound=True)
+def remove_warp(config: dict, db, previous_catchall: str | None = None, *, cascade_history: tuple[str, ...] = ()) -> bool:
+    return disable_warp_route(config, db, previous_catchall, cascade_history=cascade_history, remove_outbound=True)
 
 
 def disable(*, progress: Report) -> tuple[bool, str, bool]:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
         config = _load_config()
         db = load_route_db()
-        previous = _load_previous_catchall()
-        if not disable_warp_route(config, db, previous) and previous is None:
+        history = _load_warp_and_cascade_history(config)
+        changed = disable_warp_route(config, db, history.before, cascade_history=history.cascades.recent)
+        if not changed and history.before is None:
             progress("WARP route is already disabled.")
             return verify_disabled(progress=progress)
-        applied, verification = apply_disabled_route(config, db, CatchallHistory(previous, None))
+        applied, verification = apply_disabled_route(config, db, history)
         progress("WARP route is disabled.")
         if cascade_config.effective_catchall_rule(config) is not None:
             progress(f"Catch-all traffic restored to {cascade_config.effective_route_label(config)}.")
@@ -650,10 +670,11 @@ def remove(*, progress: Report) -> None:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
         config = _load_config()
         db = load_route_db()
-        previous = _load_previous_catchall()
-        changed = remove_warp(config, db, previous) or previous is not None
+        history = _load_warp_and_cascade_history(config)
+        changed = remove_warp(config, db, history.before, cascade_history=history.cascades.recent)
+        changed = changed or history.before is not None
         if changed:
-            applied = _apply_warp_route(config, reason="WARP remove", db=db, history=CatchallHistory(previous, None))
+            applied = _apply_warp_route(config, reason="WARP remove", db=db, history=history)
     if changed:
         progress("WARP outbound removed from Xray config. Local wgcf profile files were kept.")
         progress(f"Backup: {applied.backup}")

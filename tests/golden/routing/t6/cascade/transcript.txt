@@ -49,8 +49,8 @@ stdout:
 +-+-+-+-+-+-+
 |#|Name|Country|Tag|Route|Address|
 +-+-+-+-+-+-+
-|1|west|Другая страна|cascade-west|active|example.com:443|
-|2|north|Финляндия|cascade-north|-|cascade.example.com:443|
+|1|north|Финляндия|cascade-north|-|cascade.example.com:443|
+|2|west|Другая страна|cascade-west|active|example.com:443|
 +-+-+-+-+-+-+
 Current catch-all route: cascade-west
 stderr:

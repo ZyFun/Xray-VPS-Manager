@@ -204,20 +204,31 @@ def _tcp_listen_host(inbound: dict[str, Any]) -> str | None:
     return None if listen.startswith("@") or PurePosixPath(listen).is_absolute() else listen
 
 
+def literal_port_ranges(value: object) -> Iterator[tuple[int, int] | None]:
+    """Каждый указанный диапазон. None сохраняет факт, что порт не определён литералом."""
+    for part in str(value).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        start, separator, end = part.partition("-")
+        if not start.isdecimal() or (separator and not end.isdecimal()):
+            yield None
+            continue
+        try:
+            bounds = int(start), int(end or start)
+        except ValueError:
+            bounds = None
+        yield bounds
+
+
 def inbound_port_ranges(config: dict[str, Any], *, require_tcp: bool = False) -> Iterator[tuple[int, int]]:
     """Литеральные порты inbound из конфига в виде включительных диапазонов."""
     for inbound in config.get("inbounds", []):
         if require_tcp and _tcp_listen_host(inbound) is None:
             continue
-        for part in str(inbound.get("port", "")).split(","):
-            start, _, end = part.strip().partition("-")
-            if not start.isdecimal() or (end and not end.isdecimal()):
-                continue
-            try:
-                bounds = int(start), int(end or start)
-            except ValueError:
-                continue
-            yield bounds
+        for bounds in literal_port_ranges(inbound.get("port", "")):
+            if bounds is not None:
+                yield bounds
 
 
 def inbound_listen_endpoints(config: dict[str, Any]) -> list[tuple[str, int]]:

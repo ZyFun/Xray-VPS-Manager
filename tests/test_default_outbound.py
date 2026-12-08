@@ -379,9 +379,9 @@ class EnsureDirectFirstTests(unittest.TestCase):
 
 
 class ActiveCascadeOrderTests(DefaultOutboundTestCase):
-    """Активный каскад — первый среди `cascade-*` (решение VIREI-64, до VIREI-230), `direct` — первый outbound."""
+    """VIREI-230: выбор каскада не переставляет outbounds, direct остаётся первым."""
 
-    def test_use_moves_cascade_first_among_cascades_only(self) -> None:
+    def test_use_keeps_original_cascade_order(self) -> None:
         config = install_config()
         add_cascade(config, "main")
         add_cascade(config, "backup")
@@ -389,7 +389,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-backup")
 
         self.assertEqual(outbound_tags(config)[0], "direct")
-        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-backup", "cascade-main"])
+        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-main", "cascade-backup"])
 
     def test_warp_disable_restores_last_selected_cascade(self) -> None:
         config = install_config()
@@ -398,7 +398,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-backup")
         enable_warp(config)
 
-        warp.disable_warp_route(config)
+        warp.disable_warp_route(config, previous_catchall="cascade-backup")
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-backup")
         self.assertEqual(outbound_tags(config)[0], "direct")
@@ -410,7 +410,7 @@ class ActiveCascadeOrderTests(DefaultOutboundTestCase):
         cascade_routing.set_active_cascade(config, "cascade-nl")
         cascade_routing.set_active_cascade(config, "cascade-backup")
 
-        cascade_routing.remove_cascade(config, "cascade-backup")
+        cascade_routing.remove_cascade(config, "cascade-backup", history=("cascade-backup", "cascade-nl", "cascade-main"))
 
         self.assertEqual(cascade_config.active_cascade_tag(config), "cascade-nl")
         self.assertEqual(outbound_tags(config)[0], "direct")
