@@ -939,6 +939,15 @@ def check_torrent_policy(diag):
     return "BitTorrent traffic is allowed by current settings"
 
 
+def _has_vless_endpoint(outbound):
+    settings = json_field(outbound, "settings")
+    server = settings
+    if json_field(settings, "address") is None:
+        vnext = json_field(settings, "vnext")
+        server = vnext[0] if isinstance(vnext, list) and vnext else None
+    return bool(json_field(server, "address") and json_field(server, "port"))
+
+
 def check_cascade_config(diag):
     config = diag.context["config"]
     outbounds = cascade_config.cascade_outbounds(config)
@@ -949,8 +958,7 @@ def check_cascade_config(diag):
         tag = outbound.get("tag") or "cascade-unknown"
         if outbound.get("protocol") != "vless":
             raise RuntimeError(f"{tag} must use protocol=vless")
-        vnext = outbound.get("settings", {}).get("vnext", [])
-        if not vnext or not vnext[0].get("address") or not vnext[0].get("port"):
+        if not _has_vless_endpoint(outbound):
             raise RuntimeError(f"{tag} has incomplete vnext settings")
     active = cascade_config.active_cascade_tag(config)
     catchall = cascade_config.current_catchall_tag(config)
@@ -1074,8 +1082,7 @@ def check_bypass_config(diag):
         if json_string_field(outbound, "protocol").lower() != "vless":
             issues.append(f"{tag} must use protocol=vless")
             continue
-        vnext = json_field(json_field(outbound, "settings"), "vnext") or []
-        if not vnext or not json_field(vnext[0], "address") or not json_field(vnext[0], "port"):
+        if not _has_vless_endpoint(outbound):
             issues.append(f"{tag} has incomplete vnext settings")
 
     enabled_by_region = {}

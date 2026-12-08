@@ -31,6 +31,8 @@ from xray_vps_manager.caddy import service as caddy_service
 from xray_vps_manager.caddy import sites as caddy_sites
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.xray import apply as xray_apply
+from xray_vps_manager.xray.config import load_config
+from xray_vps_manager.xray.invariants import validate_inbound_references
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
 
@@ -855,6 +857,12 @@ def restore_backup(value):
         # Без sync трафика и активности: их CLI пишут manager.db без manager.lock, а под блокировкой
         # CLI менеджера не вызываем. До блокировки restore только читает архив (67-R01).
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="restore"):
+            try:
+                archived = load_config(temp_dir / "usr/local/etc/xray/config.json")
+                previous = load_config(CONFIG_PATH) if CONFIG_PATH.exists() else None
+                validate_inbound_references(archived, previous)
+            except (ValueError, OSError) as error:
+                raise RestoreError(f"Не удалось проверить конфигурацию перед восстановлением: {error}") from error
             restored, random_tls_messages, failure, units_error = restore_with_writers_stopped(temp_dir)
     except ManagerError as exc:
         # Неполный архив (RestoreError) или занятая блокировка (LockTimeout): ничего ещё не изменено.

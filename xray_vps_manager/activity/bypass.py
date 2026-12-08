@@ -41,15 +41,21 @@ def load_enabled_routes() -> dict[str, dict[str, Any]]:
 
 def append_bypass_risk(
     event: dict[str, Any], config: dict[str, Any] | None = None,
-    *, enabled_routes: dict[str, dict[str, Any]] | None = None,
+    *, enabled_routes: dict[str, dict[str, Any]] | None = None, record_tag: bool = True,
 ) -> dict[str, Any]:
     outbound = str(event.get("outbound") or "")
     if not bypass_config.is_geoip_warning_tag(outbound):
         return event
     current_config = config if config is not None else load_config()
     routes = enabled_routes if enabled_routes is not None else load_enabled_routes()
-    risk = bypass_config.bypass_event_risk(current_config, outbound, enabled_routes=routes)
-    if not risk:
+    region = _warning_region(outbound)
+    if not region:
+        return event
+    tag = bypass_config.configured_bypass_for_warning(current_config, region, enabled_routes=routes)
+    if record_tag:
+        event["bypassTag"] = tag
+    risk = f"{BYPASS_RISK_PREFIX}{region}"
+    if not tag:
         return event
     risks = [str(item) for item in event.get("risks", []) if str(item or "").strip()]
     if risk not in risks:
@@ -65,6 +71,9 @@ def bypass_risks_for_event(
     risks = [str(risk) for risk in event.get("risks") or [] if str(risk).startswith(BYPASS_RISK_PREFIX)]
     if risks:
         return sorted(set(risks))
+    if "bypassTag" in event:
+        region = _warning_region(str(event.get("outbound") or ""))
+        return [f"{BYPASS_RISK_PREFIX}{region}"] if region and event["bypassTag"] else []
     annotated = append_bypass_risk(dict(event), config=config, enabled_routes=enabled_routes)
     return sorted(str(risk) for risk in annotated.get("risks", []) if str(risk).startswith(BYPASS_RISK_PREFIX))
 
@@ -84,10 +93,12 @@ def bypass_tag_for_event(
     region = _warning_region(outbound)
     if not region:
         return ""
-    current_config = config if config is not None else load_config()
+    if "bypassTag" in event:
+        return str(event["bypassTag"] or "")
     if f"{BYPASS_RISK_PREFIX}{region}" in (event.get("risks") or []):
-        # Сохранённая историческая метка не зависит от сегодняшнего состояния доступа.
-        return bypass_config.configured_bypass_for_warning(current_config, region)
+        # Старые строки сохраняли только регион. Имя выхода в момент события уже неизвестно.
+        return "-"
+    current_config = config if config is not None else load_config()
     routes = enabled_routes if enabled_routes is not None else load_enabled_routes()
     return bypass_config.configured_bypass_for_warning(current_config, region, enabled_routes=routes)
 
@@ -137,15 +148,6 @@ def status_rows(config: dict[str, Any] | None = None) -> list[list[Any]]:
     return rows
 
 
-def _active_warning_regions(config: dict[str, Any], enabled_routes: dict[str, dict[str, Any]]) -> set[str]:
-    regions = set()
-    for outbound in bypass_config.warning_tags(config):
-        region = _warning_region(outbound)
-        if region and bypass_config.configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
-            regions.add(region)
-    return regions
-
-
 def event_rows(days_value: str = "7") -> dict[str, Any]:
     try:
         days = max(1, int(days_value or "7"))
@@ -153,26 +155,23 @@ def event_rows(days_value: str = "7") -> dict[str, Any]:
         days = 7
     start, end = activity_time.date_range_from_days(days)
     start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end)
-    config = load_config()
     with _report_snapshot() as (connection, version):
-        rows = _event_rows_from_snapshot(connection, version, config, start_iso, end_iso)
+        rows = _event_rows_from_snapshot(connection, version, start_iso, end_iso)
     return {"start": start, "end": end, "rows": rows}
 
 
-def _event_rows_from_snapshot(connection, version, config, start, end):
-    enabled_routes = sqlite_bypass.list_enabled_routes(connection) if version >= BYPASS_ROUTES_SCHEMA_VERSION else {}
-    alerts = sqlite_activity.list_alert_events(
-        connection, risk_prefix="xray-geoip:", start=start, end=end, limit=10000,
-    ) if version >= ALERT_EVENTS_SCHEMA_VERSION else []
-
+def _event_rows_from_snapshot(connection, version, start, end):
     grouped: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
-    def add_event(event: dict[str, Any]) -> bool:
-        bypass_tag = bypass_tag_for_event(event, config=config, enabled_routes=enabled_routes)
-        if not bypass_tag:
-            return False
-        risks = bypass_risks_for_event(event, config=config, enabled_routes=enabled_routes)
-        region = ",".join(risk.split(":", 1)[1] for risk in risks) or "-"
+    def add_event(event: dict[str, Any], source: str) -> None:
+        region = _warning_region(str(event.get("outbound") or ""))
+        if not region:
+            return
+        tag = event.get("bypassTag")
+        marked = f"{BYPASS_RISK_PREFIX}{region}" in (event.get("risks") or ())
+        if not tag and not marked:
+            return
+        bypass_tag = tag or "-"
         key = (
             str(event.get("client") or "-"),
             str(event.get("host") or "-"),
@@ -188,33 +187,26 @@ def _event_rows_from_snapshot(connection, version, config, start, end):
                 "port": key[2],
                 "region": key[3],
                 "bypassTag": key[4],
-                "events": 0,
+                "alerts": 0,
+                "details": 0,
                 "last": str(event.get("time") or ""),
             },
         )
-        row["events"] += int(event.get("event_count") or 1)
+        row[source] += int(event.get("event_count") or 1)
+        row["events"] = max(row["alerts"], row["details"])
         row["last"] = max(str(row.get("last") or ""), str(event.get("last_seen_at") or event.get("time") or ""))
-        return True
 
-    alert_outbounds = set()
-    unclassified_alerts = False
-    for event in alerts:
-        if add_event(event):
-            alert_outbounds.add(str(event.get("outbound") or ""))
-        else:
-            unclassified_alerts = True
-
-    if not grouped or unclassified_alerts:
-        for event in sqlite_activity.iter_bypass_events(
-            connection,
-            start=start,
-            end=end,
-            active_regions=_active_warning_regions(config, enabled_routes),
-            excluded_outbounds=alert_outbounds,
-            warning_prefix=bypass_config.GEOIP_WARNING_OUTBOUND_PREFIX,
-            risk_prefix=BYPASS_RISK_PREFIX,
-            region_for_warning=_warning_region,
-        ):
-            add_event(event)
+    if version >= ALERT_EVENTS_SCHEMA_VERSION:
+        for event in sqlite_activity.iter_bypass_alerts(connection, start, end, _warning_region):
+            add_event(event, "alerts")
+    for event in sqlite_activity.iter_bypass_events(
+        connection,
+        start=start,
+        end=end,
+        warning_prefix=bypass_config.GEOIP_WARNING_OUTBOUND_PREFIX,
+        risk_prefix=BYPASS_RISK_PREFIX,
+        region_for_warning=_warning_region,
+    ):
+        add_event(event, "details")
 
     return sorted(grouped.values(), key=lambda row: (row["client"], row["last"], row["events"]), reverse=True)

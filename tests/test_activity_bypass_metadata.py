@@ -7,7 +7,7 @@ from datetime import date
 from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
-from tests.test_default_outbound import CASCADE_LINK
+from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.activity import backfill, bypass, repository, sync
 from xray_vps_manager.db import database, schema
@@ -16,11 +16,11 @@ from xray_vps_manager.routing import geoip_warning
 
 
 class ActivityBypassMetadataTests(TestCase):
-    def prepare(self, box, operation=()):
+    def prepare(self, box, operation=(), *, bypass_link=CASCADE_LINK):
         result = box.run_cli("cascade", "add", "main", "--country", "Финляндия", stdin=CASCADE_LINK + "\n")
         self.assertEqual(result.exit_code, 0, result.stderr)
         geoip_warning.enable_region("RU")
-        result = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=CASCADE_LINK + "\n")
+        result = box.run_cli("bypass", "add", "edge", "--region", "RU", stdin=bypass_link + "\n")
         self.assertEqual(result.exit_code, 0, result.stderr)
         if operation:
             result = box.run_cli("bypass", operation[0], "edge", *operation[1:])
@@ -73,6 +73,25 @@ class ActivityBypassMetadataTests(TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(item.name for item in path.parent.iterdir()), neighbours)
 
+    def test_cascade_diagnostic_selection_only_reads_legacy_database(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            path = box.paths.manager_db.with_name("legacy-cascades.db")
+            for version in (1, 7):
+                with self.subTest(version=version):
+                    with self.legacy_database(path, version):
+                        pass
+                    before = path.read_bytes()
+                    with mock.patch.object(database, "database_path", return_value=path):
+                        result = box.run_cli("cascade", "list")
+                        self.assertEqual(result.exit_code, 0, result.stderr)
+                        self.assertIn("cascade-main", result.stdout)
+                        with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+                            result = box.run_cli("cascade", "test-select")
+                        self.assertEqual(result.exit_code, 130)
+                    self.assertEqual(path.read_bytes(), before)
+                    path.unlink()
+
     def test_bypass_cli_reads_legacy_activity_without_migration(self):
         for version in (5, 7):
             with self.subTest(version=version), Sandbox() as box, runtime(box):
@@ -105,7 +124,7 @@ class ActivityBypassMetadataTests(TestCase):
 
                 self.assertEqual(report.exit_code, 0, report.stderr)
                 self.assertIn("legacy.fixture.invalid", report.stdout)
-                self.assertIn("bypass-edge", report.stdout)
+                self.assertRegex(report.stdout, r"legacy\.fixture\.invalid\s*\|\s*443\s*\|\s*RU\s*\|\s*-\s*\|")
                 self.assertNotIn("ordinary.fixture.invalid", report.stdout)
                 self.assertEqual(status.exit_code, 0, status.stderr)
                 self.assertIn("bypass-edge", status.stdout)
@@ -204,7 +223,7 @@ class ActivityBypassMetadataTests(TestCase):
                               f"[vless-reality -> geoip-warning-{region}] email: {email}\n")
             self.assertEqual(sync.sync_activity(lambda _message: None), 0)
             with database.write_session() as connection:
-                another_historical = activity_db.add_event(connection, historical)
+                activity_db.add_event(connection, historical)
                 for outbound, risks in (
                     ("direct", []),
                     ("geoip-warning-RU", ["xray-geoip:RU", "xray-bypass:ZZ"]),
@@ -228,13 +247,84 @@ class ActivityBypassMetadataTests(TestCase):
                 mock.patch.object(activity_db, "_event_from_row", wraps=activity_db._event_from_row) as decoded,
             ):
                 rows = bypass.event_rows("7")["rows"]
-            self.assertEqual(reads.call_count, 1)
-            self.assertEqual([call.args[1]["id"] for call in decoded.call_args_list],
-                             [historical["id"], another_historical])
-            self.assertEqual(sum(query.lstrip().upper().startswith(("SELECT ", "WITH ")) for query in queries), 3)
+            reads.assert_not_called()
+            decoded_hosts = [call.args[1]["host"] for call in decoded.call_args_list]
+            self.assertCountEqual(decoded_hosts, ["host0.example", "host0.example", "host2.example"])
+            self.assertEqual(sum(query.lstrip().upper().startswith(("SELECT ", "WITH ")) for query in queries), 2)
             self.assertEqual({(row["host"], row["region"], row["events"]) for row in rows}, {
                 ("host0.example", "RU", 2), ("host2.example", "DE", 1),
             })
+
+    def test_history_survives_switch_to_a_different_upstream(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box, bypass_link=VLESS_LINK)
+            self.write_log(box, ("RU",))
+            self.assertEqual(sync.sync_activity(lambda _: None), 0)
+            self.assertEqual(box.run_cli("bypass", "disable", "edge").exit_code, 0)
+            rows = bypass.event_rows("7")["rows"]
+            self.assertEqual([(r["region"], r["bypassTag"], r["events"]) for r in rows], [("RU", "bypass-edge", 1)])
+
+    def test_same_region_alert_does_not_hide_detail_only_destination(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            self.write_log(box, ("RU",))
+            self.assertEqual(sync.sync_activity(lambda _: None), 0)
+            detail = dict(self.events()[0], host="backfilled.example")
+            with database.write_session() as connection:
+                activity_db.add_event(connection, detail)
+            rows = bypass.event_rows("7")["rows"]
+            self.assertEqual({(r["host"], r["events"]) for r in rows}, {("host0.example", 1), ("backfilled.example", 1)})
+
+    def test_overlapping_alert_and_detail_counts_keep_each_source_in_both_orders(self):
+        for times in (("10:05", "10:45"), ("10:45", "10:05")):
+            with self.subTest(times=times), Sandbox() as box, runtime(box):
+                self.prepare(box)
+                event = {"client": "alice", "host": "test.example", "port": "443", "outbound": "geoip-warning-RU",
+                         "risks": ["xray-geoip:RU", "xray-bypass:RU"], "bypassTag": "bypass-edge"}
+                with database.write_session() as connection:
+                    for minute in times:
+                        live = {**event, "time": f"2026-10-06T{minute}:00Z"}
+                        activity_db.add_alert_event(connection, live, "xray-geoip:RU")
+                    activity_db.add_event(connection, {**event, "time": "2026-10-06T10:20:00Z"})
+                row, = bypass.event_rows("7")["rows"]
+                self.assertEqual((row["alerts"], row["details"]), (2, 1))
+                report = box.run_cli("activity", "bypass-events", "7")
+                self.assertRegex(report.stdout, r"bypass-edge\s*\|\s*2\s*\|\s*1\s*\|")
+
+    def test_legacy_region_does_not_acquire_another_routes_name(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            legacy = {"outbound": "geoip-warning-RU", "risks": ["xray-bypass:RU"]}
+            self.assertEqual(bypass.bypass_tag_for_event(legacy, config=box.config()), "-")
+            recorded = {**legacy, "bypassTag": "bypass-retired"}
+            self.assertEqual(bypass.bypass_tag_for_event(recorded, config=box.config()), "bypass-retired")
+
+    def test_legacy_linked_alert_counts_only_the_identifiable_request(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            raw = {"time": "2026-10-06T12:00:00Z", "client": "alice", "host": "retired.example",
+                   "outbound": "geoip-warning- RU", "port": "443", "risks": ["xray-bypass:RU"]}
+            with database.write_session() as conn:
+                linked = activity_db.add_event(conn, raw)
+                activity_db.add_alert_event(conn, raw, "xray-geoip: RU", raw_ref_event_id=linked)
+                activity_db.add_alert_event(conn, {**raw, "time": "2026-10-06T12:02:15Z"}, "xray-geoip: RU")
+                activity_db.add_alert_event(conn, {**raw, "host": "ordinary.example"}, "xray-geoip: RU")
+            row, = bypass.event_rows("7")["rows"]
+            self.assertEqual((row["host"], row["bypassTag"], row["alerts"], row["details"]),
+                             ("retired.example", "-", 1, 1))
+
+    def test_later_geoip_alerts_do_not_hide_earlier_bypass(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            first = {"time": "2026-10-06T12:00:00Z", "client": "alice", "host": "actual.example",
+                     "outbound": "geoip-warning-RU", "port": "443", "bypassTag": "bypass-edge"}
+            with database.write_session() as conn:
+                activity_db.add_alert_event(conn, first, "xray-geoip:RU")
+                ordinary = {**first, "bypassTag": "", "time": "2026-10-06T12:02:00Z"}
+                for index in range(10000):
+                    activity_db.add_alert_event(conn, {**ordinary, "host": f"ordinary{index}.example"}, "xray-geoip:RU")
+            row, = bypass.event_rows("7")["rows"]
+            self.assertEqual((row["host"], row["alerts"], row["details"]), ("actual.example", 1, 0))
 
     def test_report_keeps_legacy_warning_tags_with_unicode_regions(self):
         with Sandbox() as box, runtime(box):

@@ -81,14 +81,14 @@ class MenuXrayActionsTests(unittest.TestCase):
     def test_torrent_status_preserves_missing_config_errors(self) -> None:
         with Sandbox() as box:
             config = box.paths.config
-            read_text = Path.read_text
+            open_file = Path.open
 
             def remove_before_read(path, *args, **kwargs):
                 if path == config:
                     config.unlink()
-                return read_text(path, *args, **kwargs)
+                return open_file(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_text", remove_before_read):
+            with mock.patch.object(Path, "open", remove_before_read):
                 with self.assertRaises(FileNotFoundError) as missing_during_read:
                     menu_xray_actions.print_torrent_status()
             self.assertEqual(missing_during_read.exception.filename, str(config))

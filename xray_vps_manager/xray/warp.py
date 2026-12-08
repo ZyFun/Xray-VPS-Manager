@@ -13,7 +13,7 @@ from xray_vps_manager.xray.cascade import (
     WARP_OUTBOUND_TAG, is_managed_catchall_rule, referenced_outbound_tags as _referenced_outbound_tags,
 )
 from xray_vps_manager.xray.config import (
-    effective_routing_field, effective_slice_values, effective_struct_sections, inbound_port_ranges,
+    dns_source_tags, effective_routing_field, effective_slice_values, effective_struct_sections, inbound_port_ranges,
     json_field, json_string_field, json_string_list, probe_balancers, probe_outbounds, routing_rule_list,
 )
 
@@ -173,29 +173,6 @@ def _observer_selector(item: object, previous: str) -> str:
     raise ValidationError("Expected a string in observatory subjectSelector.")
 
 
-def _dns_server_tag(server: object, previous: str | None) -> str | None:
-    if server is None:
-        return None
-    if isinstance(server, str):
-        # Адрес в краткой форме обновляет только Address прежнего NameServerConfig.
-        return previous or ""
-    if isinstance(server, dict):
-        # Полная форма присваивает Tag из заново декодированной структуры.
-        return json_string_field(server, "tag")
-    raise ValidationError("Expected an address or an object in DNS servers.")
-
-
-def _dns_source_tags(config: dict) -> set[str]:
-    sections = tuple(effective_struct_sections(config, "dns"))
-    default_tag = ""
-    for section in sections:
-        default_tag = json_string_field(section, "tag", default_tag)
-    tags = effective_slice_values(sections, "servers", None, _dns_server_tag)
-    if None in tags:
-        raise ValidationError("Cannot determine the route of a null DNS server.")
-    return {tag or default_tag for tag in tags}
-
-
 def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
     """Пиры WireGuard на возможных путях пробы, DNS и фоновых наблюдателей."""
     outbounds = probe_outbounds(config)
@@ -214,7 +191,7 @@ def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = No
     )
     pending = [outbound for tag, outbound in by_tag.items() if tag.startswith(selectors)]
     sources = set(inbound_tags) if inbound_tags is not None else {None}
-    sources.update(_dns_source_tags(config))
+    sources.update(dns_source_tags(config))
     for source in sources:
         pending.extend(_possible_outbounds(rules, source, by_tag, default, balancers))
     seen = set()
@@ -405,9 +382,9 @@ def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, 
 
 def catchall_to_restore(config: dict) -> str:
     """Запомнить заменяемое правило, сохранив приоритет отдельного пользовательского."""
-    for rule in config.get("routing", {}).get("rules", []):
+    for rule in effective_routing_field(config, "rules") or ():
         if is_managed_catchall_rule(rule):
-            return rule["outboundTag"]
+            return json_string_field(rule, "outboundTag")
     return cascade_config.effective_catchall_tag(config)
 
 
@@ -439,8 +416,8 @@ def disable_warp_route(
             is_managed_catchall_rule(candidate) or cascade_config.is_xray_catchall_rule(candidate, previous_catchall)
             for candidate in other_rules
         ):
-            other_rules.insert(index, {**rule, "outboundTag": previous_catchall})
-        config["routing"]["rules"] = other_rules
+            other_rules.insert(index, cascade_config.with_outbound_tag(rule, previous_catchall))
+        rules[:] = other_rules
         if was_effective and (restored := cascade_config.effective_cascade_tag(config)):
             cascade_config.sync_telegram_cascade_rules(config, restored, managed_only=True)
         return True

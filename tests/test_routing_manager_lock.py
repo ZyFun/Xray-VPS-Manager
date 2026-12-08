@@ -586,20 +586,20 @@ class RoutingPromptsAndWritesTests(RoutingLockTestCase):
 
     def test_cascade_list_keeps_client_added_after_snapshot(self) -> None:
         """B2.2: показ каскадов по снимку не затрагивает клиента, добавленного после чтения."""
-        real_load_db_sql = client_repository.load_db_sql
+        real_entries = cascade_routing.cascade_entries
         added = []
 
         def load_then_add_client(*args, **kwargs):
-            db = real_load_db_sql(*args, **kwargs)
+            entries = real_entries(*args, **kwargs)
             if not added:
                 added.append("bob")
                 # Другой процесс добавил клиента после чтения снимка для list.
                 with client_lock_tests.sandbox_patches(self.root):
                     client_command.cmd_add("bob", prompt_for_access=False, connection_tag="vless-reality")
-            return db
+            return entries
 
         with routing_patches(self.root), \
-            mock.patch.object(client_repository, "load_db_sql", side_effect=load_then_add_client), \
+            mock.patch.object(cascade_routing, "cascade_entries", side_effect=load_then_add_client), \
             redirect_stdout(StringIO()):
             set_cascade.cmd_status()
 

@@ -65,7 +65,7 @@ def _set_region(code: str):
             settings.write_env(values)
         except BaseException as error:
             compensate(error, [
-                ("Конфигурация Xray", lambda: restore_config_backup(applied.backup)),
+                ("Конфигурация Xray", lambda: restore_config_backup(applied)),
                 ("server.env", lambda: settings.restore_env(original_env)),
             ])
         return applied

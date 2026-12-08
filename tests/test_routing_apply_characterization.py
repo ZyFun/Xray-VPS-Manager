@@ -28,9 +28,8 @@ STOPPED_QUERY = ("systemctl", "show", "--property=" + systemd.XRAY_STOPPED_PROPE
 
 
 def curl(port, url, *, bypass=False):
-    options = ("--noproxy", "") if bypass else ()
     tls = ("-k",) if bypass else ()
-    return ("curl", "-4", "--proxy", f"socks5h://127.0.0.1:{port}", *options,
+    return ("curl", "-4", "--proxy", f"socks5h://127.0.0.1:{port}", "--noproxy", "",
             "--connect-timeout", "8", "--max-time", "20", *tls, "-sS", url)
 
 
@@ -61,7 +60,7 @@ def interrupt_profile_replacement(root, phase):
         mock.patch.object(os, "replace", interrupt),
         warp._profile_for_create(True, lambda _message: None) as (_, publish),
     ):
-        publish()
+        publish(location.config.read_bytes())
 
 
 class WarpProfileRecoveryTests(unittest.TestCase):
@@ -460,6 +459,71 @@ class RoutingApplyTests(unittest.TestCase):
                 self.assertEqual(location.warp_dir.exists(), missing != "directory")
                 self.assertFalse(list(location.warp_dir.glob(".wgcf-*")))
 
+    def test_force_create_restores_profile_after_external_loglevel_change(self):
+        self.box.paths.wgcf_account.write_bytes(b"old account")
+        original = self.warp_file_snapshot()
+        self.script_force_registration()
+        edited = self.box.config()
+        edited["log"] = {"loglevel": "debug"}
+        raw = json.dumps(edited).encode()
+        with mock.patch.object(warp.fs, "prune_backups", side_effect=lambda *a, **kw: self.path.write_bytes(raw)):
+            result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 1, result.stderr)
+        self.assertEqual(self.warp_file_snapshot(), original)
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.assertFalse(list(self.box.paths.warp_dir.glob(".wgcf-*")))
+        self.assertFalse(self.restarts)
+
+    def test_partial_profile_publish_undoes_account_after_external_log_edit(self):
+        location = self.box.paths
+        location.wgcf_account.write_bytes(b"initial account")
+        original = self.warp_file_snapshot()
+        self.script_force_registration()
+        config = self.box.config()
+        config["log"] = {"loglevel": "none"}
+        edited = json.dumps(config).encode()
+        replace = os.replace
+
+        def fail_profile(source, destination):
+            if destination == location.wgcf_profile and Path(source).name == destination.name:
+                self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+                self.path.write_bytes(edited)
+                raise OSError("profile publish failed")
+            return replace(source, destination)
+
+        with mock.patch.object(os, "replace", side_effect=fail_profile):
+            result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.warp_file_snapshot(), original)
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertFalse(list(location.warp_dir.glob(".wgcf-*")))
+        self.assertFalse(self.restarts)
+
+    def test_backup_failure_after_profile_publish_undoes_both_credentials_after_log_edit(self):
+        self.box.paths.wgcf_account.write_bytes(b"original account")
+        original = self.warp_file_snapshot()
+        self.script_force_registration()
+        config = self.box.config()
+        config["log"] = {"loglevel": "none"}
+        edited = json.dumps(config).encode()
+        replace = warp.fs.replace_file
+
+        def fail_backup(path, *args, **kwargs):
+            if path.name.startswith("config.json.bak."):
+                self.assertEqual(self.box.paths.wgcf_account.read_bytes(), b"new account")
+                self.path.write_bytes(edited)
+                raise OSError("ENOSPC")
+            return replace(path, *args, **kwargs)
+
+        with mock.patch.object(warp.fs, "replace_file", side_effect=fail_backup):
+            result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("ENOSPC", result.stderr)
+        self.assertEqual(self.warp_file_snapshot(), original)
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertFalse(list(self.box.paths.warp_dir.glob(".wgcf-*")))
+        self.assertFalse(self.restarts)
+
     def test_force_create_cancellation_after_replacing_both_files_restores_pair(self):
         location = self.box.paths
         location.wgcf_account.write_bytes(b"old account")
@@ -510,6 +574,24 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
         self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
         self.assertNotEqual(self.path.read_bytes(), original)
+
+    def test_failed_restart_of_restored_config_keeps_both_warp_credential_sets(self):
+        location = self.box.paths
+        original = self.path.read_bytes()
+        location.wgcf_account.write_bytes(b"old account")
+        before = self.warp_file_snapshot()
+        new_profile = self.script_force_registration()
+        self.box.processes.script({"systemctl restart xray": self.box.processes.result(1)})
+        result = self.box.run_cli("warp", "create", "--force")
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(self.path.read_bytes(), original)
+        recovery, = location.warp_dir.glob(".wgcf-*")
+        self.assertIn(str(recovery), result.stderr)
+        self.assertTrue((recovery / warp.PROFILE_ORIGINALS).is_file())
+        for path, snapshot in zip((location.wgcf_account, location.wgcf_profile), before, strict=True):
+            self.assertEqual((recovery / (path.name + ".original")).read_bytes(), snapshot[0])
+        self.assertEqual(location.wgcf_account.read_bytes(), b"new account")
+        self.assertEqual(location.wgcf_profile.read_bytes(), new_profile)
 
     def test_warp_test_waits_eight_seconds_without_working_file_changes(self):
         """XR-REV-028: таймаут временного SOCKS не требует восстановления Xray."""

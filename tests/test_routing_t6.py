@@ -26,12 +26,13 @@ from xray_vps_manager.clients import repository as clients
 from xray_vps_manager.clients import routes as client_routes
 from xray_vps_manager.commands import test as xray_test_command
 from xray_vps_manager.core import fs, settings, systemd
-from xray_vps_manager.core.errors import Cancelled
+from xray_vps_manager.core.errors import Cancelled, ConflictError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
 from xray_vps_manager.db.repositories import cascades as cascade_db
 from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing import cascade, geoip_warning, warp
+from xray_vps_manager.xray import apply as xray_apply
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
@@ -288,6 +289,8 @@ class RoutingT6Tests(TestCase):
         ]
         self.assertEqual(probe_calls, [curl(10808, url) for url in IP_URLS])
         self.assert_probe("cascade-test-socks", 10808, "cascade-north")
+        inbound = next(item for item in self.processes.probes[-1]["inbounds"] if item["tag"] == "cascade-test-socks")
+        self.assertFalse(inbound["settings"]["udp"])
         temporary_rules = self.processes.probes[-1]["routing"]["rules"]
         self.assertEqual(temporary_rules, [
             {"type": "field", "inboundTag": ["cascade-test-socks"], "outboundTag": "cascade-north"},
@@ -1349,6 +1352,94 @@ class RoutingT6Tests(TestCase):
         with database.session() as connection:
             return sqlite_settings.get_metadata(connection, warp.PREVIOUS_CATCHALL_KEY)
 
+    def test_warp_enable_compensates_prepared_history_only_for_unrelated_log_edit(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        baseline = self.path.read_bytes()
+        for log_only in (True, False):
+            with self.subTest(log_only=log_only):
+                self.path.write_bytes(baseline)
+                external = self.box.config()
+                external["log"] = {"loglevel": "none"}
+                if not log_only:
+                    external["routing"]["rules"][-1]["outboundTag"] = "direct"
+                edited = json.dumps(external).encode()
+
+                def edit(*args, **kwargs):
+                    self.assertEqual(self.warp_history(), '"cascade-north"')
+                    self.path.write_bytes(edited)
+
+                with mock.patch.object(fs, "prune_backups", side_effect=edit) as rotate:
+                    result = self.box.run_cli("warp", "enable")
+                self.assertEqual(result.exit_code, 1, result.stderr)
+                rotate.assert_called_once()
+                self.assertEqual(self.path.read_bytes(), edited)
+                self.assertEqual(self.warp_history(), "" if log_only else '"cascade-north"')
+
+    def test_warp_keeps_return_route_when_external_edit_precedes_history_write(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        external = self.box.config()
+        warp.warp_config.enable_warp_route(external, warp.read_profile_outbound())
+        edited = json.dumps(external).encode()
+        check = xray_apply.check_current_config
+        offset = len(self.processes.calls)
+        changed = False
+
+        def edit_before_history(path, expected):
+            nonlocal changed
+            check(path, expected)
+            if not changed and self.validate_candidate in self.processes.calls[offset:]:
+                self.path.write_bytes(edited)
+                changed = True
+
+        with mock.patch.object(xray_apply, "check_current_config", edit_before_history):
+            result = self.box.run_cli("warp", "enable")
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(changed)
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertEqual(self.warp_history(), '"cascade-north"')
+
+    def test_warp_enable_undoes_prepared_history_after_backup_io_failure_and_log_edit(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["log"] = {"loglevel": "none"}
+        edited = json.dumps(config).encode()
+        replace = fs.replace_file
+
+        def fail_backup(path, *args, **kwargs):
+            if path.name.startswith("config.json.bak."):
+                self.assertEqual(self.warp_history(), '"cascade-north"')
+                self.path.write_bytes(edited)
+                raise OSError("ENOSPC")
+            return replace(path, *args, **kwargs)
+
+        with mock.patch.object(fs, "replace_file", side_effect=fail_backup):
+            result = self.box.run_cli("warp", "enable")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("ENOSPC", result.stderr)
+        self.assertEqual(self.path.read_bytes(), edited)
+        self.assertEqual(self.warp_history(), "")
+
+    def test_cascade_history_rejects_reordered_aliases_before_persisting_route(self):
+        self.add_cascade("north")
+        self.add_cascade("south", VLESS_LINK)
+        config = self.box.config()
+        rule = config["routing"]["rules"][-1]
+        rule["outboundTag"] = "cascade-north"
+        rule["OutboundTag"] = "cascade-south"
+        old = json.loads(json.dumps(config))
+        rule["outboundTag"] = rule.pop("outboundTag")
+        self.path.write_text(json.dumps(config))
+        with database.write_session() as connection:
+            sqlite_settings.delete_metadata(connection, cascade_db.ACTIVATION_HISTORY_KEY)
+        with self.assertRaisesRegex(ConflictError, "configuration changed"):
+            cascade.load_cascade_history(old)
+
     def test_first_telegram_socks_uses_last_activated_cascade_under_warp(self):
         self.add_cascade("main")
         self.add_cascade("backup")
@@ -1822,12 +1913,13 @@ class RoutingT6Tests(TestCase):
             with self.subTest(non_global=network):
                 self.assertFalse(cascade_config.is_xray_catchall_rule({**partial, "network": network}))
 
-        for network in ("udp,tcp", ["udp", "tcp"], "TCP,Udp", ["UDP", "TCP", "tcp"]):
-            with self.subTest(network=network):
+        for network_key, network in (("network", "udp,tcp"), ("Network", ["udp", "tcp"]),
+                                     ("NETWORK", "TCP,Udp"), ("network", ["UDP", "TCP", "tcp"])):
+            with self.subTest(network_key=network_key, network=network):
                 config = json.loads(base_config)
                 client_route_config.remove_all_client_route_config(config)
                 cascade_config.remove_managed_catchall_routes(config)
-                catchall = {"type": "field", "network": network, "outboundTag": "cascade-west"}
+                catchall = {"type": "field", network_key: network, "outboundTag": "cascade-west"}
                 config["routing"]["rules"].extend([partial, catchall])
                 client_routes.ensure_all_client_route_config(config, clients.load_db_sql())
                 rules_before = config["routing"]["rules"]
@@ -1843,6 +1935,85 @@ class RoutingT6Tests(TestCase):
 
                 self.assertEqual(self.box.config()["routing"]["rules"], rules_before)
                 self.assertEqual(self.warp_history(), "")
+
+    def test_warp_refuses_balancer_slots_with_overlapping_definitions(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["routing"].update(balancers=[{"selector": ["cascade-west"]}, {"selector": ["cascade-north"]}],
+                                 Balancers=[{"tag": "client-route-old"}, {"tag": "operator-pool"}])
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        result = self.cli("warp", "enable", code=1)
+        self.assertIn("overlapping routing balancers", result.stderr + result.stdout)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.warp_history(), "")
+
+    def test_reset_balancer_array_does_not_give_old_settings_to_a_new_client(self):
+        from xray_vps_manager.core.errors import ValidationError
+        from xray_vps_manager.xray.config import probe_balancers
+
+        for reset in (None, []):
+            with self.subTest(reset=reset):
+                config = {"routing": {"balancers": [{"tag": "retired", "strategy": {"type": "leastPing"},
+                                                     "fallbackTag": "direct"}], "Balancers": reset}}
+                before = json.dumps(config)
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValidationError, "overlapping routing balancers"):
+                        client_route_config.upsert_balancer(config, "client-route-alice", "cascade-west")
+                    self.assertEqual(json.dumps(config), before)
+                    self.assertEqual(probe_balancers(config), [])
+
+    def test_warp_keeps_effective_operator_balancer_rule(self):
+        self.add_cascade("north")
+        config = self.box.config()
+        operator = {"type": "field", "domain": ["domain:operator.example"],
+                    "balancerTag": "client-route-old", "BalancerTag": "operator-pool"}
+        managed = {"type": "field", "domain": ["domain:old.example"], "BalancerTag": "client-route-old"}
+        config["routing"]["rules"][1:1] = [operator, managed]
+        config["routing"]["balancers"] = [
+            {"tag": "operator-pool", "selector": ["direct"]},
+            {"Tag": "client-route-old", "selector": ["cascade-north"]},
+        ]
+        client_route_config.remove_all_client_route_config(config)
+        self.assertIn(operator, config["routing"]["rules"])
+        self.assertNotIn(managed, config["routing"]["rules"])
+        self.assertEqual([b["tag"] for b in config["routing"]["balancers"]], ["operator-pool"])
+        validate(config)
+
+    def test_warp_changes_only_effective_rule_array_and_restores_second_cascade(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        inactive = config["routing"]["rules"]
+        inactive[-1]["outboundTag"] = "cascade-north"
+        config["routing"]["Rules"] = [*inactive[:-1], {**inactive[-1], "outboundTag": "cascade-west"}]
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        enabled = self.box.config()["routing"]
+        self.assertEqual(enabled["rules"], inactive)
+        self.assertEqual(enabled["Rules"][-1]["outboundTag"], "warp-out")
+        self.assertEqual(self.warp_history(), '"cascade-west"')
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        restored = self.box.config()["routing"]
+        self.assertEqual(restored["rules"], inactive)
+        self.assertEqual(restored["Rules"][-1]["outboundTag"], "cascade-west")
+
+    def test_cascade_removal_replaces_the_effective_outbound_field(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        config = self.box.config()
+        rule = config["routing"]["rules"][-1]
+        rule.update(outboundTag="cascade-north", OutboundTag="cascade-west")
+        self.path.write_text(json.dumps(config))
+        self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
+        replaced = self.box.config()["routing"]["rules"][-1]
+        self.assertEqual(replaced["outboundTag"], "cascade-north")
+        self.assertNotIn("OutboundTag", replaced)
 
     def test_cascade_commands_after_warp_restores_imported_catchall(self):
         self.add_cascade("west", VLESS_LINK)
