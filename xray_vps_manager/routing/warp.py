@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 from subprocess import CalledProcessError, TimeoutExpired
+from tempfile import mkdtemp
 import threading
 import time
 
@@ -31,7 +32,9 @@ from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db, sync_geoip_warning_outbounds
-from xray_vps_manager.routing.route_test import ProbeFailed, add_forced_inbound, curl_probe, probe_config
+from xray_vps_manager.routing.route_test import (
+    ProbeFailed, add_forced_inbound, curl_probe, probe_config, require_stopped_xray_for_wireguard,
+)
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config, client_routes, config as xray_config
 from xray_vps_manager.xray import warp as warp_config
@@ -57,6 +60,7 @@ PREVIOUS_CATCHALL_KEY = "warp.previousCatchall"
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 MANAGER_LOCK_TIMEOUT = 60
 PROFILE_MISSING = "WARP profile is missing. Run: xray-warp create"
+PROFILE_ORIGINALS = "originals.json"
 
 Report = Callable[[str], None]
 ConfirmPin = Callable[[Path, str], bool]
@@ -106,6 +110,7 @@ def _persist_existing_catchall(connection, record: tuple[str, str]) -> None:
 
 def _apply_warp_route(
     config: dict, *, reason: str, db=None, history: CatchallHistory | None = None,
+    before_install: Callable[[], None] | None = None,
 ) -> ApplyResult:
     """Закрепить прежний маршрут до установки WARP и очистить его после возврата."""
     ensure_api_rule_first(config)
@@ -118,7 +123,7 @@ def _apply_warp_route(
     recover_cascades = cascades is not None and cascades.original is not None
     durable = save_history or clear_history or update_cascades or recover_cascades
     if not (update_clients or durable):
-        return apply_config(config, reason=reason)
+        return apply_config(config, reason=reason, before_install=before_install)
 
     cancellation = (
         process.cancellation_signals(signals=(signal.SIGTERM, signal.SIGHUP))
@@ -155,6 +160,8 @@ def _apply_warp_route(
             elif save_history:
                 with database.report_errors(), database.write_session(durable=True) as connection:
                     change_history(connection)
+            if before_install is not None:
+                before_install()
 
         def restore_history(connection) -> None:
             current = sqlite_settings.get_metadata_record(connection, PREVIOUS_CATCHALL_KEY)
@@ -198,7 +205,7 @@ def _apply_warp_route(
         try:
             try:
                 applied = apply_config(config, reason=reason, on_applied=remember_apply,
-                                       before_install=prepare_history if save_history or recover_cascades else None,
+                                       before_install=prepare_history if save_history or recover_cascades or before_install else None,
                                        durable=durable)
             except ApplyConfigError as error:
                 # Ошибку собственного применения компенсирует apply_config.
@@ -295,7 +302,8 @@ def apply_disabled_route(config: dict, db, history: CatchallHistory) -> tuple[Ap
 
 def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict], None], *,
                          required: bool, progress: Callable[[str], None],
-                         history: CatchallHistory | None = None) -> tuple[str, ApplyResult]:
+                         history: CatchallHistory | None = None,
+                         before_install: Callable[[], None] | None = None) -> tuple[str, ApplyResult]:
     """Проверить профиль и IPv4 в одном запуске, применить только выбранный endpoint."""
     profile = outbound["settings"]["peers"][0]["endpoint"]
     endpoints = [profile, *ipv4_endpoint_candidates(profile)]
@@ -336,10 +344,11 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
             sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer, require_bypass_state=True)
         return config
 
-    with probe_config(probe, [item["tag"] for item in probe["inbounds"]
-                              if item.get("port") in ports]):
+    # Построитель добавляет по одному временному входу в конец списка на каждый выделенный порт.
+    added_inbounds = probe["inbounds"][-len(ports):]
+    with probe_config(probe, [xray_config.json_string_field(item, "tag") for item in added_inbounds]):
         finalize()
-    applied = _apply_warp_route(config, reason="WARP endpoint", history=history)
+    applied = _apply_warp_route(config, reason="WARP endpoint", history=history, before_install=before_install)
     return selected, applied
 
 
@@ -478,9 +487,9 @@ def install_wgcf(*, progress: Report) -> None:
     progress(f"Installed wgcf: {binary} ({name})")
 
 
-def _run_wgcf(command: list[str], progress: Report, *, allow_tos_retry: bool = False) -> None:
+def _run_wgcf(command: list[str], directory: Path, progress: Report, *, allow_tos_retry: bool = False) -> None:
     argv = [str(paths().wgcf_bin), *command]
-    cwd = str(paths().warp_dir)
+    cwd = str(directory)
     result = process.run(argv, timeout=120, cwd=cwd)
     if result.returncode and allow_tos_retry:
         result = process.run(argv, timeout=120, cwd=cwd, input_text="yes\n")
@@ -491,42 +500,139 @@ def _run_wgcf(command: list[str], progress: Report, *, allow_tos_retry: bool = F
         progress(output)
 
 
-def _chmod_warp_files() -> None:
-    for path in (paths().wgcf_account, paths().wgcf_profile):
-        if path.exists():
-            shutil.chown(path, user="root", group="xray")
-            path.chmod(0o640)
-
-
-def _ensure_warp_profile(*, force: bool, pin_hosts: bool | None, confirm_pin: ConfirmPin | None,
-                         progress: Report) -> None:
-    location = paths()
-    location.warp_dir.mkdir(parents=True, exist_ok=True)
-    shutil.chown(location.warp_dir, user="root", group="xray")
-    location.warp_dir.chmod(0o750)
+def _prepare_wgcf(pin_hosts: bool | None, confirm_pin: ConfirmPin | None, progress: Report) -> None:
+    require_stopped_xray_for_wireguard()
     install_wgcf(progress=progress)
     ensure_cloudflare_api_tls(pin_hosts=pin_hosts, confirm_pin=confirm_pin, progress=progress)
-    if force:
-        for path in (location.wgcf_account, location.wgcf_profile):
-            path.unlink(missing_ok=True)
 
-    if not location.wgcf_account.exists():
+
+def _warp_permissions(path: Path, mode: int) -> None:
+    shutil.chown(path, user="root", group="xray")
+    path.chmod(mode)
+
+
+def _prepare_warp_directory() -> None:
+    directory = paths().warp_dir
+    directory.mkdir(parents=True, exist_ok=True, mode=0o750)
+    _warp_permissions(directory, 0o750)
+
+
+def _generate_warp_profile(directory: Path, progress: Report) -> Path:
+    account = directory / paths().wgcf_account.name
+    profile = directory / paths().wgcf_profile.name
+    if not account.exists():
         progress("Registering a new WARP account...")
         try:
-            _run_wgcf(["register", "--accept-tos"], progress)
+            _run_wgcf(["register", "--accept-tos"], directory, progress)
         except CalledProcessError:
-            _run_wgcf(["register"], progress, allow_tos_retry=True)
-        _chmod_warp_files()
+            _run_wgcf(["register"], directory, progress, allow_tos_retry=True)
+        if not account.is_file():
+            raise NotFoundError(f"wgcf did not create account: {account}")
+        _warp_permissions(account, 0o640)
     else:
-        progress(f"WARP account already exists: {location.wgcf_account}")
+        progress(f"WARP account already exists: {account}")
 
     progress("Generating WireGuard profile...")
     try:
-        _run_wgcf(["generate"], progress)
-        if not location.wgcf_profile.exists():
-            raise NotFoundError(f"wgcf did not create profile: {location.wgcf_profile}")
+        _run_wgcf(["generate"], directory, progress)
+        if not profile.is_file():
+            raise NotFoundError(f"wgcf did not create profile: {profile}")
     finally:
-        _chmod_warp_files()
+        for path in (account, profile):
+            if path.exists():
+                _warp_permissions(path, 0o640)
+    return profile
+
+
+@contextmanager
+def _profile_for_create(force: bool, progress: Report):
+    location = paths()
+    if not force:
+        _prepare_warp_directory()
+        yield _generate_warp_profile(location.warp_dir, progress), None
+        return
+
+    # Рабочие ключи доступны по прежним именам всё время регистрации и пробы.
+    parent = location.warp_dir if location.warp_dir.is_dir() else location.warp_dir.parent
+    for base in (location.warp_dir.parent, location.warp_dir):
+        for pending in sorted(base.glob(".wgcf-*")):
+            if not pending.is_symlink() and (pending / PROFILE_ORIGINALS).is_file():
+                progress(f"WARN: Previous WARP profile recovery files found: {pending / PROFILE_ORIGINALS}")
+    directory = None
+    undo = ExitStack()
+    keep_originals = False
+    original_config = None
+
+    def restore_original(original: Path, path: Path) -> None:
+        # Оригинал остаётся в комплекте и при прерывании самой компенсации.
+        restoring = directory / (path.name + ".restore")
+        os.link(original, restoring, follow_symlinks=False)
+        os.replace(restoring, path)
+
+    def publish() -> None:
+        nonlocal original_config, keep_originals
+        original_config = location.config.read_bytes()
+        keep_originals = True
+        credentials = (location.wgcf_account, location.wgcf_profile)
+        directory_existed = location.warp_dir.exists()
+        originals = {}
+        for path in credentials:
+            original = directory / (path.name + ".original")
+            try:
+                os.link(path, original, follow_symlinks=False)
+            except FileNotFoundError:
+                originals[path.name] = None
+            else:
+                originals[path.name] = original.name
+        before = {"directoryExisted": directory_existed, "files": originals}
+        fs.replace_file(directory / PROFILE_ORIGINALS, (json.dumps(before, indent=2) + "\n").encode(),
+                        staging_mode=0o600, prepare=fs.sync_path)
+        fs.sync_path(directory)
+        fs.sync_path(parent)
+
+        if not directory_existed:
+            with process.defer_cancellation():
+                location.warp_dir.mkdir(mode=0o750)
+                undo.callback(location.warp_dir.rmdir)
+            _warp_permissions(location.warp_dir, 0o750)
+        for path in credentials:
+            # Регистрируем откат до rename на случай отмены сразу после системного вызова.
+            if originals[path.name] is None:
+                undo.callback(path.unlink, missing_ok=True)
+            else:
+                undo.callback(restore_original, directory / originals[path.name], path)
+            os.replace(directory / path.name, path)
+
+    def restore_files() -> None:
+        nonlocal keep_originals
+        undo.close()
+        keep_originals = False
+
+    try:
+        with process.defer_cancellation():
+            directory = Path(mkdtemp(prefix=".wgcf-", dir=parent))
+        yield _generate_warp_profile(directory, progress), publish
+        keep_originals = False
+    except BaseException as error:
+        if keep_originals:
+            try:
+                original_installed = location.config.read_bytes() == original_config
+            except OSError:
+                original_installed = False
+            if not original_installed:
+                raise StateError("Не подтверждён возврат исходной конфигурации Xray при замене профиля WARP",
+                                 detail=f"Исходные файлы WARP сохранены в {directory}.\n{error}\n"
+                                        f"{getattr(error, 'detail', '')}") from error
+            if isinstance(error, ApplyConfigError) and isinstance(error.__cause__, Cancelled):
+                error.exit_code = error.__cause__.exit_code
+            with process.defer_cancellation():
+                compensate(error, [(f"Файлы профиля WARP (копии в {directory})", restore_files)])
+        raise
+    finally:
+        if directory is not None and not keep_originals:
+            with process.defer_cancellation():
+                (directory / PROFILE_ORIGINALS).unlink(missing_ok=True)
+                fs.remove_path(directory)
 
 
 def _load_config() -> dict:
@@ -536,8 +642,9 @@ def _load_config() -> dict:
     return xray_config.load_config(path)
 
 
-def read_profile_outbound() -> dict:
-    profile = paths().wgcf_profile
+def read_profile_outbound(profile: Path | None = None) -> dict:
+    if profile is None:
+        profile = paths().wgcf_profile
     if not profile.exists():
         raise NotFoundError(PROFILE_MISSING)
     try:
@@ -594,21 +701,30 @@ def status() -> WarpStatus:
 
 def create(*, force: bool = False, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = None,
            progress: Report) -> tuple[str, ApplyResult]:
-    _ensure_warp_profile(force=force, pin_hosts=pin_hosts, confirm_pin=confirm_pin, progress=progress)
-    with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="create"):
+    _prepare_wgcf(pin_hosts, confirm_pin, progress)
+    cancellation = process.cancellation_signals() if force else nullcontext()
+    with (
+        manager_lock(MANAGER_LOCK_TIMEOUT, purpose="create"),
+        cancellation,
+        _profile_for_create(force, progress) as (profile, publish),
+    ):
         config = _load_config()
         return apply_endpoint_route(
-            config, read_profile_outbound(), lambda outbound: warp_config.upsert_warp_outbound(config, outbound),
-            required=False, progress=progress,
+            config, read_profile_outbound(profile), lambda outbound: warp_config.upsert_warp_outbound(config, outbound),
+            required=False, progress=progress, before_install=publish,
         )
 
 
 def enable(*, pin_hosts: bool | None = None, confirm_pin: ConfirmPin | None = None,
            progress: Report) -> tuple[str, ApplyResult]:
-    if not paths().wgcf_profile.exists():
+    create_profile = not paths().wgcf_profile.exists()
+    if create_profile:
         progress("WARP profile is missing. Creating it first...")
-        _ensure_warp_profile(force=False, pin_hosts=pin_hosts, confirm_pin=confirm_pin, progress=progress)
+        _prepare_wgcf(pin_hosts, confirm_pin, progress)
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
+        if create_profile and not paths().wgcf_profile.exists():
+            _prepare_warp_directory()
+            _generate_warp_profile(paths().warp_dir, progress)
         config = _load_config()
         current = warp_config.catchall_to_restore(config)
         history = None if current == WARP_OUTBOUND_TAG else _load_warp_and_cascade_history(config, current)

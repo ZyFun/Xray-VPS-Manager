@@ -4,12 +4,162 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray.email import client_name
 from xray_vps_manager.core.paths import CONFIG_PATH
+
+
+def json_field(value: object, name: str, default: Any = None) -> Any:
+    """Найти последнее значение поля по имени без учёта регистра."""
+    if isinstance(value, dict):
+        folded = name.casefold()
+        for key, item in reversed(value.items()):
+            if key.casefold() == folded:
+                return item
+    return default
+
+
+def json_string_field(value: object, name: str, default: str = "") -> str:
+    """Прочитать скалярный string как Go encoding/json, где null его не сбрасывает."""
+    if isinstance(value, dict):
+        folded = name.casefold()
+        for key, item in reversed(value.items()):
+            if key.casefold() == folded and isinstance(item, str):
+                return item
+    return default
+
+
+def json_string_list(value: object) -> tuple[str, ...]:
+    """Прочитать StringList. Пустая строка задаёт один пустой элемент."""
+    if isinstance(value, str):
+        return tuple(value.split(","))
+    if isinstance(value, list):
+        return tuple(item for item in value if isinstance(item, str))
+    return ()
+
+
+def _struct_sections(config: dict, name: str) -> Iterator[tuple[str, Any]]:
+    folded = name.casefold()
+    for key, section in reversed(config.items()):
+        if key.casefold() != folded:
+            continue
+        yield key, section
+        if section is None:
+            break
+
+
+def effective_struct_sections(config: dict, name: str) -> Iterator[dict]:
+    """Объекты одной секции в порядке декодирования после её последнего сброса через null."""
+    for _, section in reversed(tuple(_struct_sections(config, name))):
+        if isinstance(section, dict):
+            yield section
+
+
+_Slot = TypeVar('_Slot')
+
+
+def effective_slice_values(
+    sections: Iterable[dict], field: str, zero: _Slot, decode: Callable[[object, _Slot], _Slot],
+) -> list[_Slot]:
+    """Прочитать поле-срез Go. При усечении прежние слоты доступны следующему непустому массиву."""
+    slots: list[_Slot] = []
+    size = 0
+    for section in sections:
+        for key, items in section.items():
+            if key.casefold() != field.casefold():
+                continue
+            if items is None or items == []:
+                slots.clear()
+                size = 0
+            elif isinstance(items, list):
+                size = len(items)
+                slots.extend([zero] * (size - len(slots)))
+                for index, item in enumerate(items):
+                    slots[index] = decode(item, slots[index])
+            else:
+                raise ValidationError(f"Expected an array for {field}.")
+    return slots[:size]
+
+
+def _balancer_selector(value: object) -> list[str]:
+    if value is None or isinstance(value, str):
+        return list(json_string_list(value))
+    if isinstance(value, list) and all(item is None or isinstance(item, str) for item in value):
+        # StringList декодирует каждый массив в новый []string. null в нём даёт пустой префикс.
+        return [item or "" for item in value]
+    raise ValidationError("Expected a string or an array of strings for balancer selector.")
+
+
+def _probe_balancer(value: object, previous: dict | None) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValidationError("Expected an object in routing balancers.")
+    previous = previous or {}
+    strategy_type = previous.get("strategy", {}).get("type", "")
+    for key, strategy in value.items():
+        if key.casefold() == "strategy" and strategy is not None:
+            if not isinstance(strategy, dict):
+                raise ValidationError("Expected an object for balancer strategy.")
+            strategy_type = json_string_field(strategy, "type", strategy_type)
+    return {
+        "tag": json_string_field(value, "tag", previous.get("tag", "")),
+        "selector": _balancer_selector(json_field(value, "selector", previous.get("selector"))),
+        "fallbackTag": json_string_field(value, "fallbackTag", previous.get("fallbackTag", "")),
+        "strategy": {"type": strategy_type},
+    }
+
+
+def probe_balancers(config: dict) -> list[dict]:
+    """Прочитать поля []*BalancingRule, определяющие возможные маршруты пробы."""
+    slots = effective_slice_values(effective_struct_sections(config, "routing"), "balancers", None, _probe_balancer)
+    if None in slots:
+        raise ValidationError("Cannot determine the route of a null balancer.")
+    return slots
+
+
+def routing_member(config: dict, name: str, *, create: bool = True) -> tuple[dict, str]:
+    # Повтор Routing дополняет struct. Меняем то написание поля, которое Xray прочитал последним.
+    latest = None
+    for key, section in _struct_sections(config, "routing"):
+        if section is None:
+            if latest is None:
+                latest = {}
+                if create:
+                    # null уже сбросил все прежние секции. Новый объект не должен их унаследовать.
+                    for previous in tuple(config):
+                        if previous != key and previous.casefold() == "routing":
+                            del config[previous]
+                    config[key] = latest
+            break
+        if not isinstance(section, dict):
+            raise ValidationError("GeoIP routing requires a routing object.")
+        if latest is None:
+            latest = section
+        member = next((key for key in reversed(section) if key.casefold() == name.casefold()), name)
+        if member in section:
+            return section, member
+    if latest is None:
+        latest = config.setdefault("routing", {}) if create else {}
+    return latest, name
+
+
+def effective_routing_field(config: dict, name: str, default=None):
+    """Прочитать поле итогового routing без изменения конфигурации."""
+    section, key = routing_member(config, name, create=False)
+    return section.get(key, default)
+
+
+def routing_rule_list(config: dict) -> list[dict]:
+    """Вернуть редактируемый список правил из секции, которой он принадлежит."""
+    section, key = routing_member(config, "rules")
+    if section.get(key) is None:
+        section[key] = []
+    return section[key]
 
 
 def ensure_api_rule_first(config: dict) -> bool:
@@ -845,3 +995,53 @@ def active_client_any(config: dict[str, Any], name: str) -> tuple[dict[str, Any]
         if item is not None:
             return inbound, item
     return None, None
+
+
+_PROBE_SOCKET_FIELDS = {"dialerProxy": str}
+_PROBE_DOWNLOAD_FIELDS = {"downloadSettings": {"sockopt": _PROBE_SOCKET_FIELDS}}
+_PROBE_XHTTP_FIELDS = {**_PROBE_DOWNLOAD_FIELDS, "extra": _PROBE_DOWNLOAD_FIELDS}
+_PROBE_OUTBOUND_FIELDS = {
+    "tag": str,
+    "protocol": str,
+    "settings": None,
+    "proxySettings": {"tag": str},
+    "streamSettings": {
+        "network": None,
+        "sockopt": _PROBE_SOCKET_FIELDS,
+        "xhttpSettings": _PROBE_XHTTP_FIELDS,
+        "splithttpSettings": _PROBE_XHTTP_FIELDS,
+    },
+}
+
+
+def _merge_probe_outbound_fields(value: object, previous: dict, fields: dict) -> dict:
+    if not isinstance(value, dict):
+        raise ValidationError("Cannot determine outbound dependencies for a temporary probe.")
+    merged = previous.copy()
+    for name, shape in fields.items():
+        if shape is str:
+            merged[name] = json_string_field(value, name, merged.get(name, ""))
+            continue
+        for key, item in value.items():
+            if key.casefold() != name.casefold():
+                continue
+            if name == "extra":
+                # XHTTP декодирует raw extra в новый struct, включая явный JSON null.
+                merged[name] = _merge_probe_outbound_fields(item, {}, shape) if item is not None else {}
+            elif shape is None or item is None:
+                merged[name] = item
+            else:
+                merged[name] = _merge_probe_outbound_fields(item, merged.get(name) or {}, shape)
+    return merged
+
+
+def _decode_probe_outbound(value: object, previous: dict) -> dict:
+    # В Go outbounds содержит структуры, поэтому null-элемент сохраняет прежний слот.
+    if value is None:
+        return previous
+    return _merge_probe_outbound_fields(value, previous, _PROBE_OUTBOUND_FIELDS)
+
+
+def probe_outbounds(config: dict) -> list[dict]:
+    """Выходы и их зависимости для защитной проверки в физическом порядке Xray."""
+    return effective_slice_values((config,), "outbounds", {}, _decode_probe_outbound)

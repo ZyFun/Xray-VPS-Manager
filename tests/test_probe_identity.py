@@ -1,4 +1,5 @@
 """158-R04: проба запускается с credentials и ограничениями службы, без root fallback."""
+import os
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -46,10 +47,17 @@ class ProbeIdentityTests(unittest.TestCase):
                 self.assertEqual(command[command.index('--')+1:],
                                  (str(self.box.paths.xray_bin),'run','-config',str(root/'config.json')))
                 self.assertTrue(kwargs['start_new_session'])
-                for path, mode in [(root,0o700), *[(root/name,0o600) for name in
-                        ('config.json','access.log','access.log.error','process.log')]]:
+                for path, gid, mode in (
+                    (root, 32146, 0o710),
+                    (root / 'config.json', 32146, 0o640),
+                    (root / 'access.log', 32146, 0o620),
+                    (root / 'access.log.error', 32146, 0o620),
+                    (root / 'process.log', os.getegid(), 0o600),
+                ):
                     self.assertEqual(path.stat().st_mode & 0o777, mode)
-                    self.assertIn(mock.call(path,32145,32146), owned.call_args_list)
+                    self.assertIn(mock.call(path, 0, gid), owned.call_args_list)
+                self.assertEqual(os.fstat(kwargs['stdout'].fileno()).st_ino, (root / 'process.log').stat().st_ino)
+                self.assertEqual(owned.call_args_list[-1], mock.call(root, 0, 32146))
             self.assertFalse(root.exists())
         self.assertEqual(self.box.paths.config.read_bytes(), before)
         self.box.assert_restarted(0)

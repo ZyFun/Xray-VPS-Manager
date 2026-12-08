@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from datetime import timedelta
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories.base import decode_json, encode_json
@@ -168,7 +168,7 @@ def event_exists(connection: sqlite3.Connection, event: dict[str, Any]) -> bool:
     return row is not None
 
 
-def _event_from_row(connection: sqlite3.Connection, row) -> dict[str, Any]:
+def _event_from_row(connection: sqlite3.Connection, row, *, risks: list[str] | None = None) -> dict[str, Any]:
     raw = decode_json(row["raw_json"])
     event = dict(raw) if isinstance(raw, dict) else {}
     event.update(
@@ -186,7 +186,7 @@ def _event_from_row(connection: sqlite3.Connection, row) -> dict[str, Any]:
             "port": str(row["port"] or ""),
             "inbound": row["inbound"] or "",
             "outbound": row["outbound"] or "",
-            "risks": event_risks(connection, int(row["id"])),
+            "risks": event_risks(connection, int(row["id"])) if risks is None else risks,
         }
     )
     return event
@@ -1016,6 +1016,57 @@ def iter_events(
     ).fetchall()
     for row in rows:
         yield _event_from_row(connection, row)
+
+
+def iter_bypass_events(
+    connection: sqlite3.Connection,
+    *,
+    start: str,
+    end: str,
+    active_regions: set[str],
+    excluded_outbounds: set[str],
+    warning_prefix: str,
+    risk_prefix: str,
+    region_for_warning: Callable[[str], str],
+) -> Iterable[dict[str, Any]]:
+    # Нормализация импортированных тегов совпадает с Python strip/upper.
+    connection.create_function("bypass_warning_region", 1, region_for_warning, deterministic=True)
+    rows = connection.execute(
+        """
+        WITH warnings AS (
+            SELECT *, CASE WHEN outbound GLOB :warning_tags THEN bypass_warning_region(outbound) END
+                AS warning_region
+            FROM activity_events
+            WHERE event_time >= :start
+              AND event_time < :end
+              AND client_name != ''
+              AND outbound GLOB :warning_tags
+              AND outbound NOT IN (SELECT value FROM json_each(:excluded_outbounds))
+        )
+        SELECT warnings.*, json_group_array(saved.risk) FILTER (WHERE saved.risk IS NOT NULL) AS bypass_risks
+        FROM warnings
+        LEFT JOIN activity_event_risks AS saved
+            ON saved.event_id = warnings.id AND saved.risk GLOB :risk_tags
+        WHERE warning_region IN (SELECT value FROM json_each(:active_regions))
+           OR EXISTS (
+               SELECT 1 FROM activity_event_risks
+               WHERE event_id = warnings.id AND risk = :risk_prefix || warnings.warning_region
+           )
+        GROUP BY warnings.id
+        ORDER BY warnings.event_time, warnings.id
+        """,
+        {
+            "start": start,
+            "end": end,
+            "warning_tags": f"{warning_prefix}*",
+            "active_regions": encode_json(sorted(active_regions)),
+            "excluded_outbounds": encode_json(sorted(excluded_outbounds)),
+            "risk_prefix": risk_prefix,
+            "risk_tags": f"{risk_prefix}*",
+        },
+    )
+    for row in rows:
+        yield _event_from_row(connection, row, risks=decode_json(row["bypass_risks"], []))
 
 
 def max_event_id(connection: sqlite3.Connection) -> int:

@@ -22,9 +22,212 @@ from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError
 from xray_vps_manager.routing import route_test
 from xray_vps_manager.xray import socks, warp as warp_config
+from xray_vps_manager.xray.config import effective_routing_field, probe_outbounds
 
 FIXTURES = Path(__file__).parent / 'fixtures/routing'
 IP_URLS = ('https://ifconfig.me/ip', 'https://icanhazip.com', 'https://checkip.amazonaws.com')
+
+
+class IsolatedProbeConfigTests(TestCase):
+    def test_copy_removes_rules_for_effective_api_tag_after_partial_sections(self):
+        rules = [{'type': 'field', 'OutboundTag': tag} for tag in ('api-old', 'api-new', 'direct')]
+        base = {'inbounds': [socks.inbound('probe', 10808)], 'routing': {'rules': rules}}
+        services = {'Services': ['StatsService']}
+        for sections, tag in (
+            ({'api': {'tag': 'api-old'}, 'API': services}, 'api-old'),
+            ({'API': {'Tag': 'api-old'}, 'api': services}, 'api-old'),
+            ({'api': {'Tag': 'api-old'}, 'API': {**services, 'Tag': None}}, 'api-old'),
+            ({'api': {'Tag': 'api-old'}, 'API': {'Tag': 'api-new', 'tag': None}}, 'api-new'),
+            ({'api': {'Tag': 'api-old'}, 'API': {'Tag': ''}}, ''),
+            ({'api': {'Tag': 'api-old'}, 'API': None}, ''),
+            ({'api': {'Tag': 'api-old'}, 'API': None, 'Api': services}, ''),
+        ):
+            with self.subTest(sections=sections):
+                config = {**base, **sections}
+                original = deepcopy(config)
+                canonical = {**base, 'api': {'tag': tag}}
+                expected = socks.isolated_config(canonical, {'probe'}, '/tmp/test-probe-access.log')
+
+                probe = socks.isolated_config(config, {'probe'}, '/tmp/test-probe-access.log')
+
+                self.assertEqual(probe, expected)
+                self.assertEqual(probe['routing']['rules'], [rule for rule in rules if rule['OutboundTag'] != tag])
+                self.assertEqual(config, original)
+
+    def test_reverse_guard_reads_effective_portals_after_partial_sections(self):
+        base = {'inbounds': [socks.inbound('probe', 10808)],
+                'routing': {'rules': [{'type': 'field', 'OutboundTag': 'portal-live'}]}}
+        live = {'Portals': [{'Tag': 'portal-live'}]}
+        replacement = {'Portals': [{'Tag': 'portal-other'}]}
+        bridges = {'Bridges': [{'Tag': 'bridge', 'Domain': 'bridge.example'}]}
+        two_portals = {'Portals': [{'Tag': 'portal-other'}, {'Tag': 'portal-live'}]}
+        for sections, live_portal in (
+            ({'reverse': live, 'Reverse': bridges}, True),
+            ({'Reverse': live, 'reverse': bridges}, True),
+            ({'reverse': live, 'Reverse': replacement}, False),
+            ({'reverse': live, 'Reverse': {'Portals': None}}, False),
+            ({'reverse': live, 'Reverse': {'Portals': []}}, False),
+            ({'reverse': live, 'Reverse': None}, False),
+            ({'reverse': live, 'Reverse': None, 'REVERSE': bridges}, False),
+            ({'reverse': live, 'Reverse': {'Portals': [{'Tag': None}]}}, True),
+            ({'reverse': {'portals': [], **live}}, True),
+            ({'reverse': {**live, 'portals': []}, 'Reverse': {'Portals': [{}]}}, False),
+            ({'reverse': two_portals, 'Reverse': replacement}, False),
+            ({'reverse': two_portals, 'Reverse': replacement, 'REVERSE': {'Portals': [{}, {}]}}, True),
+        ):
+            with self.subTest(sections=sections):
+                config = {**base, **sections}
+                original = deepcopy(config)
+                canonical = {**base, 'reverse': live if live_portal else replacement}
+                if live_portal:
+                    for source in (canonical, config):
+                        with self.assertRaisesRegex(ConflictError, 'references reverse portals: portal-live'):
+                            socks.isolated_config(source, {'probe'}, '/tmp/test-probe-access.log')
+                else:
+                    expected = socks.isolated_config(canonical, {'probe'}, '/tmp/test-probe-access.log')
+                    self.assertEqual(socks.isolated_config(config, {'probe'}, '/tmp/test-probe-access.log'), expected)
+                self.assertEqual(config, original)
+
+    def test_reverse_guard_reads_inherited_outbound_links(self):
+        base = {'inbounds': [socks.inbound('probe', 10808)],
+                'routing': {'rules': [{'type': 'field', 'OutboundTag': 'relayed'}]}}
+        direct = {'tag': 'direct', 'protocol': 'freedom'}
+        relayed = {'tag': 'relayed', 'protocol': 'freedom'}
+        portal = 'portal-live'
+        log_path = '/tmp/test-probe-access.log'
+        for late_proxy, effective_target, live_portal, guarded in (
+            ({'TransportLayer': True}, portal, True, True),
+            ({'TransportLayer': True}, portal, False, False),
+            ({'TransportLayer': True, 'Tag': 'direct'}, 'direct', True, False),
+        ):
+            with self.subTest(late_proxy=late_proxy, live_portal=live_portal):
+                first = [direct, {**relayed, 'proxySettings': {'tag': portal}}]
+                late = [None, {'ProxySettings': late_proxy}]
+                effective = [direct, {**relayed, 'proxySettings': {'tag': effective_target, 'transportLayer': True}}]
+                common = base.copy()
+                if live_portal:
+                    common['reverse'] = {'portals': [{'tag': portal, 'domain': 'portal.fixture.invalid'}]}
+                else:
+                    ordinary = {'tag': portal, 'protocol': 'freedom'}
+                    first.append(ordinary)
+                    late.append(None)
+                    effective.append(ordinary)
+                canonical = {**common, 'outbounds': effective}
+                split = {**common, 'outbounds': first, 'Outbounds': late}
+                reverse_order = {**common, 'Outbounds': first, 'outbounds': late}
+                self.assertEqual(probe_outbounds(split), probe_outbounds(canonical))
+                configs = (canonical, split, reverse_order)
+                originals = deepcopy(configs)
+                for config in configs:
+                    if guarded:
+                        with self.assertRaisesRegex(ConflictError, 'references reverse portals: portal-live'):
+                            socks.isolated_config(config, {'probe'}, log_path)
+                    else:
+                        probe = socks.isolated_config(config, {'probe'}, log_path)
+                        self.assertEqual(probe_outbounds(probe), probe_outbounds(canonical))
+                        self.assertEqual(probe['routing'], base['routing'])
+                        self.assertNotIn('reverse', probe)
+                self.assertEqual(configs, originals)
+
+    def test_reverse_guard_reads_inherited_balancer_links(self):
+        base = {'inbounds': [socks.inbound('probe', 10808)],
+                'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}],
+                'reverse': {'portals': [{'tag': 'portal-live', 'domain': 'portal.fixture.invalid'}]}}
+        rules = [{'type': 'field', 'balancerTag': 'pool'}]
+        log_path = '/tmp/test-probe-access.log'
+        for early, late, effective, guarded in (
+            ({'selector': ['portal-']}, {}, {'selector': ['portal-']}, True),
+            ({'selector': ['direct'], 'fallbackTag': 'portal-live'}, {},
+             {'selector': ['direct'], 'fallbackTag': 'portal-live'}, True),
+            ({'selector': ['portal-']}, {'Selector': ['direct']}, {'selector': ['direct']}, False),
+            ({'selector': ['direct'], 'fallbackTag': 'portal-live'}, {'FallbackTag': ''},
+             {'selector': ['direct'], 'fallbackTag': ''}, False),
+        ):
+            with self.subTest(early=early, late=late):
+                first = {'rules': rules, 'balancers': [{'tag': 'pool', **early}]}
+                second = {'Balancers': [{'Strategy': {'Type': 'random'}, **late}]}
+                canonical = {'rules': rules, 'balancers': [{'tag': 'pool', 'strategy': {'type': 'random'}, **effective}]}
+                configs = (
+                    {**base, 'routing': canonical},
+                    {**base, 'routing': first, 'Routing': second},
+                    {**base, 'Routing': first, 'routing': second},
+                )
+                originals = deepcopy(configs)
+                for config in configs:
+                    if guarded:
+                        with self.assertRaisesRegex(ConflictError, 'references reverse portals: portal-live'):
+                            socks.isolated_config(config, {'probe'}, log_path)
+                    else:
+                        probe = socks.isolated_config(config, {'probe'}, log_path)
+                        self.assertEqual(effective_routing_field(probe, 'rules'), rules)
+                        self.assertNotIn('reverse', probe)
+                self.assertEqual(configs, originals)
+
+    def test_copy_replaces_all_aliases_of_inbounds_and_log(self):
+        inbound = socks.inbound('probe', 10808)
+        inbounds = [inbound, {'tag': 'live', 'listen': '0.0.0.0', 'port': 443, 'protocol': 'vless'}]
+        log = {'access': '/var/log/xray/access.log', 'error': '/var/log/xray/error.log'}
+        base = {'inbounds': inbounds, 'log': log, 'routing': {'rules': []}}
+        aliases = {'Inbounds': [inbounds[-1]], 'Log': {**log, 'loglevel': 'debug'}}
+        log_path = '/tmp/test-probe-access.log'
+        expected = socks.isolated_config(base, {'probe'}, log_path)
+        self.assertEqual(expected['inbounds'], [inbound])
+        self.assertEqual(expected['log'], {'access': log_path, 'error': log_path + '.error', 'loglevel': 'warning'})
+        for config in ({**base, **aliases}, {**aliases, **base}):
+            with self.subTest(keys=tuple(config)):
+                original = deepcopy(config)
+                self.assertEqual(socks.isolated_config(config, {'probe'}, log_path), expected)
+                self.assertEqual(config, original)
+
+    def test_preparation_changes_only_effective_rules_in_imported_routing(self):
+        api_rule = {'type': 'field', 'InboundTag': ['api'], 'OutboundTag': 'api'}
+        global_block = {
+            'type': 'field', 'domain': ['full:blocked.example'], 'outboundTag': 'blocked',
+            'user': ['regexp:.+'], 'ruleTag': 'manager-blocklist-user-domain',
+        }
+        operator_rule = {'type': 'field', 'inboundTag': ['old'], 'InboundTag': 'probe,operator', 'OutboundTag': 'direct'}
+        stale_probe = {'type': 'field', 'InboundTag': ['probe'], 'OutboundTag': 'direct'}
+        balance_rule = {'type': 'field', 'BalancerTag': 'pool'}
+        rules = [api_rule, global_block, operator_rule, stale_probe, balance_rule]
+        balancers = [{'Tag': 'pool', 'Selector': ['direct']}]
+        shadowed = {'rules': [{'type': 'field', 'outboundTag': 'unused-portal'}],
+                    'balancers': [{'tag': 'stale', 'selector': ['unused-portal']}]}
+        layouts = (
+            {'routing': {'rules': rules, 'balancers': balancers}},
+            {'routing': {'rules': rules}, 'Routing': {'Balancers': balancers}},
+            {'Routing': {'Balancers': balancers}, 'routing': {'rules': rules}},
+            {'routing': {'balancers': balancers}, 'Routing': {'Rules': rules}},
+            {'Routing': {'Rules': rules}, 'routing': {'balancers': balancers}},
+            {'Routing': {'Rules': rules, 'Balancers': balancers}},
+            {'routing': shadowed, 'Routing': {'Rules': rules, 'Balancers': balancers}},
+            {'Routing': shadowed, 'routing': {'rules': rules, 'balancers': balancers}},
+        )
+        removed_inbound = {**operator_rule, 'InboundTag': ['operator']}
+        probe_block = {'type': 'field', 'domain': global_block['domain'], 'outboundTag': 'blocked', 'inboundTag': ['probe']}
+        forced_rule = {'type': 'field', 'inboundTag': ['probe'], 'outboundTag': 'direct'}
+        for layout in layouts:
+            for forced in (False, True):
+                with self.subTest(sections=tuple(layout), forced=forced):
+                    config = deepcopy({
+                        'Api': {'Tag': 'api'}, 'inbounds': [{'tag': 'live', 'port': 443}],
+                        'Reverse': {'Portals': [{'Tag': 'unused-portal'}]}, **layout,
+                    })
+                    if forced:
+                        route_test.add_forced_inbound(config, 'probe', 10808, 'direct')
+                        expected = [forced_rule, global_block, removed_inbound, balance_rule]
+                    else:
+                        socks.add_ordinary_inbound(config, 'probe', 10808)
+                        expected = [global_block, probe_block, removed_inbound, balance_rule]
+                    before = deepcopy(config)
+
+                    probe = socks.isolated_config(config, {'probe'}, '/tmp/test-probe-access.log')
+
+                    self.assertEqual(effective_routing_field(probe, 'rules'), expected)
+                    self.assertEqual(effective_routing_field(probe, 'balancers'), balancers)
+                    self.assertEqual([item['tag'] for item in probe['inbounds']], ['probe'])
+                    self.assertNotIn('Api', probe)
+                    self.assertNotIn('Reverse', probe)
+                    self.assertEqual(config, before)
 
 
 class IsolatedProbeTests(TestCase):
@@ -233,8 +436,8 @@ class IsolatedProbeTests(TestCase):
             self.assertEqual(probe['log']['access'], str(log))
             self.assertNotEqual(log, self.box.paths.access_log)
             path = self.box.processes.probe_paths[-1]
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o710)
             request = self.box.processes.requests[-1][1]
             self.assertEqual(request['env']['XRAY_LOCATION_ASSET'], str(self.box.paths.asset_dir))
             self.assertTrue(request['start_new_session'])
@@ -242,7 +445,8 @@ class IsolatedProbeTests(TestCase):
 
     def test_reverse_portal_dependencies_are_rejected_before_child_without_mutation(self):
         """158-R07: сохранённая ссылка на живой portal не становится ложной пробой."""
-        for dependency in ('rule', 'proxy', 'dialer', 'fallback', 'selector'):
+        for dependency in ('rule', 'proxy', 'dialer', 'fallback', 'selector',
+                           'imported rule', 'imported fallback', 'imported selector'):
             with self.subTest(dependency=dependency):
                 config = deepcopy(self.config)
                 config['reverse'] = {'portals': [{'tag': 'reverse-portal', 'domain': 'reverse.example'}]}
@@ -253,15 +457,23 @@ class IsolatedProbeTests(TestCase):
                     config['outbounds'][0]['proxySettings'] = {'tag': 'reverse-portal'}
                 elif dependency == 'dialer':
                     config['outbounds'][0]['streamSettings'] = {'sockopt': {'dialerProxy': 'reverse-portal'}}
-                else:
+                elif dependency in ('fallback', 'selector'):
                     config['routing']['balancers'] = [{
                         'tag': 'pool', **({'fallbackTag': 'reverse-portal'} if dependency == 'fallback'
                                           else {'selector': ['reverse-']})}]
+                elif dependency == 'imported rule':
+                    config['Routing'] = {'Rules': [{'Type': 'field', 'OutboundTag': 'reverse-portal'}]}
+                else:
+                    config['Routing'] = {'Balancers': [{
+                        'Tag': 'pool', **({'FallbackTag': 'reverse-portal'} if dependency == 'imported fallback'
+                                          else {'Selector': 'cascade-,reverse-'})}]}
                 original = deepcopy(config)
                 before = self.snapshot()
-                with self.assertRaisesRegex(ConflictError, 'cannot reuse the live reverse connection'):
-                    with route_test.probe_config(config, ['probe']):
-                        self.fail('reverse-dependent probe yielded')
+                with mock.patch.object(process, 'background') as start:
+                    with self.assertRaisesRegex(ConflictError, 'cannot reuse the live reverse connection'):
+                        with route_test.probe_config(config, ['probe']):
+                            self.fail('reverse-dependent probe yielded')
+                start.assert_not_called()
                 self.assertEqual(config, original)
                 self.assertEqual(self.box.processes.children, [])
                 self.assertEqual(self.box.processes.calls, [])
@@ -445,7 +657,7 @@ class IsolatedProbeTests(TestCase):
         bypass.add_test_inbounds(config, 'bypass-ru')
         with route_test.probe_config(config, ['bypass-test-socks', 'bypass-route-test-socks']) as log:
             self.assertTrue(bypass.test_route_split(
-                'RU', 'https://target.example/', lambda _: None, config=config, routes={}, log_path=log,
+                'RU', 'https://target.example/', lambda _: None, config=config, routes={}, tag='bypass-ru', log_path=log,
             ))
         self.assert_clean(before)
 

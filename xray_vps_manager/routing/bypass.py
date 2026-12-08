@@ -367,6 +367,15 @@ def _route_record(connection, tag: str) -> dict:
     return record
 
 
+def _disable_route_config(config, connection, record, env_values, *, remove_outbound=False):
+    region = str(record.get("regionCode") or "")
+    owner = sqlite_bypass.active_route_for_region(connection, region)
+    bypass_config.disable_bypass_route(
+        config, record["tag"], region, remove_outbound=remove_outbound, env_values=env_values,
+        retained_owner=str((owner or {}).get("tag") or ""),
+    )
+
+
 def disable(select_tag: SelectTag) -> RouteChange:
     config = load_config()
     with database.session() as connection:
@@ -375,7 +384,7 @@ def disable(select_tag: SelectTag) -> RouteChange:
             config = load_config()
             record = _route_record(connection, tag)
             env_values = settings.read_env()
-            bypass_config.disable_bypass_route(config, tag, str(record.get("regionCode") or ""), env_values=env_values)
+            _disable_route_config(config, connection, record, env_values)
             record["enabled"] = False
             record["updated"] = clock.utc_stamp()
             result = apply_route(config, record, env_values)
@@ -393,9 +402,7 @@ def remove(select_tag: SelectTag, confirm: Callable[[str], bool]) -> RouteChange
             config = load_config()
             record = _route_record(connection, tag)
             env_values = settings.read_env()
-            bypass_config.disable_bypass_route(
-                config, tag, str(record.get("regionCode") or ""), remove_outbound=True, env_values=env_values,
-            )
+            _disable_route_config(config, connection, record, env_values, remove_outbound=True)
             result = apply_route(config, record, env_values, delete=True)
     return RouteChange(record, result.backup)
 
@@ -424,7 +431,7 @@ def _apply_enable(
     if conflict and not replace and not (confirmed_tag and conflict.get("tag") == confirmed_tag):
         raise _region_conflict(conflict, region)
     bypass_config.ensure_geoip_domain_strategy(config, env_values)
-    bypass_config.apply_bypass_route(config, tag, region)
+    bypass_config.apply_bypass_route(config, tag, region, replaced_tag=(conflict or {}).get("tag", ""))
     return conflict
 
 
@@ -486,13 +493,23 @@ def route_test_destination(url: str) -> tuple[str, int]:
     return host, port
 
 
-def active_region_for_tag(config: dict, routes: dict[str, dict], tag: str) -> str:
-    for record in routes.values():
-        if record.get("tag") == tag and record.get("enabled") and record.get("regionCode"):
-            return bypass_config.normalize_region_code(str(record.get("regionCode")))
+def active_region_for_tag(config: dict, routes: dict[str, dict], tag: str, warning_region: str = "") -> str:
+    record = routes.get(tag) or {}
+    if saved_region := str(record.get("regionCode") or "").strip():
+        region = bypass_config.normalize_region_code(saved_region)
+        if record.get("enabled") or bypass_config.target_warning_matches_bypass(config, routes, tag, region, warning_region):
+            return region
+        return ""
+
+    # Если регион не сохранён, подтверждаем фактический старый маршрут по конфигу.
     for warning_tag in bypass_config.warning_tags(config):
-        region = bypass_config.region_from_geoip_warning_tag(warning_tag)
-        if bypass_config.configured_bypass_for_warning(config, region) == tag:
+        try:
+            region = bypass_config.region_from_geoip_warning_tag(warning_tag)
+        except ValueError:
+            continue
+        if warning_tag == bypass_config.geoip_warning_tag(region) and bypass_config.target_warning_matches_bypass(
+            config, routes, tag, region, warning_region,
+        ):
             return region
     return ""
 
@@ -516,7 +533,7 @@ def _test_forced_bypass_outbound(tag: str, progress: Report) -> bool:
 
 def test_route_split(
     region: str, target_url: str, progress: Report, *,
-    config: dict, routes: dict[str, dict], log_path: Path | None = None,
+    config: dict, routes: dict[str, dict], tag: str, warning_region: str = "", log_path: Path | None = None,
 ) -> bool:
     if not region:
         progress("WARN: Route split test skipped: bypass region is not configured.")
@@ -524,7 +541,6 @@ def test_route_split(
     if not target_url:
         progress("WARN: Route split test skipped: expected bypass test target is not configured.")
         return True
-    warning_region = xray_geoip_warning_code(settings.read_env())
     proxy = f"socks5h://{socks.SOCKS_HOST}:{ROUTE_TEST_SOCKS_PORT}"
     expected_region_outbound = bypass_config.geoip_warning_tag(region)
     progress(
@@ -545,8 +561,12 @@ def test_route_split(
     ok = True
     for label, url, returncode, detail, outbound, destination in results:
         if label == "TARGET":
-            route_ok = outbound == expected_region_outbound
+            route_ok = outbound == expected_region_outbound and bypass_config.target_warning_matches_bypass(
+                config, routes, tag, region, warning_region,
+            )
             route_detail = outbound or "no access.log route"
+            if outbound == expected_region_outbound and not route_ok:
+                route_detail = f"unverified bypass route: {outbound}"
         else:
             verdict = bypass_config.classify_foreign_route(
                 config, routes, outbound, expected_region_outbound, warning_region, destination,
@@ -574,7 +594,8 @@ def _probe(
 ) -> None:
     if not bypass_config.bypass_outbound(config, tag):
         raise BypassError(f"Bypass outbound is not configured: {tag}")
-    region = active_region_for_tag(config, routes, tag)
+    warning_region = xray_geoip_warning_code(settings.read_env()) if test_target else ""
+    region = active_region_for_tag(config, routes, tag, warning_region)
     test_config = deepcopy(config)
     add_test_inbounds(test_config, tag)
     with route_test.probe_config(test_config, _test_inbound_tags()) as log_path:
@@ -582,7 +603,9 @@ def _probe(
         progress(f"Temporary route-test SOCKS inbound: {socks.SOCKS_HOST}:{ROUTE_TEST_SOCKS_PORT}")
         time.sleep(0.5)
         forced_ok = _test_forced_bypass_outbound(tag, progress)
-        route_ok = test_route_split(region, test_target, progress, config=config, routes=routes, log_path=log_path)
+        route_ok = test_route_split(
+            region, test_target, progress, config=config, routes=routes, tag=tag, warning_region=warning_region, log_path=log_path,
+        )
         if not forced_ok or not route_ok:
             report_error("ERROR: GeoIP bypass test failed.")
             raise route_test.ProbeFailed()

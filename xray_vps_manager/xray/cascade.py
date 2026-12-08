@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
-from xray_vps_manager.xray.config import literal_port_ranges
+from xray_vps_manager.xray.config import effective_routing_field, json_field, json_string_field, literal_port_ranges
 
 CASCADE_TAG_PREFIX = "cascade-"
 DEFAULT_CASCADE_NAME = "upstream"
@@ -62,14 +63,52 @@ def rule_values(rule: dict[str, Any], key: str) -> list[Any]:
     return []
 
 
-def referenced_outbound_tags(config: dict) -> set[str]:
+def _xhttp_download_dialer(stream: dict) -> str:
+    if str(json_field(stream, "network") or "").lower() not in {"xhttp", "splithttp"}:
+        return ""
+    transport = json_field(stream, "xhttpSettings")
+    if transport is None:
+        transport = json_field(stream, "splithttpSettings")
+    # В Xray extra заменяет расширенные настройки внешнего транспорта.
+    extra = json_field(transport, "extra")
+    download = json_field(extra if extra is not None else transport, "downloadSettings")
+    return json_string_field(json_field(download, "sockopt"), "dialerProxy")
+
+
+def referenced_outbound_tags(config: dict, *, balancers: Iterable[dict] | None = None) -> set[str]:
     """Зависимости outbound и запасные маршруты балансеров."""
-    tags = {item.get("fallbackTag") for item in (config.get("routing", {}).get("balancers") or ())}
-    for outbound in config.get("outbounds", []):
-        tags.add((outbound.get("proxySettings") or {}).get("tag"))
-        sockopt = (outbound.get("streamSettings") or {}).get("sockopt") or {}
-        tags.add(sockopt.get("dialerProxy"))
-    return {tag for tag in tags if isinstance(tag, str) and tag}
+    if balancers is None:
+        balancers = effective_routing_field(config, "balancers") or ()
+    tags = {balancer_fallback_tag(item) for item in balancers}
+    for outbound in json_field(config, "outbounds") or ():
+        tags.add(json_string_field(json_field(outbound, "proxySettings"), "tag"))
+        stream = json_field(outbound, "streamSettings") or {}
+        tags.add(json_string_field(json_field(stream, "sockopt"), "dialerProxy"))
+        tags.add(_xhttp_download_dialer(stream))
+    return {tag for tag in tags if tag}
+
+
+def balancer_fallback_tag(balancer: dict) -> str:
+    return json_string_field(balancer, "fallbackTag")
+
+
+def balancer_may_use_default(balancer: dict, *, has_candidates: bool) -> bool:
+    """Может ли ошибка выбора передать запрос физически первому выходу Xray."""
+    if balancer_fallback_tag(balancer):
+        return False
+    if not has_candidates:
+        return True
+    # Без fallback стратегии random и roundRobin выбирают существующего
+    # кандидата без фильтрации по данным observatory.
+    strategy_type = ""
+    for key, strategy in balancer.items():
+        if key.casefold() != "strategy" or strategy is None:
+            continue
+        if not isinstance(strategy, dict):
+            return True
+        # Go дополняет вложенный struct, оставляя прежний Type при null или отсутствии поля.
+        strategy_type = json_string_field(strategy, "type", strategy_type)
+    return strategy_type.lower() not in {"", "random", "roundrobin"}
 
 
 _RULE_METADATA = {"type", "network", "outboundTag", "balancerTag", "ruleTag", "webhook"}
@@ -85,7 +124,7 @@ _TELEGRAM_PORT_BOUNDS = {
 }
 
 
-def _empty_rule_filter(key: str, value: Any) -> bool:
+def is_empty_rule_filter(key: str, value: Any) -> bool:
     return ((key in _LIST_FILTERS and value in (None, []))
             or (key == "attrs" and value in (None, {}))
             or (key in _PORT_FILTERS and value is None))
@@ -111,9 +150,12 @@ def is_xray_catchall_rule(rule: dict[str, Any], tag: str | None = None, *, inbou
     # Xray создаёт фильтры списков и attrs только при наличии элементов. Даже пустая
     # строка в user — элемент списка. Порт создаёт условие при любом значении, кроме null.
     for key in rule.keys() - _RULE_METADATA:
+        # Аннотации Xray не задают условий отбора, в том числе в импортированном JSON.
+        if key.casefold() in {"ruletag", "webhook"}:
+            continue
         if key == "inboundTag" and matches_inbound:
             continue
-        if not _empty_rule_filter(key, rule[key]):
+        if not is_empty_rule_filter(key, rule[key]):
             return False
     return bool(rule.get("outboundTag") or rule.get("balancerTag"))
 
@@ -365,7 +407,35 @@ def _covers_port_range(ranges: list[tuple[int, int]], first: int, last: int) -> 
     return False
 
 
-def _telegram_rule_filters(rule: dict[str, Any]) -> dict:
+def _rule_port_ranges(value: object) -> list[tuple[int, int] | None]:
+    # Число 0 не добавляет порт в PortList, в отличие от строки "0".
+    if value == 0:
+        return []
+    return [pair if pair is not None and 0 <= pair[0] <= pair[1] <= 65535 else None
+            for pair in literal_port_ranges(value)]
+
+
+def rule_port_ranges(rule: dict, field: str) -> list[tuple[int, int] | None] | None:
+    """Отсутствующий PortList — None, неразрешённый интервал — None внутри списка."""
+    ranges = None
+    folded = field.casefold()
+    for key, value in rule.items():
+        if key.casefold() == folded:
+            # Go дополняет PortList при повторе поля. Null сбрасывает указатель.
+            ranges = None if value is None else (ranges or []) + _rule_port_ranges(value)
+    return ranges
+
+
+def rule_port_filter_covers(rule: dict, field: str, first: int, last: int) -> bool:
+    """Вернуть True для отсутствующего ограничения либо доказанного покрытия диапазона."""
+    ranges = rule_port_ranges(rule, field)
+    if ranges is None:
+        return True
+    known = [pair for pair in ranges if pair is not None]
+    return len(known) == len(ranges) and _covers_port_range(known, first, last)
+
+
+def routing_rule_filters(rule: dict[str, Any]) -> dict:
     filters = {}
     for key, value in rule.items():
         field = _RULE_FILTERS.get(key.casefold())
@@ -378,11 +448,7 @@ def _telegram_rule_filters(rule: dict[str, Any]) -> dict:
         elif field == "attrs" and isinstance(value, dict) and isinstance(filters.get(field), dict):
             value = filters[field] | value
         elif field in _PORT_FILTERS and value is not None:
-            # Нулевое число не добавляет порт в Xray PortList, строка "0" добавляет.
-            ranges = literal_port_ranges(value) if value != 0 else ()
-            value = (filters.get(field) or []) + [
-                pair for pair in ranges if pair is not None and 0 <= pair[0] <= pair[1] <= 65535
-            ]
+            value = (filters.get(field) or []) + [pair for pair in _rule_port_ranges(value) if pair is not None]
         filters[field] = value
     if filters.get("sourceIP") is not None:
         filters.pop("source", None)
@@ -391,14 +457,14 @@ def _telegram_rule_filters(rule: dict[str, Any]) -> dict:
 
 def _covers_telegram_tcp(rule: dict[str, Any], earlier_ports: dict[str, list[tuple[int, int]]]) -> bool:
     """Проверить правило и учесть интервалы, если маршрут ограничен только одним портовым полем."""
-    filters = _telegram_rule_filters(rule)
+    filters = routing_rule_filters(rule)
     inbounds = filters.pop("inboundTag", None)
     networks = filters.pop("network", None)
     ports = {key: filters.pop(key) for key in _TELEGRAM_PORT_BOUNDS if key in filters}
     if not (
         (not inbounds or isinstance(inbounds, list) and TELEGRAM_SOCKS_TAG in inbounds)
         and (not networks or isinstance(networks, list) and any(str(net).lower() == "tcp" for net in networks))
-        and all(_empty_rule_filter(key, value) for key, value in filters.items())
+        and all(is_empty_rule_filter(key, value) for key, value in filters.items())
     ):
         return False
     partial = {key: ranges for key, ranges in ports.items()

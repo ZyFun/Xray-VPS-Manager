@@ -1,5 +1,8 @@
 """155-R02: новые события классифицируются по включённым bypass, исторические метки сохраняются."""
 
+import json
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import date
 from unittest import TestCase, mock
 
@@ -7,7 +10,7 @@ from tests.support.sandbox import Sandbox
 from tests.test_default_outbound import CASCADE_LINK
 from tests.test_routing_apply_compensation import runtime
 from xray_vps_manager.activity import backfill, bypass, repository, sync
-from xray_vps_manager.db import database
+from xray_vps_manager.db import database, schema
 from xray_vps_manager.db.repositories import activity as activity_db, bypass as bypass_db
 from xray_vps_manager.routing import geoip_warning
 
@@ -35,6 +38,98 @@ class ActivityBypassMetadataTests(TestCase):
     def events(self):
         with database.session() as connection:
             return list(activity_db.iter_events(connection))
+
+    @contextmanager
+    def legacy_database(self, path, version):
+        with closing(sqlite3.connect(path, autocommit=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            schema.configure_connection(connection)
+            for migration in schema.MIGRATIONS:
+                if migration.version <= version:
+                    schema.apply_migration(connection, migration)
+            yield connection
+
+    def test_metadata_read_keeps_previous_schema_and_database_bytes(self):
+        with Sandbox() as box:
+            path = box.paths.manager_db.with_name("legacy-manager.db")
+            with self.legacy_database(path, 7) as connection:
+                bypass_db.upsert_route(connection, "bypass-edge", {
+                    "tag": "bypass-edge", "name": "edge", "regionCode": "RU", "enabled": True,
+                })
+            before = path.read_bytes()
+            neighbours = sorted(item.name for item in path.parent.iterdir())
+
+            with (
+                mock.patch.object(database, "database_path", return_value=path),
+                mock.patch.object(database, "connect", wraps=database.connect) as opened,
+            ):
+                routes = bypass.load_enabled_routes()
+
+            self.assertEqual(set(routes), {"bypass-edge"})
+            self.assertEqual(routes["bypass-edge"]["regionCode"], "RU")
+            opened.assert_called_once_with(path, read_only=True)
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+                self.assertEqual(schema.schema_version(connection), 7)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(item.name for item in path.parent.iterdir()), neighbours)
+
+    def test_bypass_cli_reads_legacy_activity_without_migration(self):
+        for version in (5, 7):
+            with self.subTest(version=version), Sandbox() as box, runtime(box):
+                self.prepare(box)
+                path = box.paths.manager_db.with_name("legacy-manager.db")
+                with self.legacy_database(path, version) as connection:
+                    connection.execute("INSERT INTO clients(name, uuid) VALUES ('alice', 'legacy-uuid')")
+                    history = {
+                        "time": "2026-10-06T12:00:00Z", "client": "alice", "host": "legacy.fixture.invalid",
+                        "outbound": "geoip-warning-RU", "port": "443", "risks": ["xray-bypass:RU"],
+                    }
+                    activity_db.add_event(connection, history)
+                    if version == 7:
+                        bypass_db.upsert_route(connection, "bypass-edge", {
+                            "tag": "bypass-edge", "name": "edge", "regionCode": "RU", "enabled": True,
+                        })
+                        activity_db.add_alert_event(connection, {
+                            **history, "outbound": "geoip-warning-ZZ", "host": "ordinary.fixture.invalid",
+                        }, "xray-geoip:ZZ")
+                box.paths.activity_lock.touch(exist_ok=True)
+                before = path.read_bytes()
+                neighbours = sorted(item.name for item in path.parent.iterdir())
+
+                with (
+                    mock.patch.object(database, "database_path", return_value=path),
+                    mock.patch.object(database, "connect", wraps=database.connect) as opened,
+                ):
+                    report = box.run_cli("activity", "bypass-events", "7")
+                    status = box.run_cli("activity", "bypass-status")
+
+                self.assertEqual(report.exit_code, 0, report.stderr)
+                self.assertIn("legacy.fixture.invalid", report.stdout)
+                self.assertIn("bypass-edge", report.stdout)
+                self.assertNotIn("ordinary.fixture.invalid", report.stdout)
+                self.assertEqual(status.exit_code, 0, status.stderr)
+                self.assertIn("bypass-edge", status.stdout)
+                self.assertEqual(opened.call_args_list, [mock.call(path, read_only=True)] * 2)
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+                    self.assertEqual(schema.schema_version(connection), version)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(sorted(item.name for item in path.parent.iterdir()), neighbours)
+
+    def test_bypass_cli_reports_hot_rollback_journal_without_recovering_it(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            self.write_log(box, ("RU",))
+            self.assertEqual(sync.sync_activity(lambda _message: None), 0)
+            journal = box.leave_hot_rollback_journal()
+            before = box.paths.manager_db.read_bytes(), journal.read_bytes()
+
+            for command in ("bypass-events", "bypass-status"):
+                with self.subTest(command=command):
+                    result = box.run_cli("activity", command)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertIn("SQLite manager database requires recovery", result.stderr)
+                    self.assertIn("pending SQLite rollback journal", result.stderr)
+                    self.assertEqual((box.paths.manager_db.read_bytes(), journal.read_bytes()), before)
 
     def test_new_warning_classification_uses_enabled_region_metadata(self):
         for operation in ((), ("disable",), ("region", "DE"), ("remove",)):
@@ -99,6 +194,7 @@ class ActivityBypassMetadataTests(TestCase):
             self.prepare(box)
             self.write_log(box, ("RU",))
             self.assertEqual(sync.sync_activity(lambda _message: None), 0)
+            historical = self.events()[0]
             result = box.run_cli("bypass", "region", "edge", "DE")
             self.assertEqual(result.exit_code, 0, result.stderr)
             email = box.config()["inbounds"][1]["settings"]["clients"][0]["email"]
@@ -107,9 +203,70 @@ class ActivityBypassMetadataTests(TestCase):
                     log.write(f"2026/10/06 12:01:0{index} accepted tcp:host{index}.example:443 "
                               f"[vless-reality -> geoip-warning-{region}] email: {email}\n")
             self.assertEqual(sync.sync_activity(lambda _message: None), 0)
-            with mock.patch.object(bypass_db, "list_enabled_routes", wraps=bypass_db.list_enabled_routes) as reads:
+            with database.write_session() as connection:
+                another_historical = activity_db.add_event(connection, historical)
+                for outbound, risks in (
+                    ("direct", []),
+                    ("geoip-warning-RU", ["xray-geoip:RU", "xray-bypass:ZZ"]),
+                    ("geoip-warning-ZZ", ["xray-geoip:ZZ"]),
+                ):
+                    activity_db.add_event(connection, {
+                        "time": historical["time"], "client": historical["client"],
+                        "host": "ordinary.example", "outbound": outbound, "risks": risks,
+                    })
+            queries = []
+            open_connection = database.connect
+
+            def trace_queries(*args, **kwargs):
+                connection = open_connection(*args, **kwargs)
+                connection.set_trace_callback(queries.append)
+                return connection
+
+            with (
+                mock.patch.object(database, "connect", side_effect=trace_queries),
+                mock.patch.object(bypass_db, "list_enabled_routes", wraps=bypass_db.list_enabled_routes) as reads,
+                mock.patch.object(activity_db, "_event_from_row", wraps=activity_db._event_from_row) as decoded,
+            ):
                 rows = bypass.event_rows("7")["rows"]
-                self.assertEqual(reads.call_count, 1)
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual([call.args[1]["id"] for call in decoded.call_args_list],
+                             [historical["id"], another_historical])
+            self.assertEqual(sum(query.lstrip().upper().startswith(("SELECT ", "WITH ")) for query in queries), 3)
             self.assertEqual({(row["host"], row["region"], row["events"]) for row in rows}, {
-                ("host0.example", "RU", 1), ("host2.example", "DE", 1),
+                ("host0.example", "RU", 2), ("host2.example", "DE", 1),
             })
+
+    def test_report_keeps_legacy_warning_tags_with_unicode_regions(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            config = box.config()
+            marker = next(item for item in config["outbounds"] if item["tag"] == "geoip-warning-RU")
+            config["outbounds"].append({**marker, "tag": "geoip-warning-US"})
+            box.paths.config.write_text(json.dumps(config))
+            with database.write_session() as connection:
+                for outbound in ("geoip-warning-Uſ", "geoip-warning-\u2003US\u00a0"):
+                    activity_db.add_event(connection, {
+                        "time": "2026-10-06T12:00:00Z", "client": "alice", "host": "legacy.fixture.invalid",
+                        "outbound": outbound, "port": "443", "risks": ["xray-bypass:US"],
+                    })
+
+            rows = bypass.event_rows("7")["rows"]
+
+            self.assertEqual([(row["host"], row["region"], row["events"]) for row in rows], [
+                ("legacy.fixture.invalid", "US", 2),
+            ])
+
+    def test_report_uses_current_marker_from_details_when_alerts_are_absent(self):
+        with Sandbox() as box, runtime(box):
+            self.prepare(box)
+            self.write_log(box, ("RU",))
+            self.assertEqual(sync.sync_activity(lambda _message: None), 0)
+            with database.write_session() as connection:
+                connection.execute("DELETE FROM activity_alert_events")
+                connection.execute("DELETE FROM activity_event_risks WHERE risk = 'xray-bypass:RU'")
+
+            rows = bypass.event_rows("7")["rows"]
+
+            self.assertEqual([(row["host"], row["region"], row["events"]) for row in rows], [
+                ("host0.example", "RU", 1),
+            ])

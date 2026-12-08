@@ -2162,14 +2162,26 @@ class RoutingT6Tests(TestCase):
         self.path.write_text(json.dumps(config))
         geoip_warning.enable_region("RU")
         self.assert_warning("RU", "warp-out")
+        original = self.path.read_bytes()
 
-        self.cli("warp", "create", processes=(1, 1), backups=1)
+        for split in (False, True):
+            with self.subTest(split=split):
+                config = json.loads(original)
+                if split:
+                    config["Routing"] = {"Balancers": [{"Strategy": {"Type": "random"}}]}
+                else:
+                    config["routing"]["balancers"][0]["strategy"] = {"type": "random"}
+                self.path.write_text(json.dumps(config))
 
-        config = self.box.config()
-        outbound = bypass_config.outbound_by_tag(config, "warp-out")
-        self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "profile.example:2408")
-        self.assertEqual(cascade_config.effective_catchall_rule(config), rule)
-        self.assert_warning("RU", "warp-out")
+                self.cli("warp", "create", processes=(1, 1), backups=1)
+
+                applied = self.box.config()
+                outbound = bypass_config.outbound_by_tag(applied, "warp-out")
+                self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], "profile.example:2408")
+                self.assertEqual(cascade_config.effective_catchall_rule(applied), rule)
+                self.assertEqual(applied["routing"]["balancers"], config["routing"]["balancers"])
+                self.assertEqual(applied.get("Routing"), config.get("Routing"))
+                self.assert_warning("RU", "warp-out")
 
     def legacy_warp_warning_config(self):
         self.add_bypass("DE")
@@ -2401,13 +2413,14 @@ class RoutingT6Tests(TestCase):
                 self.cli("warp", "enable", processes=(1, 1), backups=1)
                 self.assert_warning("RU", "warp-out")
 
-    def test_warp_skips_bypass_table_when_config_has_no_bypass_or_no_marker(self):
+    def test_warp_reads_bypass_table_only_when_config_has_marker(self):
+        """R21: активная строка может сохраниться в SQLite после утраты её outbound."""
         geoip_warning.enable_region("RU")
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
-        with mock.patch.object(bypass_db, "list_enabled_routes") as read:
+        with mock.patch.object(bypass_db, "list_enabled_routes", wraps=bypass_db.list_enabled_routes) as read:
             self.cli("warp", "enable", processes=(1, 1), backups=1)
-            read.assert_not_called()
+            read.assert_called_once()
         self.assert_warning("RU", "warp-out")
         geoip_warning.disable_region()
         self.add_bypass("DE")
