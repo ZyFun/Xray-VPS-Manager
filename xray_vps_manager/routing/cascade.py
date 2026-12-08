@@ -13,7 +13,7 @@ import time
 from xray_vps_manager.clients import repository, routes as client_route_service
 from xray_vps_manager.core import fs, process
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, NotFoundError, StateError, ValidationError
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, NotFoundError, ProbePortConflict, StateError, ValidationError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -29,6 +29,7 @@ from xray_vps_manager.xray.config import ensure_api_rule_first
 
 TEST_INBOUND_TAG = "cascade-test-socks"
 TEST_SOCKS_PORT = 10808
+PROBE_PORT_ATTEMPTS = 4
 
 Report = Callable[[str], None]
 
@@ -451,15 +452,31 @@ def test(tag: str | None, *, progress: Report, report_error: Report) -> None:
     with manager_lock(purpose="test"):
         config = load_config()
         selected_tag = _select_probe_tag(config, tag)
-        route_test.add_forced_inbound(config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, selected_tag)
-        with route_test.probe_config(config, [TEST_INBOUND_TAG]):
-            _probe(selected_tag, progress, report_error)
+        port = TEST_SOCKS_PORT
+        for attempt in range(PROBE_PORT_ATTEMPTS):
+            route_test.add_forced_inbound(config, TEST_INBOUND_TAG, port, selected_tag)
+            started = False
+            try:
+                with route_test.probe_config(config, [TEST_INBOUND_TAG]):
+                    started = True
+                    _probe(selected_tag, port, progress, report_error)
+                break
+            except ProbePortConflict:
+                if started or attempt + 1 == PROBE_PORT_ATTEMPTS:
+                    raise
+            except ApplyConfigError as error:
+                if started or error.stage != "verify" or attempt + 1 == PROBE_PORT_ATTEMPTS:
+                    raise
+                # Конкурент может освободить порт, пока завершается дочерний Xray.
+                bind_error = f"listen tcp {socks.SOCKS_HOST}:{port}: bind: address already in use"
+                if bind_error not in error.detail.lower() and not process.tcp_port_in_use(port, socks.SOCKS_HOST):
+                    raise
+            port = process.available_loopback_port()
         progress("Test finished. Working Xray was not changed.")
 
 
-def _probe(tag: str, progress: Report, report_error: Report) -> None:
+def _probe(tag: str, port: int, progress: Report, report_error: Report) -> None:
     host = socks.SOCKS_HOST
-    port = TEST_SOCKS_PORT
     proxy = f"socks5h://{host}:{port}"
     progress(f"Temporary SOCKS inbound: {host}:{port}")
     time.sleep(0.5)

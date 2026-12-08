@@ -28,6 +28,10 @@ class ConflictError(ManagerError):
     """Name taken, port busy, connection used by clients."""
 
 
+class ProbePortConflict(ConflictError):
+    """Локальный порт временного SOCKS уже занят."""
+
+
 class StateError(ManagerError):
     """Missing manager.db/config.json, not root, schema newer than code."""
 

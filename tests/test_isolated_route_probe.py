@@ -643,6 +643,85 @@ class IsolatedProbeTests(TestCase):
                 self.fail('busy port yielded')
         self.assertEqual(self.box.processes.children, [])
 
+    def test_cascade_uses_another_port_and_preserves_existing_test_inbound(self):
+        config = self.box.config()
+        socks.add_inbound(config, 'cascade-test-socks', 10808)
+        self.box.paths.config.write_text(json.dumps(config))
+        before = self.snapshot()
+        self.port_busy.side_effect = lambda port, host: port == 10808
+        with mock.patch.object(process, 'available_loopback_port', return_value=10809):
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertIn('Temporary SOCKS inbound: 127.0.0.1:10809', result.stdout)
+        self.assertEqual(self.box.processes.probes[0]['inbounds'][0]['port'], 10809)
+        self.assertEqual([cmd for cmd in self.box.processes.calls if cmd[0] == 'curl'],
+                         [curl(10809, url) for url in IP_URLS])
+        self.assert_clean(before)
+
+    def test_cascade_retries_collision_after_preflight(self):
+        before = self.snapshot()
+        children = iter([FakeBackground(returncode=1), FakeBackground()])
+        script_probe(self.box, lambda *_args, **_kwargs: next(children))
+        self.port_busy.side_effect = [False, True, False]
+        with mock.patch.object(process, 'available_loopback_port', return_value=10809):
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual([cfg['inbounds'][0]['port'] for cfg in self.box.processes.probes], [10808, 10809])
+        self.assertEqual([cmd for cmd in self.box.processes.calls if cmd[0] == 'curl'],
+                         [curl(10809, url) for url in IP_URLS])
+        self.assertEqual(self.snapshot(), before)
+        self.box.assert_restarted(0)
+        self.assertTrue(all(not p.parent.exists() for p in self.box.processes.probe_paths))
+
+    def test_cascade_bounds_port_retries_and_preserves_unrelated_start_failure(self):
+        before = self.snapshot()
+        self.port_busy.return_value = True
+        with mock.patch.object(process, 'available_loopback_port', side_effect=[19001, 19002, 19003]) as allocate:
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Temporary SOCKS port conflict: 19003', result.stderr)
+        self.assertEqual(allocate.call_count, 3)
+        self.assert_clean(before)
+        self.port_busy.return_value = False
+        script_probe(self.box, lambda *_args, **_kwargs: FakeBackground(returncode=1))
+        with mock.patch.object(process, 'available_loopback_port') as allocate:
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Temporary Xray did not start', result.stderr)
+        allocate.assert_not_called()
+        self.assertFalse(any(cmd[0] == 'curl' for cmd in self.box.processes.calls))
+
+    def test_cascade_retries_recorded_bind_collision_after_port_is_released(self):
+        before = self.snapshot()
+        def start(_argv, **kwargs):
+            if len(self.box.processes.probes) == 1:
+                kwargs['stdout'].write(b'listen tcp 127.0.0.1:10808: bind: address already in use\n')
+                kwargs['stdout'].flush()
+                return FakeBackground(returncode=1)
+            return FakeBackground()
+
+        script_probe(self.box, start)
+        with mock.patch.object(process, 'available_loopback_port', return_value=10809):
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual([cmd for cmd in self.box.processes.calls if cmd[0] == 'curl'],
+                         [curl(10809, url) for url in IP_URLS])
+        self.assertEqual(self.snapshot(), before)
+        self.box.assert_restarted(0)
+
+    def test_cascade_cancellation_after_fallback_cleans_up_before_returning(self):
+        before = self.snapshot()
+        previous = signal.getsignal(signal.SIGTERM)
+        self.port_busy.side_effect = lambda port, host: port == 10808
+        def cancel(*_args):
+            os.kill(os.getpid(), signal.SIGTERM)
+        with (mock.patch.object(process, 'available_loopback_port', return_value=10809),
+              mock.patch('xray_vps_manager.routing.cascade._probe', side_effect=cancel)):
+            result = self.box.run_cli('cascade', 'test', 'de')
+        self.assertEqual(result.exit_code, 128 + signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+        self.assert_clean(before)
+
     def test_bypass_split_reads_only_private_access_log(self):
         from xray_vps_manager.routing import bypass
         def response(argv, **_kwargs):

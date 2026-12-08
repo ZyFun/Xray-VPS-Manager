@@ -310,6 +310,16 @@ def tcp_listener_owned_by(pid: int, host: str, port: int, *, proc_root: Path | N
     return False
 
 
+def available_loopback_port() -> int:
+    """Получить свободный локальный TCP-порт. Владельца проверяет запускающий процесс."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+    except OSError as error:
+        raise StateError("Cannot allocate a local TCP port for the route probe.", detail=str(error)) from error
+
+
 def tcp_port_in_use(port: int, host: str = "") -> bool:
     """Занят ли TCP-порт в системе: пробный bind без listen перед созданием inbound или сменой порта (XR-REV-010).
 
