@@ -216,31 +216,34 @@ class ClientRoutesUnderWarpTests(unittest.TestCase):
     def test_warp_disable_restores_client_routes_by_selected_country(self) -> None:
         """Репро P2_019, часть 2: `xray-warp disable` возвращает клиентов в каскады их стран."""
         config, db = clients_on_cascades()
+        previous = cascade_config.effective_cascade_tag(config)
         enable_warp(config)
         client_route_service.ensure_all_client_route_config(config, db)
 
-        self.assertTrue(warp_routing.disable_warp_route(config, db))
+        self.assertTrue(warp_routing.disable_warp_route(config, db, previous))
 
         self.assertEqual(cascade_config.current_catchall_tag(config), "cascade-nl")
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
 
     def test_warp_remove_restores_client_routes_by_selected_country(self) -> None:
         config, db = clients_on_cascades()
+        previous = cascade_config.effective_cascade_tag(config)
         enable_warp(config)
 
-        self.assertTrue(warp_routing.remove_warp(config, db))
+        self.assertTrue(warp_routing.remove_warp(config, db, previous))
 
         self.assertNotIn(warp_config.WARP_OUTBOUND_TAG, [item["tag"] for item in config["outbounds"]])
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
 
     def test_client_added_under_warp_gets_active_cascade_after_disable(self) -> None:
         config, db = clients_on_cascades()
+        previous = cascade_config.effective_cascade_tag(config)
         enable_warp(config)
         db["clients"]["carol"] = client_entry("3", "carol")
         client_route_service.ensure_all_client_route_config(config, db)
         self.assertEqual(db["clients"]["carol"].get("selectedCascadeTag", ""), "")
 
-        warp_routing.disable_warp_route(config, db)
+        warp_routing.disable_warp_route(config, db, previous)
 
         self.assertEqual(db["clients"]["carol"]["selectedCascadeTag"], "cascade-nl")
         self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl", "carol": "cascade-nl"})

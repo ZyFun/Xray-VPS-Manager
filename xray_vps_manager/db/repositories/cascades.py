@@ -6,7 +6,10 @@ import sqlite3
 from typing import Any
 
 from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import settings
 from xray_vps_manager.db.repositories.base import decode_json, encode_json, without_keys
+
+ACTIVATION_HISTORY_KEY = "routing.cascadeHistory"
 
 _KNOWN_KEYS = {
     "tag",
@@ -21,6 +24,24 @@ _KNOWN_KEYS = {
     "extra",
     "extra_json",
 }
+
+
+def activation_history_record(connection: sqlite3.Connection) -> tuple[str, str] | None:
+    return settings.get_metadata_record(connection, ACTIVATION_HISTORY_KEY)
+
+
+def activation_history_tags(record: tuple[str, str] | None) -> tuple[str, ...]:
+    values = decode_json(record[0], default=[]) if record is not None else []
+    if not isinstance(values, list):
+        return ()
+    return tuple(dict.fromkeys(tag for tag in values if isinstance(tag, str)))
+
+
+def save_activation_history(connection: sqlite3.Connection, tags: tuple[str, ...]) -> None:
+    if tags:
+        settings.set_metadata(connection, ACTIVATION_HISTORY_KEY, encode_json(tags))
+    else:
+        settings.delete_metadata(connection, ACTIVATION_HISTORY_KEY)
 
 
 def _record_from_row(row) -> dict[str, Any] | None:

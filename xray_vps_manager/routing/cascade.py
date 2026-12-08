@@ -1,18 +1,25 @@
 """Сценарии каскада и применение маршрутов с компенсацией метаданных."""
 
 from collections.abc import Callable
+from contextlib import ExitStack, closing, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 from pathlib import Path
+import signal
+import threading
 import time
 
 from xray_vps_manager.clients import repository, routes as client_route_service
+from xray_vps_manager.core import fs, process
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import Cancelled, NotFoundError, StateError, ValidationError
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
+from xray_vps_manager.db.repositories import cascades as sqlite_cascades
+from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing import route_test
 from xray_vps_manager.xray import bypass as bypass_config, cascade as cascade_config
 from xray_vps_manager.xray import client_routes, config as xray_config, outbound_links, socks
@@ -38,6 +45,62 @@ class CascadeAdded(CascadeChange):
     active: bool
 
 
+@dataclass
+class CascadeHistory:
+    """История текущего установленного конфига и снимок строки для точечного отката."""
+    before: tuple[str, str] | None
+    recent: tuple[str, ...]
+    original: bytes | None
+    written: tuple[str, str] | None = None
+
+    @classmethod
+    def read(cls, connection, config: dict):
+        record = sqlite_cascades.activation_history_record(connection)
+        stored = sqlite_cascades.activation_history_tags(record)
+        recent = cascade_config.applied_cascade_history(config, stored)
+        original = None
+        if stored != recent:
+            original = paths().config.read_bytes()
+            if json.loads(original) != config:
+                raise ConflictError("Installed Xray configuration changed before cascade history recovery.")
+        return cls(record, recent, original)
+
+    def write(self, connection, tags: tuple[str, ...]) -> tuple[str, str] | None:
+        if sqlite_cascades.activation_history_record(connection) != self.before:
+            raise ConflictError("Cascade history changed before apply.")
+        sqlite_cascades.save_activation_history(connection, tags)
+        return sqlite_cascades.activation_history_record(connection)
+
+    def prepare(self, extra: Callable | None = None) -> None:
+        """После проверки кандидата завершить запись факта из предшествующего конфига."""
+        if self.original is None and extra is None:
+            return
+        if self.original is not None:
+            path = paths().config
+            fs.sync_path(path)
+            fs.sync_path(path.parent)
+            if path.read_bytes() != self.original:
+                raise ConflictError("Installed Xray configuration changed before cascade history recovery.")
+        with database.report_errors(), database.write_session(durable=True) as connection:
+            if self.original is not None:
+                self.before = self.write(connection, self.recent)
+            if extra is not None:
+                extra(connection)
+
+    def restore(self, connection) -> None:
+        current = sqlite_cascades.activation_history_record(connection)
+        if current == self.before:
+            return
+        if current != self.written:
+            raise ConflictError("Cascade history changed before rollback.")
+        sqlite_settings.restore_metadata_record(connection, sqlite_cascades.ACTIVATION_HISTORY_KEY, self.before)
+
+
+def load_cascade_history(config) -> CascadeHistory:
+    with database.report_errors(), closing(database.connect()) as connection:
+        return CascadeHistory.read(connection, config)
+
+
 def load_route_db():
     """Метаданные необходимы для согласованного изменения маршрутов."""
     return repository.load_db_sql()
@@ -60,12 +123,66 @@ def _restore_route_records(before, desired, deletions):
     repository.save_db(undo, deletions=repository.Deletions(routes=tuple(removed_new_routes)))
 
 
-def apply_route_config(config, db=None, *, deletions=None, apply=None):
+def _apply_route_with_history(config, db, history, tags, deletions):
+    cancellation = (
+        process.cancellation_signals(signals=(signal.SIGTERM, signal.SIGHUP))
+        if threading.current_thread() is threading.main_thread() else nullcontext()
+    )
+    with manager_lock(purpose="apply cascade history"), cancellation, ExitStack() as resources:
+        applied = None
+        records_written = False
+        undo = None
+
+        def remember_apply(result):
+            nonlocal applied
+            applied = result
+
+        def restore_records():
+            with database.report_errors(), database.write_session(durable=True) as connection:
+                if tags != history.recent:
+                    history.restore(connection)
+                if undo is not None:
+                    undo.restore(connection)
+
+        try:
+            try:
+                applied = apply_config(config, on_applied=remember_apply, before_install=history.prepare, durable=True)
+            except ApplyConfigError as error:
+                # Ошибку при применении конфигурации компенсирует сам apply_config.
+                applied = None
+                if isinstance(error.__cause__, Cancelled):
+                    error.exit_code = error.__cause__.exit_code
+                raise
+            if db is None and tags == history.recent:
+                return applied
+            with database.report_errors(), database.write_session(durable=True) as connection:
+                if db is not None:
+                    undo = repository.write_client_change(
+                        connection, db, db.original, undo_resources=resources, deletions=deletions,
+                    )
+                if tags != history.recent:
+                    history.written = history.write(connection, tags)
+                records_written = True
+            return applied
+        except BaseException as error:
+            if applied is None:
+                raise
+            actions = [("Конфигурация Xray", lambda: restore_config_backup(applied.backup, durable=True))]
+            if records_written:
+                actions.insert(0, ("Метаданные маршрутов и история каскада", restore_records))
+            compensate(error, actions)
+
+
+def apply_route_config(config, db=None, *, deletions=None, apply=None, history=None):
     """Временный порядок config → БД по решению VIREI-125 от 08.11.2026."""
     with manager_lock(purpose="apply route"):
+        ensure_api_rule_first(config)
+        if history is not None:
+            tags = cascade_config.applied_cascade_history(config, history.recent)
+            if history.original is not None or tags != history.recent:
+                return _apply_route_with_history(config, db, history, tags, deletions)
         previous = deepcopy(db.original) if db is not None else None
         desired = deepcopy(dict(db)) if db is not None else None
-        ensure_api_rule_first(config)
         applied = (apply_config if apply is None else apply)(config)
         try:
             if db is not None:
@@ -157,14 +274,13 @@ def configure_cascade(config, outbound, *, warn: Report | None = None):
     return False
 
 
-def set_active_cascade(config, tag, *, warn: Report | None = None):
+def set_active_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Report | None = None):
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
     previous_balancer = bypass_config.effective_balancer_sources(config)
-    cascade_config.move_cascade_to_front(config, tag)
     cascade_config.ensure_direct_first(config)
     cascade_config.activate_cascade_route(config, tag)
-    cascade_config.sync_telegram_cascade_rules(config, tag)
+    cascade_config.sync_telegram_cascade_rules(config, cascade_config.selected_cascade_tag(config, history))
     sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
 
 
@@ -181,7 +297,7 @@ def disable_cascade(config, *, warn: Report | None = None):
     sync_geoip_warning_outbounds(config, warn, previous_balancer=previous_balancer)
 
 
-def remove_cascade(config, tag, *, warn: Report | None = None):
+def remove_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Report | None = None):
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
     active_rule = cascade_config.effective_catchall_rule(config)
@@ -189,7 +305,7 @@ def remove_cascade(config, tag, *, warn: Report | None = None):
     bypass_config.remove_tagged_outbounds(config, tag)
     cascade_config.ensure_direct_first(config)
     client_routes.remove_unavailable_client_route_config(config, removed_tag=tag)
-    replacement = cascade_config.first_cascade_tag(config)
+    replacement = cascade_config.selected_cascade_tag(config, history)
     kept_rules = []
     for rule in cascade_config.routing_rules(config):
         if rule.get("outboundTag") != tag:
@@ -230,13 +346,14 @@ def add(name: str, country: str, uri: str, *, warn: Report) -> CascadeAdded:
     with manager_lock(purpose="add"):
         config = load_config()
         db = load_route_db()
+        history = load_cascade_history(config)
         if db is not None:
             client_route_service.sync_routes_from_config(config, db)
         configure_cascade(config, outbound, warn=warn)
         if db is not None:
             client_route_service.upsert_route_country(db, tag, country, label=name)
             client_route_service.ensure_all_client_route_config(config, db)
-        applied = apply_route_config(config, db)
+        applied = apply_route_config(config, db, history=history)
     return CascadeAdded(
         backup=applied.backup,
         route=current_route_label(config),
@@ -249,15 +366,16 @@ def use(tag: str, *, warn: Report) -> CascadeChange:
     with manager_lock(purpose="use"):
         config = load_config()
         db = load_route_db()
+        history = load_cascade_history(config)
         if db is not None:
             client_route_service.sync_route_metadata_from_config(config, db)
         try:
-            set_active_cascade(config, tag, warn=warn)
+            set_active_cascade(config, tag, history=history.recent, warn=warn)
         except ValueError as error:
             raise ValidationError(str(error)) from None
         if db is not None:
             client_route_service.ensure_all_client_route_config(config, db)
-        applied = apply_route_config(config, db)
+        applied = apply_route_config(config, db, history=history)
     return CascadeChange(applied.backup, current_route_label(config))
 
 
@@ -283,11 +401,12 @@ def remove(tag: str, *, warn: Report) -> CascadeChange:
     with manager_lock(purpose="remove"):
         config = load_config()
         before = deepcopy(config)
+        db = load_route_db()
+        history = load_cascade_history(config)
         try:
-            remove_cascade(config, tag, warn=warn)
+            remove_cascade(config, tag, history=history.recent, warn=warn)
         except ValueError as error:
             raise ValidationError(str(error)) from None
-        db = load_route_db()
         if db is not None:
             client_route_service.sync_route_metadata_from_config(before, db)
             repository.db_cascade_routes(db).pop(tag, None)
@@ -295,15 +414,16 @@ def remove(tag: str, *, warn: Report) -> CascadeChange:
                 if isinstance(entry, dict) and entry.get("selectedCascadeTag") == tag:
                     entry["selectedCascadeTag"] = cascade_config.effective_cascade_tag(config)
             client_route_service.ensure_all_client_route_config(config, db, after_cascade_removal=True)
-        applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)))
+        applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)), history=history)
     return CascadeChange(applied.backup, current_route_label(config))
 
 
 def disable(*, warn: Report) -> CascadeChange:
     with manager_lock(purpose="disable"):
         config = load_config()
+        history = load_cascade_history(config) if cascade_config.effective_cascade_tag(config) else None
         disable_cascade(config, warn=warn)
-        applied = apply_route_config(config)
+        applied = apply_route_config(config, history=history)
     return CascadeChange(applied.backup, current_route_label(config))
 
 

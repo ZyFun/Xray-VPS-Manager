@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from tests.support.route_probe import access_log, script_xray_state
 from tests.test_connection_menu_characterization import ACTION_END, ACTION_START, normalize_output
 from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_routing_apply_characterization import TRACE, curl
-from tests.test_routing_apply_compensation import runtime
+from tests.test_routing_apply_compensation import free_lock, runtime
 from xray_vps_manager.clients import repository as clients
 from xray_vps_manager.clients import routes as client_routes
 from xray_vps_manager.commands import test as xray_test_command
@@ -28,12 +29,14 @@ from xray_vps_manager.core import fs, settings, systemd
 from xray_vps_manager.core.errors import Cancelled
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
+from xray_vps_manager.db.repositories import cascades as cascade_db
 from xray_vps_manager.db.repositories import settings as sqlite_settings
-from xray_vps_manager.routing import geoip_warning, warp
+from xray_vps_manager.routing import cascade, geoip_warning, warp
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes as client_route_config
+from xray_vps_manager.xray.config import literal_port_ranges
 from xray_vps_manager.xray.invariants import validate
 
 
@@ -47,14 +50,27 @@ IP_URLS = ("https://ifconfig.me/ip", "https://icanhazip.com", "https://checkip.a
 TARGET_URL = "https://target.example/"
 FOREIGN_URL = "https://example.com/"
 TELEGRAM_URL = "https://api.telegram.org/botfixture-token/sendMessage"
-WARP_CHILD_POPEN = subprocess.Popen
+ROUTING_CHILD_POPEN = subprocess.Popen
 
 
-def warp_history_worker(config_dir, action, stop_at):
+def routing_history_worker(config_dir, family, stop_at, *args):
     case = RoutingT6Tests()
     try:
         case.configure_sandbox(Sandbox(existing_config_dir=config_dir))
-        case.warp_until_boundary(action, stop_at)
+        if family == "warp":
+            case.warp_until_boundary(args[0], stop_at)
+        else:
+            restart = systemd.restart_unit
+
+            def after_restart(*argv, **kwargs):
+                result = restart(*argv, **kwargs)
+                if stop_at == "after restart":
+                    os._exit(86)
+                return result
+
+            with mock.patch.object(systemd, "restart_unit", after_restart):
+                result = case.box.run_cli(family, *args, stdin=CASCADE_LINK + "\n" if args[0] == "add" else "")
+            case.assertEqual(result.exit_code, 0, result.stderr)
     finally:
         case.doCleanups()
 
@@ -66,13 +82,18 @@ class InteractiveInput(StringIO):
 
 class RoutingT6Tests(TestCase):
     @staticmethod
-    def tcp_outbound(config, domain, *, inbound="vless-reality", email="", ip="203.0.113.1"):
+    def tcp_outbound(config, domain, *, inbound="vless-reality", email="", ip="203.0.113.1", port=443):
         # Публичный TLS-адрес вне private/GeoIP. В этих фикстурах каждый клиентский балансер выбирает один тег.
         fields = {"inboundTag": inbound, "protocol": "tls", "ip": ip, "domain": "domain:" + domain}
         for rule in config["routing"]["rules"]:
             if any(rule.get(key) and value not in cascade_config.rule_values(rule, key) for key, value in fields.items()):
                 continue
             if rule.get("network") and "tcp" not in rule["network"]:
+                continue
+            target_ports = rule.get("port")
+            if target_ports is not None and (target_ports == 0 or not any(
+                pair is not None and pair[0] <= port <= pair[1] for pair in literal_port_ranges(target_ports)
+            )):
                 continue
             users = cascade_config.rule_values(rule, "user")
             if users and not (email and any(
@@ -239,6 +260,7 @@ class RoutingT6Tests(TestCase):
             return bypass_db.get_route(connection, "bypass-edge")
 
     def test_cascade_lifecycle(self):
+        """VIREI-230: после use прежний порядок сохраняется и в config, и в таблице status."""
         self.cli("cascade", "status")
         self.assert_routes(DIRECT)
         self.add_cascade("north", CASCADE_LINK, "--country", "Финляндия")
@@ -254,10 +276,9 @@ class RoutingT6Tests(TestCase):
         self.assert_routes(initial_tags, "cascade-north")
 
         self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
-        active_tags = ("direct", "cascade-west", "cascade-north", "blocked")
-        self.assert_routes(active_tags, "cascade-west")
+        self.assert_routes(initial_tags, "cascade-west")
         self.cli("cascade", "status")
-        self.assert_routes(active_tags, "cascade-west")
+        self.assert_routes(initial_tags, "cascade-west")
         original = self.path.read_bytes()
         probe_offset = len(self.processes.calls)
         self.cli("cascade", "test", "north", processes=(0, 0))
@@ -273,7 +294,7 @@ class RoutingT6Tests(TestCase):
             *[r for r in json.loads(original)["routing"]["rules"] if r.get("outboundTag") != "api"],
         ])
         self.assert_restored(original)
-        self.assert_routes(active_tags, "cascade-west")
+        self.assert_routes(initial_tags, "cascade-west")
 
         self.cli("cascade", "remove", "west", processes=(1, 1), backups=1)
         self.assert_routes(("direct", "cascade-north", "blocked"), "cascade-north")
@@ -281,6 +302,292 @@ class RoutingT6Tests(TestCase):
         self.cli("cascade", "disable", processes=(1, 1), backups=1)
         self.assert_routes(("direct", "cascade-north", "blocked"))
         self.golden("cascade")
+
+    def cascade_history_record(self):
+        with database.session() as connection:
+            return cascade_db.activation_history_record(connection)
+
+    def test_cascade_remove_restores_recent_selection_and_forgets_removed_tags(self):
+        for name in ("main", "backup", "nl"):
+            self.add_cascade(name)
+        original_order = self.box.config()["outbounds"]
+        self.cli("cascade", "use", "nl", processes=(1, 1), backups=1)
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        history = self.cascade_history_record()
+        self.cli("cascade", "use", "backup", processes=(1, 0))
+        self.assertEqual(self.cascade_history_record(), history)
+        self.assertEqual(self.box.config()["outbounds"], original_order)
+
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+        self.assert_routes(("direct", "cascade-main", "cascade-nl", "blocked"), "cascade-nl")
+        self.add_cascade("backup")
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.cli("cascade", "remove", "nl", processes=(1, 1), backups=1)
+        self.add_cascade("nl")
+        self.assert_routes(("direct", "cascade-main", "cascade-backup", "cascade-nl", "blocked"), "cascade-backup")
+        self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record()), ("cascade-backup", "cascade-main"))
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+        self.assert_routes(("direct", "cascade-main", "cascade-nl", "blocked"), "cascade-main")
+
+    def test_cascade_failed_use_preserves_history(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        original = self.path.read_bytes()
+        history = self.cascade_history_record()
+        self.processes.script({self.validate_candidate: self.processes.result(1, stderr="rejected cascade")})
+
+        self.cli("cascade", "use", "backup", code=1, processes=(1, 0))
+
+        self.assert_restored(original)
+        self.assertEqual(self.cascade_history_record(), history)
+
+        self.processes.script({
+            self.validate_candidate: self.processes.ok(),
+            RESTART: [self.processes.result(1), self.processes.result(1), self.processes.ok()],
+        })
+        self.cli("cascade", "use", "backup", code=1, processes=(1, 3), backups=1)
+        self.assert_restored(original)
+        self.assertEqual(self.cascade_history_record(), history)
+
+    def test_cascade_recovers_installed_backup_before_disable_or_warp_hides_it(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for family, action in (("cascade", "disable"), ("warp", "enable")):
+            with self.subTest(family=family):
+                self.run_routing_child("cascade", "use", "main")
+                self.run_routing_child("cascade", "use", "backup", stop_at="after restart")
+                self.assertEqual(cascade_config.effective_cascade_tag(self.box.config()), "cascade-backup")
+                self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record())[0], "cascade-main")
+                self.run_routing_child(family, action, stop_at="after restart")
+                self.assertFalse(cascade_config.effective_cascade_tag(self.box.config()))
+                self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record()),
+                                 ("cascade-backup", "cascade-main"))
+                self.run_routing_child("telegram", "mode", "cascade")
+                self.assertEqual(self.tcp_outbound(self.box.config(), "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                                 "cascade-backup")
+                self.run_routing_child("telegram", "mode", "direct")
+
+    def test_cascade_preserves_actual_imported_or_newly_unshadowed_route_before_use(self):
+        for name in ("main", "backup", "nl"):
+            self.add_cascade(name)
+        for source, target, shadowed in (("backup", "nl", False), ("nl", "backup", True)):
+            with self.subTest(source=source):
+                if shadowed:
+                    self.add_cascade("nl")
+                    config = self.box.config()
+                    config["outbounds"].append({"protocol": "freedom", "tag": "office"})
+                    office = {"type": "field", "network": "tcp,udp", "outboundTag": "office"}
+                    config["routing"]["rules"].insert(-1, office)
+                    self.path.write_text(json.dumps(config))
+                    self.cli("cascade", "use", source, processes=(1, 1), backups=1)
+                    config = self.box.config()
+                    config["routing"]["rules"].remove(office)
+                else:
+                    config = self.box.config()
+                    config["routing"]["rules"][-1]["outboundTag"] = "cascade-" + source
+                    with database.write_session() as connection:
+                        sqlite_settings.delete_metadata(connection, cascade_db.ACTIVATION_HISTORY_KEY)
+                self.path.write_text(json.dumps(config))
+                old_history = self.cascade_history_record()
+                self.processes.script({self.validate_candidate: self.processes.result(1, stderr="rejected")})
+                self.cli("cascade", "use", target, code=1, processes=(1, 0))
+                self.assertEqual(self.cascade_history_record(), old_history)
+                self.processes.script({
+                    self.validate_candidate: self.processes.ok(),
+                    RESTART: [self.processes.result(1), self.processes.result(1), self.processes.ok()],
+                })
+                original = self.path.read_bytes()
+                self.cli("cascade", "use", target, code=1, processes=(1, 3), backups=1)
+                self.assert_restored(original)
+                self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record())[0], "cascade-" + source)
+                self.processes.script({RESTART: self.record_restart})
+                self.cli("cascade", "use", target, processes=(1, 1), backups=1)
+                self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record())[:2],
+                                 ("cascade-" + target, "cascade-" + source))
+                self.cli("cascade", "remove", target, processes=(1, 1), backups=1)
+                self.assertEqual(cascade_config.effective_cascade_tag(self.box.config()), "cascade-" + source)
+
+    def test_interrupted_cascade_remove_does_not_revive_history_on_readd(self):
+        for name in ("main", "backup"):
+            self.add_cascade(name)
+        self.run_routing_child("cascade", "use", "backup")
+        self.run_routing_child("cascade", "remove", "backup", stop_at="after restart")
+        self.assertNotIn("cascade-backup", cascade_config.cascade_tags(self.box.config()))
+        self.run_routing_child("cascade", "add", "backup", stop_at="after restart")
+        self.assertIn("cascade-backup", cascade_config.cascade_tags(self.box.config()))
+        self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record()), ("cascade-main",))
+
+    def test_cascade_remove_compensates_after_actual_commit(self):
+        for name in ("main", "backup", "nl"):
+            self.add_cascade(name)
+        self.cli("cascade", "use", "nl", processes=(1, 1), backups=1)
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        db = clients.load_db_sql()
+        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-backup"
+        clients.save_db(db)
+        original = self.path.read_bytes()
+        history = self.cascade_history_record()
+        tables = ("cascade_routes", "clients", "client_credentials")
+        before = self.box.db_rows(*tables)
+        write_session = database.write_session
+        failed = False
+
+        @contextmanager
+        def fail_after_commit(*args, **kwargs):
+            nonlocal failed
+            with write_session(*args, **kwargs) as connection:
+                self.assertFalse(free_lock(self.box.paths.manager_lock))
+                yield connection
+            if not failed:
+                failed = True
+                with write_session() as connection:
+                    self.assertIsNone(cascade_db.get_route(connection, "cascade-backup"))
+                    self.assertEqual(clients.get_client(connection, "alice")["selectedCascadeTag"], "cascade-nl")
+                    self.assertEqual(cascade_db.activation_history_tags(cascade_db.activation_history_record(connection)),
+                                     ("cascade-nl", "cascade-main"))
+                    sqlite_settings.set_metadata(connection, "test.independentWrite", "committed")
+                raise OSError("cascade late commit")
+
+        with mock.patch.object(database, "write_session", fail_after_commit):
+            result = self.cli("cascade", "remove", "backup", code=1, processes=(1, 2), backups=1)
+        self.assertIn("cascade late commit", result.stderr)
+        self.assert_restored(original)
+        self.assertEqual(self.box.db_rows(*tables), before)
+        self.assertEqual(self.cascade_history_record(), history)
+        with database.session() as connection:
+            self.assertEqual(sqlite_settings.get_metadata(connection, "test.independentWrite"), "committed")
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+        self.assert_routes(("direct", "cascade-main", "cascade-nl", "blocked"), "cascade-nl")
+
+    def test_cascade_double_failure_attempts_both_rollbacks_and_reports_uncertain_state(self):
+        for sqlite_restore_fails in (True, False):
+            with self.subTest(sqlite_restore_fails=sqlite_restore_fails):
+                if not sqlite_restore_fails:
+                    self.configure_sandbox(Sandbox())
+                self.add_cascade("main")
+                self.add_cascade("backup")
+                self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+                db = clients.load_db_sql()
+                db["clients"]["alice"]["selectedCascadeTag"] = "cascade-backup"
+                clients.save_db(db)
+                tables = ("cascade_routes", "clients", "client_credentials")
+                original = self.path.read_bytes(), self.box.db_rows(*tables), self.cascade_history_record()
+                committed = None
+                attempts = []
+                write_session = database.write_session
+                restore_sqlite = clients.ClientUndo.restore
+                restore_config = cascade.restore_config_backup
+
+                @contextmanager
+                def fail_after_commit(*args, **kwargs):
+                    nonlocal committed
+                    with write_session(*args, **kwargs) as connection:
+                        yield connection
+                    if committed is None:
+                        with write_session() as connection:
+                            sqlite_settings.set_metadata(connection, "test.independentWrite", "committed")
+                        committed = self.path.read_bytes(), self.box.db_rows(*tables), self.cascade_history_record()
+                        raise OSError("cascade late commit")
+
+                def restore_records(undo, connection):
+                    attempts.append("sqlite")
+                    if sqlite_restore_fails:
+                        raise OSError("cascade SQLite rollback failed")
+                    restore_sqlite(undo, connection)
+
+                def restore_backup(*args, **kwargs):
+                    attempts.append("config")
+                    if not sqlite_restore_fails:
+                        raise OSError("cascade config rollback failed")
+                    restore_config(*args, **kwargs)
+
+                with (
+                    mock.patch.object(database, "write_session", fail_after_commit),
+                    mock.patch.object(clients.ClientUndo, "restore", restore_records),
+                    mock.patch.object(cascade, "restore_config_backup", restore_backup),
+                ):
+                    result = self.cli("cascade", "remove", "backup", code=1,
+                                      processes=(1, 2 if sqlite_restore_fails else 1), backups=1)
+                self.assertEqual(attempts, ["sqlite", "config"])
+                self.assertIn("состояние не подтверждено", result.stderr)
+                self.assertIn("cascade late commit", result.stderr)
+                self.assertIn(
+                    "cascade SQLite rollback failed" if sqlite_restore_fails else "cascade config rollback failed",
+                    result.stderr,
+                )
+                self.assertIsNotNone(committed)
+                self.assertTrue(all(before != after for before, after in zip(original, committed, strict=True)))
+                current = self.path.read_bytes(), self.box.db_rows(*tables), self.cascade_history_record()
+                expected = (original[0], *committed[1:]) if sqlite_restore_fails else (committed[0], *original[1:])
+                self.assertEqual(current, expected)
+                with database.session() as connection:
+                    self.assertEqual(sqlite_settings.get_metadata(connection, "test.independentWrite"), "committed")
+
+    def test_cascade_cancels_after_config_apply_or_commit_on_signals(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        original = self.path.read_bytes()
+        tables = ("manager_metadata", "cascade_routes", "clients")
+        before = self.box.db_rows(*tables)
+        write_session = database.write_session
+        for sig, after_commit in ((signal.SIGTERM, False), (signal.SIGHUP, True)):
+            with self.subTest(signal=sig, after_commit=after_commit):
+                handler = signal.getsignal(sig)
+                interrupted = False
+
+                def interrupt():
+                    nonlocal interrupted
+                    interrupted = True
+                    self.assertNotEqual(signal.getsignal(sig), handler)
+                    self.assertEqual(cascade_config.effective_cascade_tag(self.box.config()), "cascade-backup")
+                    signal.raise_signal(sig)
+
+                @contextmanager
+                def interrupt_write(*args, **kwargs):
+                    with write_session(*args, **kwargs) as connection:
+                        if not after_commit and not interrupted:
+                            interrupt()
+                        yield connection
+                    if after_commit and not interrupted:
+                        interrupt()
+
+                with mock.patch.object(database, "write_session", interrupt_write):
+                    self.cli("cascade", "use", "backup", code=128 + int(sig), processes=(1, 2), backups=1)
+                self.assertTrue(interrupted)
+                self.assertEqual(signal.getsignal(sig), handler)
+                self.assert_restored(original)
+                self.assertEqual(self.box.db_rows(*tables), before)
+
+    def test_cascade_remove_recovers_hot_sqlite_journal_before_reading_history(self):
+        for name in ("main", "backup", "nl"):
+            self.add_cascade(name)
+        self.cli("cascade", "use", "nl", processes=(1, 1), backups=1)
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        journal = self.box.leave_hot_rollback_journal()
+
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+
+        self.assert_routes(("direct", "cascade-main", "cascade-nl", "blocked"), "cascade-nl")
+        self.assertFalse(journal.exists())
+
+    def test_cascade_legacy_fallback_follows_physical_order(self):
+        for name in ("nl", "main", "backup"):
+            self.add_cascade(name)
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        with database.write_session() as connection:
+            sqlite_settings.delete_metadata(connection, cascade_db.ACTIVATION_HISTORY_KEY)
+
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+        self.assert_routes(("direct", "cascade-nl", "cascade-main", "blocked"), "cascade-nl")
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        with database.write_session() as connection:
+            sqlite_settings.set_metadata(connection, cascade_db.ACTIVATION_HISTORY_KEY, '["cascade-deleted"]')
+        stale = self.cascade_history_record()
+        result = self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.assertIn("use cascade-nl", result.stdout)
+        self.assertEqual(self.cascade_history_record(), stale)
 
     def test_missing_country_stays_empty_and_uses_cascade_name(self):
         """XR-REV-027 исправлен в VIREI-156: вместо выдуманной страны — пустое значение и имя.
@@ -1041,6 +1348,372 @@ class RoutingT6Tests(TestCase):
     def warp_history(self):
         with database.session() as connection:
             return sqlite_settings.get_metadata(connection, warp.PREVIOUS_CATCHALL_KEY)
+
+    def test_first_telegram_socks_uses_last_activated_cascade_under_warp(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        tags = ("direct", "cascade-main", "cascade-backup", "blocked", "warp-out")
+        self.assert_routes(tags, "warp-out")
+        self.assertEqual(self.warp_history(), '"cascade-backup"')
+        original = self.path.read_bytes()
+        history = self.cascade_history_record()
+        self.assertNotIn(cascade_config.TELEGRAM_SOCKS_TAG, {item.get("tag") for item in self.box.config()["inbounds"]})
+
+        self.processes.script({self.validate_candidate: self.processes.result(1, stderr="rejected Telegram route")})
+        self.cli("telegram", "mode", "cascade", code=1, processes=(1, 0))
+        self.assert_restored(original)
+        self.assertEqual(telegram_settings.load_db_sql()["routeMode"], "direct")
+        self.assertEqual(self.cascade_history_record(), history)
+        self.assertEqual(self.warp_history(), '"cascade-backup"')
+
+        self.processes.script({self.validate_candidate: self.processes.ok()})
+        result = self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.assertIn("use cascade-backup", result.stdout)
+        self.assertEqual(self.tcp_outbound(self.box.config(), "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                         "cascade-backup")
+        self.assertEqual(self.warp_history(), '"cascade-backup"')
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assert_routes(tags, "cascade-backup")
+        self.assertEqual(self.warp_history(), "")
+
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.cli("telegram", "mode", "direct", processes=(1, 1), backups=1)
+        result = self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.assertIn("use cascade-backup", result.stdout)
+        self.assertEqual(self.cascade_history_record(), history)
+
+    def test_warp_restore_records_readded_cascade_before_next_telegram_setup(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for restore in ("disable", "remove"):
+            with self.subTest(restore=restore):
+                self.run_routing_child("cascade", "use", "backup")
+                self.run_warp_child("enable")
+                self.run_routing_child("cascade", "remove", "backup")
+                self.run_routing_child("cascade", "add", "backup")
+                history = self.cascade_history_record()
+                self.assertEqual(cascade_db.activation_history_tags(history), ("cascade-main",))
+                if restore == "disable":
+                    original = self.path.read_bytes()
+                    write_session = database.write_session
+                    committed = False
+
+                    @contextmanager
+                    def fail_after_commit(*args, **kwargs):
+                        nonlocal committed
+                        with write_session(*args, **kwargs) as connection:
+                            yield connection
+                        if not committed:
+                            committed = True
+                            self.assertEqual(self.warp_history(), "")
+                            self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record())[0], "cascade-backup")
+                            raise OSError("after WARP and cascade commit")
+
+                    with mock.patch.object(database, "write_session", fail_after_commit):
+                        result = self.cli("warp", restore, code=1, processes=(1, 2), backups=1)
+                    self.assertIn("after WARP and cascade commit", result.stderr)
+                    self.assert_restored(original)
+                    self.assertEqual(self.cascade_history_record(), history)
+                    self.assertEqual(self.warp_history(), '"cascade-backup"')
+                self.run_warp_child(restore)
+                self.assertEqual(cascade_config.effective_cascade_tag(self.box.config()), "cascade-backup")
+                self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record()),
+                                 ("cascade-backup", "cascade-main"))
+                self.assertEqual(self.warp_history(), "")
+                self.run_warp_child("enable")
+                self.run_routing_child("telegram", "mode", "cascade")
+                self.assertEqual(self.tcp_outbound(self.box.config(), "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                                 "cascade-backup")
+                self.run_routing_child("telegram", "mode", "direct")
+                self.run_warp_child("disable")
+
+    def test_warp_restore_updates_existing_telegram_route_and_keeps_user_rules(self):
+        self.assert_warp_restore_updates_existing_telegram_route("disable")
+
+    def test_warp_remove_updates_existing_telegram_route_and_keeps_user_rules(self):
+        self.assert_warp_restore_updates_existing_telegram_route("remove")
+
+    def assert_warp_restore_updates_existing_telegram_route(self, restore):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+        self.add_cascade("backup")
+        config = self.box.config()
+        user = next(item["tag"] for item in config["inbounds"] if item["protocol"] == "vless")
+        rules = config["routing"]["rules"]
+        original_rule = {"type": "field", "inboundTag": [service], "outboundTag": "cascade-main"}
+        index = rules.index(original_rule)
+        mixed = {**original_rule, "inboundTag": [service, user], "domain": ["domain:office.example"]}
+        scoped = {**original_rule, "RuleTag": "status", "domain": [], "Domain": ["domain:status.example"]}
+        foreign = {**original_rule, "inboundTag": [config["api"]["tag"]], "RuleTag": "internal"}
+        managed = {**original_rule, "ruleTag": "telegram", "user": [], "attrs": {}}
+        if restore == "remove":
+            managed["network"] = ["tcp", "udp"]
+        shared = {**original_rule, "inboundTag": [service, user]}
+        later = {**original_rule, "ruleTag": "reserve"}
+        rules[index:index + 1] = [foreign, mixed, scoped, managed, shared, later]
+        validate(config)
+        self.path.write_text(json.dumps(config))
+
+        self.cli("warp", restore, processes=(1, 1), backups=1)
+        restored = self.box.config()
+        telegram_rules = [r for r in restored["routing"]["rules"] if service in cascade_config.rule_values(r, "inboundTag")]
+        self.assertEqual(telegram_rules, [mixed, scoped, {**managed, "outboundTag": "cascade-backup"}, shared, later])
+        self.assertIn(foreign, restored["routing"]["rules"])
+        self.assertEqual(restored["inbounds"], config["inbounds"])
+        self.assertEqual(cascade_config.effective_cascade_tag(restored), "cascade-backup")
+        # Для вычислителя этой фикстуры явно задаём результат декодирования StringList в Xray.
+        routes = self.box.config()
+        status = next(rule for rule in routes["routing"]["rules"] if rule == scoped)
+        status["domain"] = status.pop("Domain")
+        self.assertEqual(self.tcp_outbound(routes, "api.telegram.org", inbound=service), "cascade-backup")
+        self.assertEqual(self.tcp_outbound(routes, "api.telegram.org", inbound=user), "cascade-main")
+        self.assertEqual(self.tcp_outbound(routes, "status.example", inbound=service), "cascade-main")
+        for inbound in (service, user):
+            self.assertEqual(self.tcp_outbound(routes, "office.example", inbound=inbound), "cascade-main")
+
+        telegram_rules[2]["outboundTag"] = "cascade-main"
+        self.path.write_text(json.dumps(restored))
+        original = self.path.read_bytes()
+        self.cli("warp", restore)
+        self.assert_restored(original)
+
+    def test_warp_restore_preserves_explicit_telegram_direct_and_its_shadowed_rule(self):
+        self.assert_warp_restore_preserves_first_telegram_route(shared=False)
+
+    def test_warp_restore_preserves_shared_telegram_route_and_its_shadowed_rule(self):
+        self.assert_warp_restore_preserves_first_telegram_route(shared=True)
+
+    def test_warp_disable_preserves_telegram_rule_shadowed_by_imported_direct(self):
+        self.assert_warp_restore_preserves_first_telegram_route(shared=False, imported=True, restore="disable")
+
+    def test_warp_remove_preserves_telegram_rule_shadowed_by_imported_direct(self):
+        self.assert_warp_restore_preserves_first_telegram_route(shared=False, imported=True, restore="remove")
+
+    def assert_warp_restore_preserves_first_telegram_route(self, *, shared, imported=False, restore="remove"):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        config = self.box.config()
+        rules = config["routing"]["rules"]
+        dedicated = next(rule for rule in rules if rule.get("inboundTag") == [service])
+        user = next(item["tag"] for item in config["inbounds"] if item["protocol"] == "vless")
+        route = {**dedicated, "ruleTag": "bot", "webhook": {"url": "https://fixture.invalid/routing"},
+                 "outboundTag": "direct"}
+        if imported:
+            route["RuleTag"] = route.pop("ruleTag")
+            route["Webhook"] = route.pop("webhook")
+        if shared:
+            route.update(inboundTag=[user, service], outboundTag="cascade-main")
+        udp = {**dedicated, "ruleTag": "udp", "network": "udp", "outboundTag": "cascade-main"}
+        later = {**dedicated, "outboundTag": "cascade-main"}
+        index = rules.index(dedicated)
+        rules[index:index + 1] = [udp, route, later]
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", restore, processes=(1, 1), backups=1)
+        restored = self.box.config()
+        self.assertEqual(cascade_config.effective_cascade_tag(restored), "cascade-backup")
+        self.assertEqual([rule for rule in restored["routing"]["rules"] if service in rule.get("inboundTag", [])],
+                         [udp, route, later])
+        self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service), route["outboundTag"])
+        self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=user), "cascade-main" if shared else "cascade-backup")
+        restored["routing"]["rules"].remove(route)
+        self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service), later["outboundTag"])
+
+    def test_warp_restore_respects_foreign_socks_with_telegram_tag(self):
+        self.assert_warp_restore_recognizes_local_telegram_socks("disable")
+
+    def test_warp_remove_respects_foreign_socks_with_telegram_tag(self):
+        self.assert_warp_restore_recognizes_local_telegram_socks("remove")
+
+    def assert_warp_restore_recognizes_local_telegram_socks(self, restore):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        plain = {"protocol": "socks", "tag": service, "listen": cascade_config.TELEGRAM_SOCKS_HOST,
+                 "port": cascade_config.TELEGRAM_SOCKS_PORT}
+        self.enterContext(mock.patch.dict(os.environ, {"XRAY_TEST_SECOND_PORT": "10900"}))
+        endpoints = (
+            ({"port": "10810", "streamSettings": {"network": "tcp"}}, "cascade-backup"),
+            ({"port": "10810-10810", "streamSettings": {
+                "network": "RAW", "security": "None", "rawSettings": {"header": {"type": "none"}},
+                "sockopt": {"acceptProxyProtocol": False, "tcpKeepAliveIdle": 60, "domainStrategy": "AsIs",
+                            "addressPortStrategy": "None", "tproxy": "off"},
+            }}, "cascade-backup"),
+            ({"streamSettings": {"tcpSettings": {"header": {"type": "http"}}, "rawSettings": {}}}, "cascade-backup"),
+            ({"listen": "127.0.0.2"}, "cascade-main"),
+            ({"port": 10900}, "cascade-main"),
+            ({"port": "10810-10811"}, "cascade-main"),
+            ({"port": "10810,env:XRAY_TEST_SECOND_PORT"}, "cascade-main"),
+            ({"settings": {"auth": "password", "accounts": [{"user": "fixture", "pass": "fixture"}]}}, "cascade-main"),
+            ({"streamSettings": {"network": "ws", "wsSettings": {"path": "/office"}}}, "cascade-main"),
+            ({"streamSettings": {"security": "tls"}}, "cascade-main"),
+            ({"streamSettings": {"rawSettings": {"header": {"type": "http"}}}}, "cascade-main"),
+            ({"streamSettings": {"tcpSettings": {"acceptProxyProtocol": True}}}, "cascade-main"),
+            ({"streamSettings": {"sockopt": {"acceptProxyProtocol": True}}}, "cascade-main"),
+            ({"streamSettings": {"Network": "ws", "wsSettings": {"path": "/office"}}}, "cascade-main"),
+            ({"streamSettings": {"network": "tcp", "Network": "ws"}}, "cascade-main"),
+            ({"streamSettings": {"Security": "tls"}}, "cascade-main"),
+            ({"streamSettings": {"tcpSettings": {"AcceptProxyProtocol": True}}}, "cascade-main"),
+            ({"streamSettings": {"rawSettings": {"Header": {"type": "http"}}}}, "cascade-main"),
+            ({"streamSettings": {"rawSettings": {"header": {"type": "none", "Type": "http"}}}}, "cascade-main"),
+            ({"streamSettings": {"sockopt": {"AcceptProxyProtocol": True}}}, "cascade-main"),
+            ({"streamSettings": {"finalmask": {"TCP": [{"type": "header-custom"}]}}}, "cascade-main"),
+            ({"StreamSettings": {"network": "ws"}}, "cascade-main"),
+            ({"Listen": "127.0.0.2"}, "cascade-main"),
+            ({"settings": {"auth": "noauth", "Auth": "password"}}, "cascade-main"),
+            ({"settings": {"udp": True}}, "cascade-main"),
+            ({"sniffing": {"enabled": True, "destOverride": ["fakedns"]}}, "cascade-main"),
+            ({"sniffing": {"enabled": True, "DestOverride": ["http", "tls"]}}, "cascade-main"),
+        )
+        cases = [(override, {}, expected, "cascade-main") for override, expected in endpoints]
+        cases.extend(({}, fields, fields.get("outboundTag", "cascade-main"), reserve) for fields, reserve in (
+            ({"Domain": ["domain:api.telegram.org"]}, "cascade-backup"),
+            ({"domain": [], "Domain": ["domain:api.telegram.org"]}, "cascade-backup"),
+            ({"Domain": ["domain:status.example"], "domain": []}, "cascade-main"),
+            ({"network": "tcp,udp", "Network": "tcp"}, "cascade-main"),
+            ({"network": "tcp", "outboundTag": "direct"}, "cascade-main"),
+            ({"network": ["tcp", "unix"]}, "cascade-main"),
+            ({"Network": "unix,TCP"}, "cascade-main"),
+            ({"Network": ["tcp,udp"]}, "cascade-backup"),
+            ({"InboundTag": f"vless-reality,{service}"}, "cascade-main"),
+            ({"InboundTag": [f"vless-reality,{service}"]}, "cascade-backup"),
+            ({"attrs": {"key": "value"}, "Attrs": {}}, "cascade-backup"),
+            ({"attrs": {"key": "value"}, "Attrs": None}, "cascade-main"),
+        ))
+        for override, fields, expected, reserve in cases:
+            with self.subTest(override=override, fields=fields):
+                rule = {"type": "field", "inboundTag": [service], "outboundTag": "cascade-main", **fields}
+                later = {"type": "field", "inboundTag": [service], "outboundTag": "cascade-main", "ruleTag": "reserve"}
+                restored = self.restore_warp_with_telegram_rules(restore, {**plain, **override}, [rule, later])
+                self.assertEqual([item for item in restored["routing"]["rules"] if item.get("inboundTag") == [service]],
+                                 [{**rule, "outboundTag": expected}, {**later, "outboundTag": reserve}])
+                if not fields or "domain:api.telegram.org" in fields.get("Domain", []) or fields.get("network"):
+                    self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service), expected)
+                restored["routing"]["rules"].remove({**rule, "outboundTag": expected})
+                self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service), reserve)
+
+        main, backup = "cascade-main", "cascade-backup"
+        base = {"type": "field", "inboundTag": [service], "outboundTag": "direct"}
+        later = {**base, "outboundTag": main}
+        for fields, reserve, samples in (
+            ([{"port": 443}], backup, [(443, "direct"), (8443, backup)]),
+            ([{"port": "0-65535"}], main, [(0, "direct"), (65535, "direct")]),
+            ([{"port": "60000-65535,30000-59999,0-30005"}], main, [(60000, "direct")]),
+            ([{"port": "0-65533,65535"}], backup, [(65534, backup), (65535, "direct")]),
+            ([{"port": "1-65535"}], backup, [(0, backup), (1, "direct")]),
+            ([{"port": "0-32767"}, {"port": "32768-65535"}], main, [(32768, "direct")]),
+            ([{"port": "0-32767"}, {"port": "32769-65535"}], backup, [(32768, backup)]),
+            ([{"port": "0-32767", "Port": "32768-65535"}], main, []),
+            ([{"port": "0-65535", "PORT": None, "Port": 443}], backup, []),
+            ([{"port": "0-32767", "domain": ["domain:status.example"]}, {"port": "32768-65535"}],
+             backup, [(443, backup)]),
+            ([{"localPort": "10809-10810"}], main, []),
+            ([{"localPort": "10809,10811"}], backup, []),
+            ([{"sourcePort": "1-65535"}], main, []),
+            ([{"sourcePort": "1-65534"}], backup, []),
+            ([{"port": "0-32767", "sourcePort": 49152}, {"port": "32768-65535"}], backup, []),
+            ([{"vlessRoute": "0"}], main, []),
+            ([{"vlessRoute": 0}], backup, []),
+        ):
+            with self.subTest(port_rules=fields):
+                early = [{**base, **part} for part in fields]
+                restored = self.restore_warp_with_telegram_rules(restore, plain, [*early, later])
+                actual = [r for r in restored["routing"]["rules"] if r.get("inboundTag") == [service]]
+                self.assertEqual(actual, [*early, {**later, "outboundTag": reserve}])
+                for port, expected in samples:
+                    self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service, port=port), expected)
+                for rule in early:
+                    restored["routing"]["rules"].remove(rule)
+                self.assertEqual(self.tcp_outbound(restored, "api.telegram.org", inbound=service), reserve)
+
+    def restore_warp_with_telegram_rules(self, restore, inbound, telegram_rules):
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        config = self.box.config()
+        service = cascade_config.TELEGRAM_SOCKS_TAG
+        config["inbounds"] = [item for item in config["inbounds"] if item.get("tag") != service] + [inbound]
+        rules = config["routing"]["rules"]
+        rules[:] = [rule for rule in rules if rule.get("inboundTag") != [service]]
+        rules[1:1] = telegram_rules
+        self.path.write_text(json.dumps(config))
+
+        self.cli("warp", restore, processes=(1, 1), backups=1)
+
+        restored = self.box.config()
+        self.assertEqual(restored["inbounds"], config["inbounds"])
+        self.assertEqual(cascade_config.effective_cascade_tag(restored), "cascade-backup")
+        return restored
+
+    def test_first_telegram_socks_uses_history_when_warp_will_restore_direct(self):
+        self.add_cascade("main")
+        self.add_cascade("backup")
+        self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assertEqual(self.warp_history(), '""')
+        history = self.cascade_history_record()
+        journal = self.box.leave_hot_rollback_journal()
+
+        result = self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+
+        self.assertIn("use cascade-backup", result.stdout)
+        self.assertEqual(self.warp_history(), '""')
+        self.assertEqual(self.cascade_history_record(), history)
+        self.assertFalse(journal.exists())
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        config = self.box.config()
+        self.assertIsNone(cascade_config.effective_catchall_rule(config))
+        self.assertEqual(self.tcp_outbound(config, "example.com"), "direct")
+        self.assertEqual(self.tcp_outbound(config, "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                         "cascade-backup")
+
+    def test_warp_restores_last_remaining_cascade_when_saved_cascade_was_removed(self):
+        for name in ("main", "nl", "backup"):
+            self.add_cascade(name)
+        self.cli("cascade", "use", "nl", processes=(1, 1), backups=1)
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for action in ("disable", "remove"):
+            with self.subTest(action=action):
+                self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
+                self.cli("warp", "enable", processes=(1, 1), backups=1)
+                self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
+                self.assertEqual(self.warp_history(), '"cascade-backup"')
+                self.assertEqual(self.tcp_outbound(self.box.config(), "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                                 "cascade-nl")
+
+                self.cli("warp", action, processes=(1, 1), backups=1)
+
+                config = self.box.config()
+                self.assertEqual(cascade_config.effective_cascade_tag(config), "cascade-nl")
+                self.assertEqual(self.tcp_outbound(config, "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                                 "cascade-nl")
+                self.assertEqual(self.warp_history(), "")
+                if action == "disable":
+                    self.add_cascade("backup")
 
     def test_warp_repeated_enable_and_disable_keep_direct_or_no_catchall(self):
         self.add_cascade("north")
@@ -2144,6 +2817,8 @@ class RoutingT6Tests(TestCase):
     def test_cascade_use_reports_first_user_egress_and_preserves_its_priority(self):
         self.add_cascade("north")
         self.add_cascade("west", VLESS_LINK)
+        self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1)
+        history = self.cascade_history_record()
         config = self.box.config()
         office = {"network": ["tcp", "udp"], "outboundTag": "office-egress"}
         config["outbounds"].append({"tag": "office-egress", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}})
@@ -2157,6 +2832,12 @@ class RoutingT6Tests(TestCase):
         self.assertIn("Current catch-all route: office-egress", result.stdout)
         self.assertNotIn("Active cascade:", result.stdout)
         self.assert_warning("RU", "office-egress")
+        config = self.box.config()
+        self.assertEqual(self.tcp_outbound(config, "api.telegram.org", inbound=cascade_config.TELEGRAM_SOCKS_TAG),
+                         "cascade-north")
+        self.assertEqual(self.cascade_history_record(), history)
+        result = self.cli("telegram", "mode", "cascade", processes=(1, 0))
+        self.assertIn("use cascade-north", result.stdout)
         rules = self.box.config()["routing"]["rules"]
         self.assertEqual(rules[-2:], [office, {"type": "field", "network": "tcp,udp", "outboundTag": "cascade-west"}])
 
@@ -2274,10 +2955,13 @@ class RoutingT6Tests(TestCase):
         self.assert_restored(enabled)
 
     def run_warp_child(self, action, *, stop_at=""):
+        self.run_routing_child("warp", action, stop_at=stop_at)
+
+    def run_routing_child(self, family, *args, stop_at=""):
         """Запустить новый интерпретатор с собственными соединениями к файлам песочницы."""
-        code = "import sys; from tests.test_routing_t6 import warp_history_worker; warp_history_worker(*sys.argv[1:])"
-        with WARP_CHILD_POPEN(
-            [sys.executable, "-B", "-c", code, str(self.box.paths.config_dir), action, stop_at],
+        code = "import sys; from tests.test_routing_t6 import routing_history_worker; routing_history_worker(*sys.argv[1:])"
+        with ROUTING_CHILD_POPEN(
+            [sys.executable, "-B", "-c", code, str(self.box.paths.config_dir), family, stop_at, *args],
             cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) as child:
@@ -2286,7 +2970,7 @@ class RoutingT6Tests(TestCase):
             except subprocess.TimeoutExpired:
                 child.kill()
                 stdout, stderr = child.communicate()
-                self.fail(f"WARP child timed out: {stdout}{stderr}")
+                self.fail(f"{family} child timed out: {stdout}{stderr}")
             self.assertEqual(child.returncode, 86 if stop_at else 0, stdout + stderr)
 
     def warp_until_boundary(self, action, stop_at):
@@ -2314,6 +2998,9 @@ class RoutingT6Tests(TestCase):
                     stop("before commit")
             if kwargs.get("durable"):
                 stop("after commit")
+                if action == "enable" and events:
+                    self.assertEqual(events, [("sync", self.path), ("sync", self.path.parent)])
+                    events.clear()
 
         def observe_replace(source, destination):
             if destination == self.path:
