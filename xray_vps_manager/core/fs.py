@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import os
 import pwd
 import re
@@ -88,6 +89,20 @@ def complete_line_batch(
     partial_through = file_end if not sealed and read_end == file_end and cursor < file_end else None
     return LineBatch(data[start:end] if end else b"", inode, offset + start, cursor,
                      cursor < file_end, truncated, partial_through)
+
+
+def tree_digest(stage: Path) -> str:
+    """Отпечаток имён, типов и содержимого файлов в частном снимке каталога."""
+    digest = hashlib.sha256()
+    for item in sorted(stage.rglob("*")):
+        name = item.relative_to(stage).as_posix().encode()
+        digest.update(len(name).to_bytes(8, "big") + name)
+        if item.is_dir():
+            digest.update(b"D")
+        else:
+            with item.open("rb") as handle:
+                digest.update(b"F" + hashlib.file_digest(handle, "sha256").digest())
+    return digest.hexdigest()
 
 
 def recover_directory_swap(destination: Path, *, validate_old: Callable[[Path], None] | None = None) -> None:

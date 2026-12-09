@@ -305,6 +305,10 @@ class _ObjectPairs(list):
     """Отличает исходные пары объекта от элементов JSON-массива."""
 
 
+def config_bytes(config: dict) -> bytes:
+    return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def parse_config(data: bytes | str) -> dict[str, Any]:
     """Прочитать config.json, сохранив порядок полей и проверив точные повторы до свёртки."""
     def decode(node, location: str):

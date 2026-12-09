@@ -1,5 +1,7 @@
 """Подтверждённые правила блокировки и защита промежутка между SQLite и Xray."""
 from copy import deepcopy
+from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -13,7 +15,7 @@ from xray_vps_manager.db.repositories import settings
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.config import effective_routing_field, ensure_api_rule_first, parse_config
 from xray_vps_manager.core.clock import utc_stamp
-from xray_vps_manager.xray.apply import restore_config_backup
+from xray_vps_manager.xray.apply import restart_installed_config, restore_config_backup
 
 
 KEY = "activity.blocklist.appliedRules"
@@ -61,15 +63,26 @@ def rules_at(config, proof):
         raise ConflictError("Повреждена привязка правил к проверенной конфигурации.") from error
 
 
-def read(connection, original, *, rechecking_version=None):
+def read(connection, original, *, rechecking_version=None, allow_return=False):
     record = settings.get_metadata_record(connection, KEY)
     if record is None:
         return None, None
     try:
         data = json.loads(record[0])
         rules = data["rules"]
-        if type(data.get("version")) is not int or data["version"] != 1 or data.keys() - {"version", "rules", "before", "handoff", "source", "rollback"}:
+        if type(data.get("version")) is not int or data["version"] != 1 or data.keys() - {"version", "rules", "before", "handoff", "source", "rollback", "return335"}:
             raise ValueError
+        if "return335" in data:
+            if not allow_return:
+                raise ConflictError("Не завершён возврат 3.3.5. Повторите именованный откат из исходной копии.")
+            attempt = data["return335"]
+            if ("rollback" not in data or "before" in data or not isinstance(attempt, dict)
+                    or set(attempt) != {"backup", "after", "seal"}
+                    or attempt["seal"] != return_seal(data, attempt["backup"], attempt["after"])):
+                raise ConflictError("Изменилась запись попытки возврата 3.3.5.")
+            after_digest = attempt["after"]["sha256"] if attempt["after"] is not None else None
+            if hashlib.sha256(original).hexdigest() not in (data["rollback"]["sha256"], after_digest):
+                raise ConflictError("Конфигурация изменилась после начала возврата 3.3.5.")
         if "handoff" in data and data["handoff"] not in ("3.3.3", "3.3.4"):
             raise ValueError
         if rules is None and not ({"before", "handoff"} & data.keys()):
@@ -105,7 +118,7 @@ def read(connection, original, *, rechecking_version=None):
     return record, rules
 
 
-def _write(expected, value, db_path):
+def _write(expected, value, db_path, *, expected_config=None):
     with database.write_session(db_path, durable=True) as connection:
         if settings.get_metadata_record(connection, KEY) != expected:
             raise ConflictError("Сохранённая копия блокировок изменилась. Запись остановлена.")
@@ -113,13 +126,95 @@ def _write(expected, value, db_path):
             settings.set_metadata(connection, KEY, json.dumps(value, ensure_ascii=False))
         else:
             settings.restore_metadata_record(connection, KEY, value)
-        return settings.get_metadata_record(connection, KEY)
+        result = settings.get_metadata_record(connection, KEY)
+        if expected_config is not None and paths().config.read_bytes() != expected_config:
+            raise ConflictError("Рабочий конфиг изменился перед подтверждением возврата. Запись о попытке сохранена.")
+        return result
 
 
 def _confirmed(record):
     data = json.loads(record[0]) if record else {"version": 1, "rules": None}
     data.pop("before", None)
     return data
+
+
+def return_seal(data, backup, after):
+    previous = {key: value for key, value in data.items() if key not in ("return335", "before")}
+    return hashlib.sha256(json.dumps([previous, backup, after], ensure_ascii=False,
+                                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def bind_return(data, backup, after=None):
+    if backup is None:
+        return data
+    return {**data, "return335": {"backup": backup, "after": after, "seal": return_seal(data, backup, after)}}
+
+
+def complete_downgrade(record):
+    data = json.loads(record[0])
+    attempt = data.pop("return335")
+    if attempt["after"] is not None or attempt["seal"] != return_seal(data, attempt["backup"], None):
+        raise ConflictError("Запись передачи правил изменилась до завершения понижения.")
+    original = paths().config.read_bytes()
+    # Диагностика уже подтвердила установленную прежнюю версию. В 3.3.4
+    # служба срока доступа могла штатно изменить клиентов, сохранив маршруты.
+    rules_at(parse_config(original), data["rollback"])
+    with database.report_errors(message="Не удалось завершить понижение в SQLite"):
+        _write(record, data, None, expected_config=original)
+
+
+def pending_return(connection):
+    record = settings.get_metadata_record(connection, KEY)
+    if record is None:
+        return None
+    try:
+        data = json.loads(record[0])
+        if not isinstance(data, dict):
+            raise ValueError
+    except ValueError as error:
+        raise ConflictError("В manager.db повреждена копия управляемых правил блокировки.") from error
+    if "return335" in data:
+        read(connection, paths().config.read_bytes(), allow_return=True)
+        return data["handoff"], data["return335"]["backup"]
+    return None
+
+
+def prepare_return(record, backup, after):
+    data = _confirmed(record)
+    prepared = bind_return(data, backup, after)
+    if "return335" in data:
+        previous = data["return335"]
+        if previous["backup"] != backup or previous["after"] not in (None, after):
+            raise ConflictError("Бэкап или проверенные правила не совпадают с начатым возвратом 3.3.5.")
+        if data == prepared:
+            with closing(database.connect(read_only=True)) as connection:
+                if settings.get_metadata_record(connection, KEY) != record:
+                    raise ConflictError("Запись начатого возврата изменилась перед копированием.")
+            return record
+    with database.report_errors(message="Не удалось сохранить попытку возврата до замены файлов"):
+        return _write(record, prepared, None)
+
+
+def finish_return(record, written, installed):
+    with database.report_errors(message="Конфиг применён. Устраните ошибку SQLite и повторите именованный возврат"):
+        _write(record, {"version": 1, "rules": written}, None, expected_config=installed)
+
+
+@dataclass
+class ChangeReceipt:
+    """Подтверждение применения набора правил для одной команды добавления или снятия адреса."""
+    previous: tuple | None = None
+    rules: list | None = None
+    completed: bool = False
+
+    def is_applied(self, db_path):
+        if self.completed or self.rules is None:
+            return self.completed
+        # Отмена могла опередить возврат управления после успешного COMMIT.
+        with closing(database.connect(db_path, read_only=True)) as connection:
+            record = settings.get_metadata_record(connection, KEY)
+        return (record is not None and record != self.previous
+                and json.loads(record[0]) == {"version": 1, "rules": self.rules})
 
 
 def needs_acquisition(prior):
@@ -149,7 +244,7 @@ def interrupted(record):
 
 
 
-def settle(record, *, handoff=None, rollback_proof=None, db_path=None):
+def settle(record, *, handoff=None, rollback_proof=None, db_path=None, backup_id=None, expected_config=None):
     if record is None and not handoff:
         return None
     data = _confirmed(record)
@@ -162,13 +257,21 @@ def settle(record, *, handoff=None, rollback_proof=None, db_path=None):
         data["handoff"] = handoff
         if rollback_proof:
             data["rollback"] = rollback_proof
+        data = bind_return(data, backup_id)
     if record and data == json.loads(record[0]):
         return record
-    return _write(record, data if data["rules"] is not None or "handoff" in data else None, db_path)
+    return _write(record, data if data["rules"] is not None or "handoff" in data else None, db_path,
+                  expected_config=expected_config)
 
 
 def restore_handoff(installed, prior):
     _write(installed, prior, None)
+
+
+def remove_backup_binding(record):
+    data = json.loads(record[0])
+    del data["return335"]
+    return _write(record, data, None)
 
 
 def interrupted_handoff_rules(record, original, config, interrupted_target):
@@ -220,26 +323,48 @@ def certify_source(config_path, db_path, version, digest):
     return prior[0], installed
 
 
-def apply(original, prior, written, operation, *, db_path=None, handoff=None):
+def apply(original, prior, written, operation, *, db_path=None, handoff=None, backup_id=None, restore_changed=None):
     """Храним прежнюю копию до успеха Xray. Транзакции SQLite заканчиваются до перезапуска."""
     record, _ = prior
     pending = _write(record, {**_confirmed(record), "before": hashlib.sha256(original).hexdigest()}, db_path)
     applied = None
+    confirmed = None
     try:
         applied = operation()
         confirmed = {"version": 1, "rules": written} if applied.changed else record
         if applied.changed and handoff:
             confirmed["handoff"] = handoff
             confirmed["rollback"] = proof_for(applied.installed_bytes, written)
-        return applied, _write(pending, confirmed, db_path)
+            confirmed = bind_return(confirmed, backup_id)
+        return applied, _write(pending, confirmed, db_path,
+                               expected_config=applied.installed_bytes if backup_id and applied.changed else None)
     except BaseException as error:
+        expected_record = pending
+        if applied is not None and applied.changed and isinstance(confirmed, dict):
+            with closing(database.connect(db_path, read_only=True)) as connection:
+                current = settings.get_metadata_record(connection, KEY)
+            if current is not None and json.loads(current[0]) == confirmed:
+                if backup_id:
+                    # Именованный возврат продолжится с подтверждённым конфигом передачи.
+                    raise
+                # Для обычной операции вызывающий сценарий также откатывает запись адреса.
+                expected_record = current
         def restore():
-            if applied is not None and applied.changed:
+            current_bytes = paths().config.read_bytes()
+            if applied is None and getattr(error, "installation_not_started", False):
+                _write(expected_record, record, db_path)
+                return
+            if restore_changed and applied is not None and current_bytes not in (original, applied.installed_bytes):
+                restore_changed(current_bytes, expected_record)
+                return
+            if applied is not None and applied.changed and current_bytes != original:
                 restore_config_backup(applied, durable=True)
+            elif applied is not None and applied.restarted and applied.installed_bytes != original:
+                restart_installed_config(expected=original)
             # При посторонней записи или неудаче восстановления сохраняем запрет
             # на автоматическое распознавание правил по неподтверждённому состоянию.
             if paths().config.read_bytes() == original:
-                _write(pending, record, db_path)
+                _write(expected_record, record, db_path)
         compensate(error, [("Копия правил блокировки", restore)])
 
 

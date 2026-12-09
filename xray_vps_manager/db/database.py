@@ -436,8 +436,10 @@ def transaction(connection: sqlite3.Connection, *, immediate: bool = False) -> I
         try:
             yield connection
         except BaseException:
-            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            # SQLITE_FULL может отменить всю транзакцию вместе с её точками сохранения.
+            if connection.in_transaction:
+                connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
             raise
         else:
             connection.execute(f"RELEASE SAVEPOINT {savepoint}")

@@ -393,6 +393,15 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
                 manager_update.restore_backup(backup)
             copy_files.assert_not_called()
 
+    def test_private_335_snapshot_requires_manifest_of_named_manager_backup(self):
+        backup = manager_update.create_backup("v3.3.3")
+        (backup / "manifest.json").unlink()
+        (backup / "package/xray_vps_manager/__init__.py").write_text('__version__ = "3.3.5"\n')
+        with mock.patch.object(manager_update, "restore_files_from") as copy_files:
+            with self.assertRaisesRegex(manager_update.ManagerUpdateError, "manifest.json"):
+                manager_update.restore_backup(backup)
+        copy_files.assert_not_called()
+
     def run_update(self, tag="v99.0.0", *options, version_line=None):
         release = self.make_release("new")
         (release / "xray_vps_manager/__init__.py").write_text(version_line or f'__version__ = "{tag.removeprefix("v")}"\n')
@@ -425,6 +434,19 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
                 backup.assert_not_called()
                 install.assert_not_called()
             shutil.rmtree(self.server.root / "release-new")
+
+    def test_automatic_return_refuses_modified_original_before_copy(self):
+        def reject(command, **kwargs):
+            backup = manager_update.choose_backup(None)
+            (backup / "source/README.md").write_text("изменено во время диагностики")
+            return ProcessResult(returncode=1, stderr="отказ диагностики")
+        self.server.processes.script({self.check: reject})
+        with mock.patch.object(manager_update, "restore_files_from") as restore:
+            result = self.run_update("v3.3.6")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("изменилась после создания", result.stderr)
+        self.assertEqual(manager_update.package_version(self.package), "3.3.6")
+        restore.assert_not_called()
 
     def test_recovery_version_conflict_reports_diagnostics_and_named_backup(self):
         def reject(command, **kwargs):

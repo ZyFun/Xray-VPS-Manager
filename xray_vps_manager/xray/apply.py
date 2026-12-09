@@ -15,7 +15,7 @@ from subprocess import CalledProcessError, TimeoutExpired
 from xray_vps_manager.core import clock, fs, paths, process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError, ProbePortConflict
 from xray_vps_manager.xray import invariants
-from xray_vps_manager.xray.config import parse_config
+from xray_vps_manager.xray.config import config_bytes, parse_config
 
 CONFIG_BACKUP_KEEP = 20
 
@@ -218,7 +218,7 @@ def temporary_config(config: dict, *, verify_timeout: float = systemd.DEFAULT_VE
     try:
         original = path.read_bytes()
         parse_config(original)
-        data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        data = config_bytes(config)
         _test_candidate(data)
         stage = "write"
         ports = _local_ports(config)
@@ -345,7 +345,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
         previous_config = parse_config(original)
         try:
             if probe is not None:
-                probe_data = (json.dumps(probe, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                probe_data = config_bytes(probe)
                 _test_candidate(probe_data)
                 stage = "write"
                 ports = _local_ports(probe)
@@ -370,7 +370,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
         stage = "invariants"
         invariants.validate(config, previous_config=previous_config)
         stage = "test"
-        data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        data = config_bytes(config)
         _test_candidate(data)
         expected = probe_data if probe_installed else original
         check_current_config(path, expected)
