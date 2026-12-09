@@ -131,6 +131,14 @@ class BlocklistRollbackTests(TestCase):
                 rollback.recover_interrupted_writer("", copy, live_version="3.3.5")
             copy.assert_not_called()
 
+    def test_next_release_return_requires_version_from_the_current_update(self):
+        with Sandbox() as box, runtime(box):
+            original = box.paths.config.read_bytes()
+            for attempted in (None, "3.3.7"):
+                with self.subTest(attempted=attempted), self.assertRaises(ConflictError):
+                    rollback.recover_interrupted_writer("", self.fail, live_version="3.3.6", attempted_version=attempted)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+
     def test_interrupted_same_version_reinstall_preserves_source_until_first_sync(self):
         with Sandbox() as box, runtime(box):
             _, marker = certify(box, "3.3.4")

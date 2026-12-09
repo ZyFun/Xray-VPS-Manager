@@ -138,7 +138,7 @@ def require_reinstall_without_handoff():
 
 
 def recover_interrupted_writer(interrupted_target, restore_files, *, live_version=None, protected_handoff=None,
-                               previous_writer=False):
+                               previous_writer=False, attempted_version=None):
     """Проверить итоговый маршрут до копирования и удерживать блокировку до его применения."""
     with manager_lock(purpose="восстановление подтверждённых правил 3.3.5"):
         if not paths().manager_db.is_file():
@@ -161,9 +161,11 @@ def recover_interrupted_writer(interrupted_target, restore_files, *, live_versio
         elif live_version is not None:
             # Если пакет уже установлен, каталоги перестали доказывать направление
             # предыдущего обмена. Сохранённая проверка source допускает переустановку.
-            interrupted_target = live_version
-            if live_version != "3.3.5":
+            if live_version != "3.3.5" and live_version != attempted_version:
+                if attempted_version is not None:
+                    raise ConflictError(f"Ожидался установленный пакет {attempted_version}, обнаружен {live_version or 'неизвестный'}.")
                 raise ConflictError("Для перехода со старой версии проверьте работающий менеджер программой обновления на 3.3.5.")
+            interrupted_target = "3.3.5"
         owned = blocklist_history.interrupted_handoff_rules(prior[0], original, config, interrupted_target)
         if owned is None:
             confirmed = blocklist_history.owned_for_sync(prior, config, known, active)

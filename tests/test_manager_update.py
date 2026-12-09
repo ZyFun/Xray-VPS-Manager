@@ -199,7 +199,7 @@ class ManagerUpdateTests(unittest.TestCase):
                  mock.patch.object(manager_update, "safe_extract_archive", return_value=project), \
                  mock.patch.object(manager_update, "install_release_source") as install:
                 with self.assertRaisesRegex(manager_update.ManagerUpdateError, "bootstrap.sh"):
-                    manager_update.install_tag("v99.0.0", False, True)
+                    manager_update.install_tag(xray_vps_manager.__version__, True, True)
                 install.assert_not_called()
                 self.assertEqual(list(backups.iterdir()), [previous])
 
@@ -393,13 +393,60 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
                 manager_update.restore_backup(backup)
             copy_files.assert_not_called()
 
-    def run_update(self, tag="v99.0.0", *options):
+    def run_update(self, tag="v99.0.0", *options, version_line=None):
         release = self.make_release("new")
+        (release / "xray_vps_manager/__init__.py").write_text(version_line or f'__version__ = "{tag.removeprefix("v")}"\n')
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w:gz") as archive:
             archive.add(release, arcname="release")
         self.server.http.script({manager_update.release_archive_url(tag): data.getvalue()})
         return self.server.run_cli("manager-update", "--update", tag, *options)
+
+    def test_failed_diagnostics_on_next_release_restore_the_original_package_and_bundle(self):
+        def reject(command, **kwargs):
+            self.assertEqual(manager_update.package_version(self.package), "3.3.6")
+            return ProcessResult(returncode=1, stderr="отказ диагностики следующего выпуска")
+        self.server.processes.script({self.check: reject})
+        result = self.run_update("v3.3.6", version_line='__version__: str = "3.3.6"\n')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("отказ диагностики следующего выпуска", result.stderr)
+        for package in (self.package, manager_update.SOURCE_DIR / "xray_vps_manager"):
+            self.assertEqual(manager_update.package_version(package), "3.3.5")
+            self.assertEqual((package / "runner.py").read_text(), "old")
+
+    def test_unconfirmed_release_version_stops_before_backup_and_install(self):
+        declarations = ('__version__ = get_version()\n', '__version__: str = "3.3.6"\n__version__ += ".1"\n')
+        for declaration in declarations:
+            with self.subTest(declaration=declaration), mock.patch.object(manager_update, "create_backup") as backup, \
+                 mock.patch.object(manager_update, "install_release_source") as install:
+                result = self.run_update("v3.3.6", version_line=declaration)
+                self.assertIn("не подтверждена версия", result.stderr)
+                self.assertEqual(result.exit_code, 1)
+                backup.assert_not_called()
+                install.assert_not_called()
+            shutil.rmtree(self.server.root / "release-new")
+
+    def test_recovery_version_conflict_reports_diagnostics_and_named_backup(self):
+        def reject(command, **kwargs):
+            (self.package / "__init__.py").write_text('__version__ = "3.3.7"\n')
+            return ProcessResult(returncode=1, stderr="отказ xray-test")
+        self.server.processes.script({self.check: reject})
+        result = self.run_update("v3.3.6")
+        self.assertEqual(result.exit_code, 1)
+        for detail in ("отказ xray-test", "3.3.6", "3.3.7", manager_update.choose_backup(None).name):
+            self.assertIn(detail, result.stderr)
+        self.assertEqual(manager_update.package_version(self.package), "3.3.7")
+
+    def test_modified_installed_declaration_stops_automatic_restore(self):
+        declaration = '__version__: str = "3.3.6"\n__version__ += ".1"\n'
+        def reject(command, **kwargs):
+            (self.package / "__init__.py").write_text(declaration)
+            return ProcessResult(returncode=1, stderr="отказ xray-test")
+        self.server.processes.script({self.check: reject})
+        result = self.run_update("v3.3.6")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("обнаружен неизвестный", result.stderr)
+        self.assertEqual((self.package / "__init__.py").read_text(), declaration)
 
     def test_force_reinstall_after_interrupted_swap_backs_up_previous_package(self):
         self.package.rename(self.package.with_suffix(".old"))
@@ -1176,6 +1223,7 @@ class ManagerUpdateLockingTests(unittest.TestCase):
             download_release_archive=mock.Mock(return_value=self.root / "a.tar.gz"),
             safe_extract_archive=mock.Mock(return_value=self.root),
             validate_release_source=mock.Mock(),
+            package_version=mock.Mock(return_value="2.1.1"),
             create_backup=mock.Mock(return_value=self.root / "backup"),
             install_release_source=failing_install,
             restore_backup=lock_is_held,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from functools import partial
 import json
 from contextlib import ExitStack, contextmanager
@@ -539,12 +540,27 @@ def choose_backup(name: str | None) -> Path:
 
 def package_version(package: Path) -> str | None:
     version_file = package / "__init__.py"
-    if version_file.is_file():
-        match = re.search(r"""(?m)^__version__\s*=\s*['"](\d+(?:\.\d+){1,3})['"]\s*$""",
-                          version_file.read_text(encoding="utf-8"))
-        if match:
-            return match.group(1)
-    return None
+    if not version_file.is_file():
+        return None
+    try:
+        module = ast.parse(version_file.read_bytes())
+    except (SyntaxError, ValueError):
+        return None
+    body = module.body[1:] if ast.get_docstring(module) is not None else module.body
+    if body and isinstance(body[0], ast.ImportFrom) and body[0].module == "__future__" and body[0].level == 0:
+        if [(name.name, name.asname) for name in body[0].names] == [("annotations", None)]:
+            body = body[1:]
+    # В выпущенных бандлах __init__.py содержит строку описания и версию.
+    # Не исполняем код архива, чтобы определить поколение до резервной копии.
+    match body:
+        case [ast.Assign(targets=[ast.Name(id="__version__")], value=ast.Constant(value=str() as version))]:
+            pass
+        case [ast.AnnAssign(target=ast.Name(id="__version__"), annotation=ast.Name(id="str"),
+                            value=ast.Constant(value=str() as version))]:
+            pass
+        case _:
+            return None
+    return version if re.fullmatch(r"\d+(?:\.\d+){1,3}", version) else None
 
 
 def check_backup_package(package: Path) -> None:
@@ -643,7 +659,7 @@ def recover_traffic_sync_package() -> None:
         raise ManagerUpdateError("Не найден прежний пакет для учёта трафика. Перезапуск Xray остановлен.")
 
 
-def restore_backup(backup: Path, *, protected_handoff=None) -> None:
+def restore_backup(backup: Path, *, protected_handoff=None, attempted_version=None) -> None:
     version = check_backup(backup)
     package_backup = backup / "package" / "xray_vps_manager"
     source_backup = backup / "source"
@@ -667,7 +683,8 @@ def restore_backup(backup: Path, *, protected_handoff=None) -> None:
             interrupted_target = package_version(pending) or ""
         live_version = None if missing else package_version(MANAGER_PACKAGE_DIR) or ""
         recover_interrupted_writer(interrupted_target, restore_files, live_version=live_version,
-                                   protected_handoff=protected_handoff, previous_writer=previous_writer)
+                                   protected_handoff=protected_handoff, previous_writer=previous_writer,
+                                   attempted_version=attempted_version)
         return
     with compatible_rollback(package_backup, MANAGER_PACKAGE_DIR, version,
                              before_restart=recover_traffic_sync_package if missing else None):
@@ -735,8 +752,10 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
 
         target_package = release_source / "xray_vps_manager"
         target_version = package_version(target_package)
-        if target_tuple in ((3, 3, 3), (3, 3, 4)) and parse_version_tuple(target_version or "") != target_tuple:
+        if not target_version or (target_tuple and parse_version_tuple(target_version) != target_tuple):
             raise ManagerUpdateError(f"В архиве {target_tag} не подтверждена версия Python-пакета.")
+        if target_version in transition_window.WINDOW_JOBS and current_tuple == (3, 3, 5) and not force:
+            raise ManagerUpdateError(f"Для понижения до {target_version} нужен --force.")
         window_fd = None
         handoff = []
         if force and current_tuple == (3, 3, 5) and target_version in transition_window.WINDOW_JOBS:
@@ -762,17 +781,19 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
                     transition_window.verify_window(paths().run_dir, target_version, window_fd)
             except (Exception, KeyboardInterrupt) as failure:
                 warn("Обновление менеджера не прошло; восстанавливаю предыдущую версию.")
-                if window_fd is not None:
-                    finish_switch()
-                    try:
+                try:
+                    if window_fd is not None:
+                        finish_switch()
                         transition_window.verify_window(paths().run_dir, target_version, window_fd)
                         restore_backup(backup, protected_handoff=handoff[0])
-                    except Exception as recovery_error:
-                        raise ManagerUpdateError(f"Ошибка понижения: {failure}. Возврат остановлен: {recovery_error}. "
-                                                 f"Исходная резервная копия: {backup.name}") from recovery_error
-                else:
-                    restore_backup(backup)
+                    elif current_tuple == (3, 3, 5) and target_version not in transition_window.WINDOW_JOBS:
+                        restore_backup(backup, attempted_version=target_version)
+                    else:
+                        restore_backup(backup)
                     finish_switch()
+                except Exception as recovery_error:
+                    raise ManagerUpdateError(f"Ошибка обновления: {failure}. Возврат остановлен: {recovery_error}. "
+                                             f"Исходная резервная копия: {backup.name}") from recovery_error
                 try:
                     sync_raw_log_units()
                 except ManagerUpdateError as exc:
