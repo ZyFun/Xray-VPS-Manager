@@ -219,7 +219,7 @@ class UnloadedRestartTests(unittest.TestCase):
                                "LoadState,ActiveState,SubState,NRestarts,MainPID,ControlPID,Job"):
                 args = ("--all",) if "LoadState" in properties else ()
                 box.processes.script({("systemctl", "show", "--property=" + properties, *args, "xray"): ctl.run})
-            box.processes.script({(str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".json.tmp"))):
+            box.processes.script({(str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".tmp.json"))):
                                   box.processes.ok()})
             with self.assertRaises(ApplyConfigError) as caught:
                 cascade_routing.apply_route_config(valid_config_with_port(2443))

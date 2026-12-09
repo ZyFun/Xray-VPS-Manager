@@ -13,5 +13,5 @@ exit: 1
 stdout:
 stderr:
 ERROR: Не удалось применить конфигурацию Xray
-Command '['<ROOT>/usr/local/bin/xray', 'run', '-test', '-format', 'json', '-config', '<ROOT>/usr/local/etc/xray/config.json.tmp']' returned non-zero exit status 1.
+Command '['<ROOT>/usr/local/bin/xray', 'run', '-test', '-format', 'json', '-config', '<ROOT>/usr/local/etc/xray/config.tmp.json']' returned non-zero exit status 1.
 invalid route

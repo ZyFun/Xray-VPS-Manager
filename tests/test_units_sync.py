@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from tests.support.sandbox import Sandbox, ProcessResult
 from xray_vps_manager.commands import manager_update
@@ -385,8 +386,9 @@ class UnitsSyncTests(unittest.TestCase):
         backup = self.server.root / "old-backup"
         old_package = backup / "package" / "xray_vps_manager"
         old_package.mkdir(parents=True)
-        (old_package / "__init__.py").write_text("# legacy package\n")
-        with redirect_stdout(io.StringIO()):
+        (old_package / "__init__.py").write_text('__version__ = "2.1.0"\n')
+        (old_package / "runner.py").touch()
+        with redirect_stdout(io.StringIO()), mock.patch.object(manager_update, "check_backup_package"):
             manager_update.sync_raw_log_units()
             manager_update.restore_backup(backup)
             manager_update.sync_raw_log_units()

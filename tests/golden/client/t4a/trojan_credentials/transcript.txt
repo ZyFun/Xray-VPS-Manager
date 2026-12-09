@@ -19,7 +19,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -81,7 +81,7 @@ stderr:
 
 processes:
 ["/usr/local/bin/xray", "uuid"]
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -173,7 +173,7 @@ trojan://5lkO-nMLpQAK4lXOELxyxeH8ilqtekYJEB1J5_TkPo-@trojan.example:443?security
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -231,7 +231,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]

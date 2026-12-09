@@ -166,7 +166,7 @@ def script_processes(box):
     processes = box.processes
     path = box.paths.config
     processes.script({
-        (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(path.with_suffix(".json.tmp"))): processes.ok(),
+        (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(path.with_suffix(".tmp.json"))): processes.ok(),
         (str(box.paths.xray_bin), "run", "-test", "-config", str(path)): processes.ok(),
         "systemctl stop xray": processes.ok(),
         "systemctl reset-failed xray": processes.ok(),

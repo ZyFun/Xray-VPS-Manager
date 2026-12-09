@@ -47,7 +47,7 @@ class WriterAdaptersTests(unittest.TestCase):
             box.paths.config.write_text(json.dumps(config))
             original = box.paths.config.read_bytes()
             old_db = repository.load_db()
-            candidate = box.paths.config.with_suffix(".json.tmp")
+            candidate = box.paths.config.with_suffix(".tmp.json")
             command = (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate))
 
             def timeout(argv, **kwargs):

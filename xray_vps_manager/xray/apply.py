@@ -8,13 +8,14 @@ import json
 import os
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 import time
 from subprocess import CalledProcessError, TimeoutExpired
 
 from xray_vps_manager.core import clock, fs, paths, process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError, ProbePortConflict
-from xray_vps_manager.xray.config import parse_config
+from xray_vps_manager.xray import invariants
+from xray_vps_manager.xray.config import config_bytes, parse_config
 
 CONFIG_BACKUP_KEEP = 20
 
@@ -178,9 +179,17 @@ def _restore_probe(original: bytes, probe: bytes, verify_timeout: float) -> None
 
 def _test_candidate(data: bytes) -> None:
     """Проверить временный файл и убрать его до изменения рабочего конфига."""
-    candidate = paths.paths().config.with_suffix(".json.tmp")
+    candidate = paths.paths().config.with_suffix(".tmp.json")
+    # Сохраняем уже существующий файл оператора и остаток прерванной проверки.
     try:
-        fs.replace_file(candidate, data, prepare=_permissions)
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fd, name = mkstemp(prefix=".xray-manager-", suffix=".json", dir=candidate.parent)
+        candidate = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+        _permissions(candidate)
         test_config_file(candidate, json_format=True)
     except BaseException as error:
         try:
@@ -209,7 +218,7 @@ def temporary_config(config: dict, *, verify_timeout: float = systemd.DEFAULT_VE
     try:
         original = path.read_bytes()
         parse_config(original)
-        data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        data = config_bytes(config)
         _test_candidate(data)
         stage = "write"
         ports = _local_ports(config)
@@ -273,7 +282,7 @@ def apply_config(config: dict, *, restart: bool = True,
                  verify_timeout: float = systemd.DEFAULT_VERIFY_TIMEOUT,
                  reason: str = "", on_applied: Callable[[ApplyResult], None] | None = None,
                  before_install: Callable[[], None] | None = None, durable: bool = False,
-                 expected_original: bytes | None = None) -> ApplyResult:
+                 expected_original: bytes | None = None, rewrite_identical: bool = False) -> ApplyResult:
     """Проверить кандидат, записать и применить; manager.lock берёт вызывающий сценарий.
 
     БД и server.env принадлежат сценарию. При ошибке старый файл восстанавливается
@@ -286,7 +295,7 @@ def apply_config(config: dict, *, restart: bool = True,
     """
     return _apply_config(lambda: config, restart=restart, verify_timeout=verify_timeout,
                          reason=reason, on_applied=on_applied, before_install=before_install, durable=durable,
-                         expected_original=expected_original)
+                         expected_original=expected_original, rewrite_identical=rewrite_identical)
 
 
 def apply_config_after_probe(probe: dict, final_config: Callable[[], dict], *,
@@ -311,8 +320,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
                   on_probe_start_failure: Callable[[ApplyConfigError], dict] | None = None,
                   on_applied: Callable[[ApplyResult], None] | None = None,
                   before_install: Callable[[], None] | None = None, durable: bool = False,
-                  expected_original: bytes | None = None) -> ApplyResult:
-    from xray_vps_manager.xray import invariants
+                  expected_original: bytes | None = None, rewrite_identical: bool = False) -> ApplyResult:
 
     path = paths.paths().config
     backup = None
@@ -337,7 +345,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
         previous_config = parse_config(original)
         try:
             if probe is not None:
-                probe_data = (json.dumps(probe, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                probe_data = config_bytes(probe)
                 _test_candidate(probe_data)
                 stage = "write"
                 ports = _local_ports(probe)
@@ -362,7 +370,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
         stage = "invariants"
         invariants.validate(config, previous_config=previous_config)
         stage = "test"
-        data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        data = config_bytes(config)
         _test_candidate(data)
         expected = probe_data if probe_installed else original
         check_current_config(path, expected)
@@ -371,7 +379,7 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
             before_install()
         stage = "write"
         check_current_config(path, expected)
-        if data == original:
+        if data == original and not rewrite_identical:
             if probe_installed:
                 stage = "rollback"
                 _restore_probe(original, probe_data, verify_timeout)

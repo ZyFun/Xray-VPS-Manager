@@ -94,7 +94,7 @@ class RemoveConnectionTrafficTest(unittest.TestCase):
         ok = self.box.processes.ok()
         self.box.processes.script({
             ("/usr/local/bin/xray", "run", "-test", "-config", str(self.box.paths.config)): ok,
-            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.box.paths.config.with_suffix(".json.tmp"))): ok,
+            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.box.paths.config.with_suffix(".tmp.json"))): ok,
             ("systemctl", "stop", "xray"): ok,
             ("systemctl", "reset-failed", "xray"): ok,
             ("systemctl", "restart", "xray"): ok,

@@ -8,6 +8,7 @@ the command shows WrappersResult.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
@@ -15,9 +16,42 @@ from typing import Optional, Sequence, Tuple
 from xray_vps_manager.core import interpreter as manager_interpreter
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.core.fs import remove_path, replace_file, set_root_executable
+from xray_vps_manager.core.paths import Paths
 from xray_vps_manager.core.settings import read_env as read_server_env, update_env as update_server_env
 
 MANAGER_PYTHON_LOCK_TIMEOUT = 60.0
+
+# Штатная обёртка сначала ищет пакет возле бандла: это аварийный путь при
+# недоступном установленном каталоге. Сравниваем код без привязки к shebang.
+_WRAPPER_START = f"""import sys
+from pathlib import Path
+root = Path(__file__).resolve().parent
+installed = Path({str(Paths.default().lib_dir)!r})
+if (root / "xray_vps_manager").is_dir():
+    sys.path.insert(0, str(root))
+elif installed.is_dir():
+    sys.path.insert(0, str(installed))
+"""
+
+
+def valid_backup_wrapper(path: Path, name: str, *, bundled: bool) -> bool:
+    if name == "xray-vps-manager":
+        dispatch = "from xray_vps_manager.cli import main"
+        call = "main()"
+    else:
+        command = name.removeprefix("xray-").removeprefix("set-")
+        dispatch = "from xray_vps_manager.runner import run_command"
+        call = f"run_command({command!r})"
+    expected = _WRAPPER_START + f'{dispatch}\nif __name__ == "__main__":\n    {call}\n'
+    try:
+        data = path.read_bytes()
+        if bundled and not data.startswith(manager_interpreter.ENV_SHEBANG.encode() + b"\n"):
+            return False
+        executable = data if bundled else manager_interpreter.with_shebang(data, manager_interpreter.ENV_SHEBANG)
+        actual = ast.parse(executable)
+    except (OSError, SyntaxError, ValueError):
+        return False
+    return ast.dump(actual) == ast.dump(ast.parse(expected))
 
 
 @dataclass(frozen=True)
