@@ -70,7 +70,7 @@ class SaveConfigRestartRollbackTests(unittest.TestCase):
             return ok
 
         self.box.processes.script({
-            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.box.paths.config.with_suffix('.json.tmp'))): ok,
+            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.box.paths.config.with_suffix('.tmp.json'))): ok,
             ("systemctl", "stop", "xray"): ok,
             ("systemctl", "reset-failed", "xray"): ok,
             ("systemctl", "restart", "xray"): restart,

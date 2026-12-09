@@ -98,7 +98,10 @@ def expires_at_from_duration(duration: str | int | None) -> str:
 
 
 @contextmanager
-def _ready_session(db_path=None, *, write=False):
+def _ready_session(db_path=None, *, write=False, connection=None):
+    if connection is not None:
+        yield connection
+        return
     target = database.database_path(db_path)
     session = database.write_session(target) if write else database.session(target)
     with session as connection:
@@ -114,11 +117,12 @@ def add_block(
     source_event_id: int | None = None,
     source: str = "manual",
     db_path: str | Path | None = None,
+    connection=None,
 ) -> dict:
     normalized, kind = classify_block_value(value)
     expires_at = expires_at_from_duration(duration)
     source_client = source_client.strip()
-    with _ready_session(db_path, write=True) as connection:
+    with _ready_session(db_path, write=True, connection=connection) as connection:
         if source_client and not sqlite_clients.client_exists(connection, source_client):
             raise NotFoundError(f"Unknown client: {source_client}")
         if source_event_id is not None and not sqlite_activity.event_id_exists(connection, source_event_id):
@@ -140,8 +144,8 @@ def add_block(
             )
 
 
-def delete_block(value_or_id: str, *, db_path: str | Path | None = None) -> dict:
-    with _ready_session(db_path, write=True) as connection:
+def delete_block(value_or_id: str, *, db_path: str | Path | None = None, connection=None) -> dict:
+    with _ready_session(db_path, write=True, connection=connection) as connection:
         item = sqlite_blocklist.delete_block(connection, value_or_id)
         if item is None:
             raise KeyError(value_or_id)

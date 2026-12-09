@@ -14,7 +14,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -86,7 +86,7 @@ Runtime route updated without Xray restart.
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["<ROOT>/usr/local/bin/xray", "api", "bi", "--server=127.0.0.1:10085", "-json", "client-route-000000000000400080000000"]
 ["<ROOT>/usr/local/bin/xray", "api", "bo", "--server=127.0.0.1:10085", "-b", "client-route-000000000000400080000000", "cascade-new"]
 state:

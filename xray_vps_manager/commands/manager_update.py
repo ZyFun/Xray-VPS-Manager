@@ -28,6 +28,7 @@ from xray_vps_manager.core.fs import replace_directory
 from xray_vps_manager.core.locks import manager_update_lock
 from xray_vps_manager.core.paths import SERVER_ENV_PATH
 from xray_vps_manager.core.terminal import green, print_table, red, yellow
+from xray_vps_manager.routing.blocklist_rollback import compatible_rollback
 from xray_vps_manager.system import manager_update as system_manager_update
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
@@ -320,25 +321,33 @@ def create_backup(target_tag: str) -> Path:
     backup = BACKUP_DIR / f"{timestamp}-{safe_name(current_manager_version())}-to-{safe_name(target_tag)}"
     if backup.exists():
         raise ManagerUpdateError(f"Backup уже существует: {backup}")
-    backup.mkdir(parents=True)
+    version = package_version(MANAGER_PACKAGE_DIR)
+    if not (MANAGER_PACKAGE_DIR / "runner.py").is_file() or not version:
+        raise ManagerUpdateError("В установленном менеджере нет полного Python-пакета для резервной копии.")
+    if parse_version_tuple(current_manager_version()) != parse_version_tuple(version):
+        raise ManagerUpdateError("Установленная версия пакета изменилась. Повторите команду.")
+    with tempfile.TemporaryDirectory(dir=BACKUP_DIR, prefix=".pending-") as directory:
+        stage = Path(directory) / "backup"
+        stage.mkdir()
 
-    copy_known_items(SOURCE_DIR, backup / "source", SOURCE_ITEMS, remove_missing=False)
-    copy_known_items(SBIN_DIR, backup / "sbin", MANAGER_WRAPPERS, remove_missing=False)
-    if MANAGER_PACKAGE_DIR.exists():
-        copy_path(MANAGER_PACKAGE_DIR, backup / "package" / "xray_vps_manager")
-        cleanup_appledouble(backup / "package")
-        set_tree_permissions(backup / "package")
-        chown_tree(backup / "package")
+        copy_known_items(SOURCE_DIR, stage / "source", SOURCE_ITEMS, remove_missing=False)
+        copy_known_items(SBIN_DIR, stage / "sbin", MANAGER_WRAPPERS, remove_missing=False)
+        copy_path(MANAGER_PACKAGE_DIR, stage / "package" / "xray_vps_manager")
+        cleanup_appledouble(stage / "package")
+        set_tree_permissions(stage / "package")
+        chown_tree(stage / "package")
 
-    manifest = {
-        "createdUtc": timestamp,
-        "currentVersion": current_manager_version(),
-        "targetTag": target_tag,
-        "sourceDir": str(SOURCE_DIR),
-        "managerLibDir": str(MANAGER_LIB_DIR),
-    }
-    (backup / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    chown_tree(backup)
+        manifest = {
+            "createdUtc": timestamp,
+            "currentVersion": current_manager_version(),
+            "targetTag": target_tag,
+            "sourceDir": str(SOURCE_DIR),
+            "managerLibDir": str(MANAGER_LIB_DIR),
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        chown_tree(stage)
+        check_backup(stage)
+        stage.rename(backup)
     return backup
 
 
@@ -475,9 +484,8 @@ def validate_installed_manager(run_xray_test: bool) -> None:
         return
 
     xray_test = SBIN_DIR / "xray-test"
-    if not xray_test.exists():
-        warn("xray-test не найден; диагностика сервера пропущена.")
-        return
+    if not xray_test.is_file():
+        raise ManagerUpdateError("В установленном менеджере отсутствует обязательная команда xray-test.")
 
     result = run([str(xray_test)], timeout=180)
     if result.returncode != 0:
@@ -489,7 +497,7 @@ def backup_rows() -> list[list[str]]:
     if not BACKUP_DIR.exists():
         return []
     rows = []
-    for backup in sorted(path for path in BACKUP_DIR.iterdir() if path.is_dir()):
+    for backup in sorted(path for path in BACKUP_DIR.iterdir() if path.is_dir() and not path.name.startswith(".pending-")):
         manifest_path = backup / "manifest.json"
         manifest = {}
         if manifest_path.exists():
@@ -517,28 +525,103 @@ def choose_backup(name: str | None) -> Path:
         raise ManagerUpdateError("Бэкапы менеджера не найдены.")
     if name:
         backup = BACKUP_DIR / name
-        if not backup.is_dir():
+        if Path(name).name != name or name.startswith(".") or not backup.is_dir():
             raise ManagerUpdateError(f"Backup не найден: {name}")
         return backup
-    backups = sorted(path for path in BACKUP_DIR.iterdir() if path.is_dir())
+    backups = sorted(path for path in BACKUP_DIR.iterdir() if path.is_dir() and not path.name.startswith(".pending-"))
     if not backups:
         raise ManagerUpdateError("Бэкапы менеджера не найдены.")
     return backups[-1]
 
 
-def restore_backup(backup: Path) -> None:
-    source_backup = backup / "source"
-    sbin_backup = backup / "sbin"
+def package_version(package: Path) -> str | None:
+    version_file = package / "__init__.py"
+    if version_file.is_file():
+        match = re.search(r"""(?m)^__version__\s*=\s*['"](\d+(?:\.\d+){1,3})['"]\s*$""",
+                          version_file.read_text(encoding="utf-8"))
+        if match:
+            return match.group(1)
+    return None
+
+
+def check_backup_package(package: Path) -> None:
+    # Загрузка точек входа из копии обнаруживает отсутствующие модули до первой записи.
+    script = """
+import sys, json
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from xray_vps_manager import __version__, __file__ as origin
+from xray_vps_manager.cli import main
+from xray_vps_manager.runner import COMMAND_MODULES, command_main, run_command
+from xray_vps_manager.commands.manager_update import MANAGER_WRAPPERS, REQUIRED_RELEASE_ITEMS
+if __version__ != sys.argv[2] or Path(origin).resolve().parent != (Path(sys.argv[1]) / "xray_vps_manager").resolve():
+    sys.exit("Версия или каталог загруженного пакета не соответствует копии.")
+if not callable(main) or not callable(run_command) or not {"menu", "manager-update"} <= COMMAND_MODULES.keys():
+    sys.exit("В пакете отсутствуют команды меню или обновления.")
+required_commands = {name.removeprefix("xray-").removeprefix("set-") for name in MANAGER_WRAPPERS if name != "xray-vps-manager"}
+if (Path(origin).resolve().parent / 'system' / 'units.py').is_file():
+    required_commands.add('units')
+for name in set(COMMAND_MODULES) | required_commands:
+    if not callable(command_main(name)):
+        sys.exit(f"Не удалось загрузить команду {name}.")
+print(json.dumps([MANAGER_WRAPPERS, REQUIRED_RELEASE_ITEMS]))
+"""
+    backup = package.parent.parent
+    version = package_version(package)
+    for directory in (package.parent, backup / "source"):
+        result = run([sys.executable, "-I", "-B", "-c", script, str(directory), version], timeout=30)
+        if result.returncode:
+            raise ManagerUpdateError(f"Не удалось загрузить команды из backup {directory.name}: {compact_output(result)}")
+        wrappers, required = json.loads(result.stdout)
+        if directory == package.parent:
+            for name in wrappers:
+                if not (backup / "sbin" / name).is_file():
+                    raise ManagerUpdateError(f"В backup отсутствует sbin/{name}.")
+            for name in required:
+                path = backup / "source" / name
+                if not (path.is_dir() if name == "xray_vps_manager" else path.is_file() and path.stat().st_size):
+                    raise ManagerUpdateError(f"В backup отсутствует или пуст source/{name}.")
+            for group in ("source", "sbin"):
+                for name in wrappers:
+                    relative = Path(group) / name
+                    if not system_manager_update.valid_backup_wrapper(backup / relative, name, bundled=group == "source"):
+                        raise ManagerUpdateError(f"В backup повреждена или изменена штатная команда {relative}.")
+
+
+def check_backup(backup: Path) -> str:
     package_backup = backup / "package" / "xray_vps_manager"
 
-    if source_backup.exists():
-        copy_known_items(source_backup, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
-    if sbin_backup.exists():
-        restore_wrappers(sbin_backup)
-    if package_backup.exists():
-        replace_directory(package_backup, MANAGER_PACKAGE_DIR, prepare=prepare_package_tree)
-    else:
+    if not (package_backup / "runner.py").is_file():
         raise ManagerUpdateError(f"В backup нет Python-пакета: {backup}")
+    version = package_version(package_backup)
+    if version is None:
+        raise ManagerUpdateError("Не удалось подтвердить версию Python-пакета в backup.")
+    manifest_file = backup / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            declared = parse_version_tuple(manifest["currentVersion"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ManagerUpdateError("Не удалось прочитать версию менеджера в manifest.json.") from exc
+        if parse_version_tuple(version) != declared:
+            raise ManagerUpdateError("Версии менеджера в manifest.json и Python-пакете не согласованы.")
+    elif re.fullmatch(r"\d{14}-.+-to-.+", backup.name):
+        raise ManagerUpdateError("В штатном backup нет завершающего manifest.json. Копирование остановлено.")
+    check_backup_package(package_backup)
+    return version
+
+
+def restore_backup(backup: Path) -> None:
+    version = check_backup(backup)
+    package_backup = backup / "package" / "xray_vps_manager"
+    source_backup = backup / "source"
+    sbin_backup = backup / "sbin"
+    with compatible_rollback(package_backup, MANAGER_PACKAGE_DIR, version):
+        if source_backup.exists():
+            copy_known_items(source_backup, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
+        if sbin_backup.exists():
+            restore_wrappers(sbin_backup)
+        replace_directory(package_backup, MANAGER_PACKAGE_DIR, prepare=prepare_package_tree)
 
 
 @contextmanager
@@ -578,22 +661,29 @@ def install_tag(tag: str, force: bool, run_xray_test: bool) -> None:
         release_source = safe_extract_archive(archive, tmp_path / "extract")
         validate_release_source(release_source)
 
+        target_package = release_source / "xray_vps_manager"
+        target_version = package_version(target_package)
+        if target_tuple in ((3, 3, 3), (3, 3, 4)) and parse_version_tuple(target_version or "") != target_tuple:
+            raise ManagerUpdateError(f"В архиве {target_tag} не подтверждена версия Python-пакета.")
         backup = create_backup(target_tag)
         print(f"Backup: {backup}")
-        try:
-            install_release_source(release_source)
-            sync_raw_log_units()
-            restart_manager_services()
-            validate_installed_manager(run_xray_test)
-        except Exception:
-            warn("Обновление менеджера не прошло; восстанавливаю предыдущую версию.")
-            restore_backup(backup)
+        with compatible_rollback(target_package, MANAGER_PACKAGE_DIR, target_version) as finish_switch:
             try:
+                install_release_source(release_source)
+                finish_switch()
                 sync_raw_log_units()
-            except ManagerUpdateError as exc:
-                warn(f"Синхронизация units при откате не прошла: {exc}")
-            restart_manager_services()
-            raise
+                restart_manager_services()
+                validate_installed_manager(run_xray_test)
+            except Exception:
+                warn("Обновление менеджера не прошло; восстанавливаю предыдущую версию.")
+                restore_backup(backup)
+                finish_switch()
+                try:
+                    sync_raw_log_units()
+                except ManagerUpdateError as exc:
+                    warn(f"Синхронизация units при откате не прошла: {exc}")
+                restart_manager_services()
+                raise
 
     ok(f"Xray VPS Manager обновлён до {target_tag}.")
 

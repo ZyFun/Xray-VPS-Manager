@@ -108,14 +108,15 @@ class ActivityBlocklistTests(unittest.TestCase):
             "outbounds": [{"tag": "blocked", "protocol": "blackhole"}],
             "routing": {
                 "rules": [
-                    {"type": "field", "domain": ["domain:example.com"], "outboundTag": "blocked"},
+                    {"type": "field", "domain": ["domain:example.com"], "outboundTag": "blocked",
+                     "ruleTag": "manager-blocklist-inbound-domain"},
                     {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-RU"},
                 ]
             },
         }
         known = [{"value": "example.com", "kind": "domain"}]
 
-        changed = xray_blocklist.sync_blocklist_rules(config, [], known_items=known)
+        changed = xray_blocklist.sync_blocklist_rules(config, [], known_items=known, owned=config["routing"]["rules"][:1])
 
         self.assertTrue(changed)
         self.assertFalse(any("domain" in rule and rule.get("outboundTag") == "blocked" for rule in config["routing"]["rules"]))

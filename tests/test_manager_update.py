@@ -50,15 +50,126 @@ class ManagerUpdateTests(unittest.TestCase):
             self.assertEqual(extracted.read_bytes(), wrapper.read_bytes())
             self.assertEqual(extracted.stat().st_mode & 0o777, 0o755)
 
+    def test_restore_checks_actual_modules_even_when_version_and_runner_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp)
+            package = backup / "package/xray_vps_manager"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text('__version__ = "3.3.4"\n')
+            (package / "runner.py").write_text("from xray_vps_manager.core.errors import ManagerError\n")
+            (backup / "manifest.json").write_text('{"currentVersion": "3.3.4"}')
+            with mock.patch.object(manager_update, "replace_directory") as swap, \
+                 mock.patch.object(manager_update, "copy_known_items") as copy_files:
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "загрузить команды"):
+                    manager_update.restore_backup(backup)
+                swap.assert_not_called()
+                copy_files.assert_not_called()
+
     def test_normalize_tag_adds_v_for_plain_version(self) -> None:
         self.assertEqual(manager_update.normalize_tag("1.0.1"), "v1.0.1")
         self.assertEqual(manager_update.normalize_tag("v1.0.1"), "v1.0.1")
+
+    def test_backup_without_required_test_wrapper_refuses_before_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp)
+            package = backup / "package/xray_vps_manager"
+            package.parent.mkdir()
+            package.symlink_to(Path(manager_update.__file__).resolve().parents[1], target_is_directory=True)
+            wrappers = backup / "sbin"
+            wrappers.mkdir()
+            for name in manager_update.MANAGER_WRAPPERS:
+                if name != "xray-test":
+                    (wrappers / name).touch()
+            with mock.patch.object(manager_update, "replace_directory") as swap, \
+                 mock.patch.object(manager_update, "copy_known_items") as copy_files:
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "sbin/xray-test"):
+                    manager_update.restore_backup(backup)
+                swap.assert_not_called()
+                copy_files.assert_not_called()
 
     def test_release_archive_url_uses_tag_archive(self) -> None:
         self.assertEqual(
             manager_update.release_archive_url("v1.0.1"),
             "https://github.com/ZyFun/Xray-VPS-Manager/archive/refs/tags/v1.0.1.tar.gz",
         )
+
+    def test_archived_wrappers_and_recovery_package_are_checked_independently(self):
+        project = Path(manager_update.__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp)
+            package = backup / "package/xray_vps_manager"
+            package.parent.mkdir()
+            package.symlink_to(project / "xray_vps_manager", target_is_directory=True)
+            for group, names in (("source", manager_update.REQUIRED_RELEASE_ITEMS), ("sbin", manager_update.MANAGER_WRAPPERS)):
+                (backup / group).mkdir()
+                for name in names:
+                    file = backup / group / name
+                    if name == "xray_vps_manager":
+                        file.symlink_to(project / name, target_is_directory=True)
+                    else:
+                        file.write_bytes((project / name).read_bytes())
+            wrapper = backup / "sbin/xray-test"
+            source = backup / "source/xray-test"
+            good = source.read_bytes()
+            wrapper.write_bytes(b"#!/obsolete/python\n" + good.split(b"\n", 1)[1])
+            manager_update.check_backup(backup)
+            for damaged in (b"", good.split(b"if __name__")[0], (project / "xray-menu").read_bytes()):
+                with self.subTest(length=len(damaged)):
+                    source.write_bytes(damaged)
+                    wrapper.write_bytes(damaged)
+                    with self.assertRaises(manager_update.ManagerUpdateError):
+                        manager_update.check_backup(backup)
+            for header in (b"", b"#!/obsolete/python\n"):
+                source.write_bytes(header + good.split(b"\n", 1)[1])
+                wrapper.write_bytes(good)
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "source/xray-test"):
+                    manager_update.check_backup(backup)
+            source.write_bytes(good)
+            wrapper.write_bytes(good)
+            for file, ending in ((source, b"\r\n"), (source, b"\r"), (wrapper, b"\r")):
+                with self.subTest(group=file.parent.name, ending=ending):
+                    data = file.read_bytes()
+                    file.write_bytes(data.replace(b"\n", ending))
+                    with self.assertRaisesRegex(manager_update.ManagerUpdateError, "xray-test"):
+                        manager_update.check_backup(backup)
+                    file.write_bytes(data)
+            recovery = backup / "source/xray_vps_manager"
+            recovery.unlink()
+            recovery.mkdir()
+            with self.assertRaisesRegex(manager_update.ManagerUpdateError, "source"):
+                manager_update.check_backup(backup)
+            shutil.copytree(project / "xray_vps_manager", recovery, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            runner = recovery / "runner.py"
+            original = runner.read_text()
+            for name in ("test", "units"):
+                runner.write_text(original + f'\nCOMMAND_MODULES.pop("{name}")\n')
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, name):
+                    manager_update.check_backup(backup)
+
+    def test_incomplete_data_prevents_update_before_first_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = Path(manager_update.__file__).resolve().parents[2]
+            source = root / "source"
+            source.mkdir()
+            for name in manager_update.REQUIRED_RELEASE_ITEMS:
+                if name != "bootstrap.sh":
+                    (source / name).symlink_to(project / name)
+            backups = root / "backups"
+            previous = backups / "previous"
+            previous.mkdir(parents=True)
+            with mock.patch.multiple(manager_update, SOURCE_DIR=source, SBIN_DIR=project,
+                                     BACKUP_DIR=backups, SOURCE_ITEMS=manager_update.REQUIRED_RELEASE_ITEMS,
+                                     MANAGER_PACKAGE_DIR=project / "xray_vps_manager"), \
+                 mock.patch.object(manager_update, "chown_tree"), \
+                 mock.patch.object(manager_update, "download_release_archive"), \
+                 mock.patch.object(manager_update, "safe_extract_archive", return_value=project), \
+                 mock.patch.object(manager_update, "install_release_source") as install:
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "bootstrap.sh"):
+                    manager_update.install_tag("v99.0.0", False, True)
+                install.assert_not_called()
+                self.assertEqual(list(backups.iterdir()), [previous])
 
     def test_release_source_requires_bootstrap(self) -> None:
         self.assertIn("bootstrap.sh", manager_update.SOURCE_ITEMS)
@@ -184,6 +295,8 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
     def setUp(self):
         self.server = Sandbox().__enter__()
         self.addCleanup(self.server.__exit__, None, None, None)
+        # В этих тестах runner.py содержит только маркер установленного поколения.
+        self.enterContext(mock.patch.object(manager_update, "check_backup_package"))
         self.package = self.server.paths.lib_dir / "xray_vps_manager"
         self.sync = (str(self.server.paths.sbin_dir / "xray-vps-manager"), "units", "sync")
         self.check = (str(self.server.paths.sbin_dir / "xray-test"),)
@@ -218,7 +331,34 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
         (package / "system").mkdir(parents=True)
         (package / "system" / "units.py").write_text("# generator\n")
         (package / "runner.py").write_text(version)
+        (package / "__init__.py").write_text(f'__version__ = "{xray_vps_manager.__version__}"\n')
         return root
+
+    def test_unfinished_backup_is_invisible_and_failed_copy_keeps_previous_backup(self):
+        previous = manager_update.create_backup("v80.0.0")
+
+        def fail_copy(*args, **kwargs):
+            self.assertEqual(manager_update.choose_backup(None), previous)
+            self.assertEqual([row[0] for row in manager_update.backup_rows()], [previous.name])
+            raise OSError("disk full")
+
+        with mock.patch.object(manager_update, "copy_known_items", side_effect=fail_copy):
+            with self.assertRaises(OSError):
+                manager_update.create_backup("v81.0.0")
+        self.assertEqual(list(manager_update.BACKUP_DIR.iterdir()), [previous])
+
+    def test_incomplete_or_mislabeled_backup_refuses_before_copy(self):
+        backup = manager_update.create_backup("v99.0.0")
+        package = backup / "package" / "xray_vps_manager"
+        with mock.patch.object(manager_update, "copy_known_items") as copy_files:
+            (package / "__init__.py").write_text('__version__ = "3.3.3"\n')
+            with self.assertRaises(manager_update.ManagerUpdateError):
+                manager_update.restore_backup(backup)
+            (backup / "manifest.json").unlink()
+            (package / "__init__.py").write_text("# partial")
+            with self.assertRaises(manager_update.ManagerUpdateError):
+                manager_update.restore_backup(backup)
+            copy_files.assert_not_called()
 
     def run_update(self):
         release = self.make_release("new")
@@ -338,6 +478,7 @@ class WrapperInterpreterTests(unittest.TestCase):
     WRAPPERS = ("xray-menu", "xray-manager-update")
 
     def setUp(self) -> None:
+        self.enterContext(mock.patch.object(manager_update, "check_backup_package"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -455,7 +596,7 @@ class WrapperInterpreterTests(unittest.TestCase):
     def test_update_without_python312_keeps_env_shebang_and_warns(self) -> None:
         # Существующая установка на старой ОС: обновление не падает, код по-прежнему совместим с 3.9.
         write_fake_python(self.bin / "python3", "3.9.18")
-        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 1\n"})
+        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 1\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
         self.server_env.write_text("SERVER_NAME=Virei\n", encoding="utf-8")
 
         output = io.StringIO()
@@ -555,8 +696,8 @@ class WrapperInterpreterTests(unittest.TestCase):
         python312 = write_fake_python(self.bin / "python3.12", "3.12.3")
         self.server_env.write_text("SERVER_NAME=Virei\n", encoding="utf-8")
         make_tree(self.sbin, {wrapper: ENV_WRAPPER for wrapper in self.WRAPPERS})
-        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n"})
-        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 2\n"})
+        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
+        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 2\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
 
         output = io.StringIO()
         with redirect_stdout(output):
@@ -591,7 +732,7 @@ class WrapperInterpreterTests(unittest.TestCase):
         python312 = write_fake_python(self.bin / "python3.12", "3.12.3")
         self.server_env.write_text(f"MANAGER_PYTHON={runtime}\n", encoding="utf-8")
         make_tree(self.sbin, {wrapper: ENV_WRAPPER for wrapper in self.WRAPPERS})
-        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n"})
+        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
 
         with redirect_stdout(io.StringIO()):
             manager_update.install_wrappers(self.release)
@@ -608,8 +749,8 @@ class WrapperInterpreterTests(unittest.TestCase):
         python312 = write_fake_python(self.bin / "python3.12", "3.12.3")
         self.server_env.write_text("SERVER_NAME=Virei\n", encoding="utf-8")
         make_tree(self.sbin, {wrapper: ENV_WRAPPER for wrapper in self.WRAPPERS})
-        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n"})
-        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 2\n"})
+        make_tree(self.root / "lib" / "xray_vps_manager", {"runner.py": "value = 1\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
+        make_tree(self.release / "xray_vps_manager", {"runner.py": "value = 2\n", "__init__.py": f'__version__ = "{xray_vps_manager.__version__}"\n'})
 
         with redirect_stdout(io.StringIO()):
             before_switch = manager_update.create_backup("v2.2.0")
@@ -649,7 +790,7 @@ def make_tree(root: Path, files: dict) -> None:
 
 
 OLD_PACKAGE = {"runner.py": "value = 1\n", "cli.py": "cli = 1\n", "legacy.py": "old = 1\n"}
-NEW_PACKAGE = {"runner.py": "value = 2\n", "cli.py": "cli = 2\n", "core/fs.py": "fs = 2\n"}
+NEW_PACKAGE = {"__init__.py": '__version__ = "3.3.4"\n', "runner.py": "value = 2\n", "cli.py": "cli = 2\n", "core/fs.py": "fs = 2\n"}
 
 
 class PackageReplacementTests(unittest.TestCase):
@@ -827,7 +968,8 @@ class PackageReplacementTests(unittest.TestCase):
         make_tree(backup / "package" / "xray_vps_manager", NEW_PACKAGE)
         observed, copytree_patch, rename_patch = self.observe_package_operations()
 
-        with copytree_patch, rename_patch:
+        with copytree_patch, rename_patch, mock.patch.object(manager_update, "check_backup_package"), \
+             mock.patch.object(manager_update, "compatible_rollback"):
             manager_update.restore_backup(backup)
 
         self.assert_live_package_always_complete(observed)

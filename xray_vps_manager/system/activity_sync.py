@@ -10,7 +10,7 @@ def sync(log):
     with activity_lock(purpose="activity sync"):
         result = sync_activity(log)
     try:
-        backup = reconcile_xray_config()
+        backup = reconcile_xray_config(periodic=True)
         if backup:
             log(f"Activity blocklist routing synced. Backup: {backup}")
     except ManagerError:

@@ -31,7 +31,7 @@ stderr:
 processes:
 ["/usr/local/bin/xray", "x25519"]
 ["openssl", "rand", "-hex", "8"]
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -102,7 +102,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000001
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -141,7 +141,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000002
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -174,7 +174,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000003
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -236,7 +236,7 @@ stderr:
 
 processes:
 ["caddy", "validate", "--config", "<CADDY_CANDIDATE>/Caddyfile"]
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -320,7 +320,7 @@ stderr:
 
 processes:
 ["caddy", "validate", "--config", "<CADDY_CANDIDATE>/Caddyfile"]
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -409,7 +409,7 @@ stderr:
 
 processes:
 ["caddy", "validate", "--config", "<CADDY_CANDIDATE>/Caddyfile"]
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -457,7 +457,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000007
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]
@@ -535,7 +535,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000008
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]

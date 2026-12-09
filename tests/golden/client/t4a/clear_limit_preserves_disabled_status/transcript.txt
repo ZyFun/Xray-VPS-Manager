@@ -14,7 +14,7 @@ Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
 stderr:
 
 processes:
-["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.json.tmp"]
+["<ROOT>/usr/local/bin/xray", "run", "-test", "-format", "json", "-config", "<ROOT>/usr/local/etc/xray/config.tmp.json"]
 ["systemctl", "stop", "xray"]
 ["systemctl", "reset-failed", "xray"]
 ["systemctl", "restart", "xray"]

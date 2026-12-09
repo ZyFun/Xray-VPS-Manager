@@ -38,7 +38,7 @@ def prepared_route(*, override=None):
         read = (*api, "bi", server, "-json", balancer)
         switch = (*api, "bo", server, "-b", balancer, "cascade-new")
         restore = (*api, "bo", server, "-b", balancer, override or "-r")
-        candidate = box.paths.config.with_suffix(".json.tmp")
+        candidate = box.paths.config.with_suffix(".tmp.json")
         check = (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate))
         runtime = {"override": override, "candidates": ["cascade-old"]}
 

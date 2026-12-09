@@ -544,7 +544,7 @@ class ApplyConfigRollbackTests(unittest.TestCase):
                 ('systemctl', action, 'xray'): systemctl for action in ('stop', 'reset-failed', 'restart')})
             box.processes.script({
                 ('systemctl', 'show', '--property=ActiveState,SubState,NRestarts', 'xray'): systemctl,
-                (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): box.processes.ok(),
+                (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.tmp.json'))): box.processes.ok(),
                 (str(box.paths.xray_bin), 'run', '-test', '-config', str(box.paths.config)): box.processes.ok()})
             stack.enter_context(mock.patch.object(systemd, 'time', clock))
             stack.enter_context(mock.patch.object(process.socket, 'create_connection', side_effect=open_socket))
@@ -635,7 +635,7 @@ class WarpProbeStartFailureTests(unittest.TestCase):
         def show(command, **kwargs):
             return box.processes.ok(show_output('failed', 'failed') if state[0] else show_output())
         box.processes.script({
-            (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): box.processes.ok(),
+            (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.tmp.json'))): box.processes.ok(),
             'systemctl stop xray': box.processes.ok(),
             'systemctl reset-failed xray': box.processes.ok(),
             'systemctl restart xray': restart,

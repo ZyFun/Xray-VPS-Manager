@@ -118,7 +118,7 @@ class RoutingT6Tests(TestCase):
         self.path = self.box.paths.config
         self.profile = self.box.paths.warp_dir / "wgcf-profile.conf"
         self.processes = self.box.processes
-        self.candidate = self.path.with_suffix(".json.tmp")
+        self.candidate = self.path.with_suffix(".tmp.json")
         self.validate_candidate = (
             str(self.box.paths.xray_bin), "run", "-test", "-format", "json",
             "-config", str(self.candidate),
