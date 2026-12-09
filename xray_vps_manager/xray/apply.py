@@ -14,6 +14,7 @@ from subprocess import CalledProcessError, TimeoutExpired
 
 from xray_vps_manager.core import clock, fs, paths, process, systemd
 from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ManagerError, ProbePortConflict
+from xray_vps_manager.xray import invariants
 from xray_vps_manager.xray.config import parse_config
 
 CONFIG_BACKUP_KEEP = 20
@@ -320,7 +321,6 @@ def _apply_config(final_config: Callable[[], dict], *, restart: bool,
                   on_applied: Callable[[ApplyResult], None] | None = None,
                   before_install: Callable[[], None] | None = None, durable: bool = False,
                   expected_original: bytes | None = None, rewrite_identical: bool = False) -> ApplyResult:
-    from xray_vps_manager.xray import invariants
 
     path = paths.paths().config
     backup = None

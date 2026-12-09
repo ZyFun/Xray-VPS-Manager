@@ -78,7 +78,7 @@ def _entries(original):
         return repository.list_blocks(connection), repository.active_blocks(connection, utc_stamp()), blocklist_history.read(connection, original)
 
 
-def _prepare(package, version="3.3.3"):
+def _prepare(package, version="3.3.3", *, before_restart=None):
     original, config = read_config_snapshot(paths().config)
     known, active, prior = _entries(original)
     owned = []
@@ -96,20 +96,19 @@ def _prepare(package, version="3.3.3"):
         raise ValidationError(f"Конфигурация несовместима с менеджером {version}.", detail=result.stderr.strip())
     if changed:
         applied, installed_record = blocklist_history.apply(original, prior, owned,
-            lambda: apply_config(config, durable=True, expected_original=original), handoff=version)
+            lambda: apply_config(config, durable=True, expected_original=original, before_install=before_restart), handoff=version)
         return applied, owned, prior[0], installed_record
     test_config_file()
     installed_record = blocklist_history.settle(prior[0], handoff=version, rollback_proof=blocklist_history.proof_for(original, previous))
-    if installed_record != prior[0]:
-        return None, None, prior[0], installed_record
-    return None
+    return None, None, prior[0], installed_record
 
 
 def _undo(preparation):
     applied, owned, prior_record, installed_record = preparation
     with manager_lock(purpose="blocklist rollback compensation"):
         if applied is None:
-            blocklist_history.restore_handoff(installed_record, prior_record)
+            if installed_record != prior_record:
+                blocklist_history.restore_handoff(installed_record, prior_record)
             return
         original, config = read_config_snapshot(paths().config)
         if original == applied.installed_bytes:
@@ -127,17 +126,72 @@ def _undo(preparation):
             lambda: apply_config(config, expected_original=original, durable=True))
 
 
+def require_reinstall_without_handoff():
+    """Вернуть один прежний пакет можно лишь при отсутствии незавершённого понижения."""
+    with manager_lock(purpose="проверка прерванной замены менеджера"):
+        original = paths().config.read_bytes()
+        with closing(database.connect(read_only=True)) as connection:
+            record, _ = blocklist_history.read(connection, original)
+        data = json.loads(record[0]) if record is not None else {}
+        if "handoff" in data and "source" not in data:
+            raise ConflictError("Правила переданы прежней версии. Выполните --rollback с именем исходной копии.")
+
+
+def recover_interrupted_writer(interrupted_target, restore_files, *, live_version=None, protected_handoff=None,
+                               previous_writer=False):
+    """Проверить итоговый маршрут до копирования и удерживать блокировку до его применения."""
+    with manager_lock(purpose="восстановление подтверждённых правил 3.3.5"):
+        if not paths().manager_db.is_file():
+            raise ConflictError("Для проверки правил перед восстановлением нужна исходная manager.db.")
+        original, config = read_config_snapshot(paths().config)
+        known, active, prior = _entries(original)
+        if protected_handoff is not None:
+            target, expected = protected_handoff
+            if live_version not in (None, "3.3.5", target) or prior[0] != expected:
+                raise ConflictError("Поколение пакета или запись передачи изменились в окне понижения.")
+            interrupted_target = target
+        elif previous_writer and not interrupted_target and prior[0]:
+            # .old подтверждает прерванную замену 3.3.5; .new мог быть частично очищен.
+            # Позиции правил и точные байты проверяет interrupted_handoff_rules.
+            data = json.loads(prior[0][0])
+            if "rollback" in data:
+                interrupted_target = data["handoff"]
+            elif "source" in data:
+                interrupted_target = "3.3.5"
+        elif live_version is not None:
+            # Если пакет уже установлен, каталоги перестали доказывать направление
+            # предыдущего обмена. Сохранённая проверка source допускает переустановку.
+            interrupted_target = live_version
+            if live_version != "3.3.5":
+                raise ConflictError("Для перехода со старой версии проверьте работающий менеджер программой обновления на 3.3.5.")
+        owned = blocklist_history.interrupted_handoff_rules(prior[0], original, config, interrupted_target)
+        if owned is None:
+            confirmed = blocklist_history.owned_for_sync(prior, config, known, active)
+            blocklist_history.preview_sync(config, active, known, confirmed)
+            test_config_file()
+            if paths().config.read_bytes() != original:
+                raise ConflictError("Конфигурация изменилась при проверке аварийного возврата.")
+            restore_files()
+            return
+        candidate, written = blocklist_history.preview_sync(config, active, known, owned)
+        blocklist_history.apply(original, prior, written,
+            lambda: apply_config(candidate, durable=True, expected_original=original, before_install=restore_files,
+                                 rewrite_identical=True, restart=repr(config) != repr(candidate)))
+
+
 @contextmanager
-def compatible_rollback(package, installed, version):
+def compatible_rollback(package, installed, version, *, before_restart=None, capture_handoff=None):
     """Под manager-update.lock проверяем цель до первого копирования; при отказе возвращаем маршруты."""
     with ExitStack() as switch:
         preparation = None
         if version in ("3.3.3", "3.3.4"):
             switch.enter_context(manager_lock(purpose=f"blocklist rollback {version}"))
-            preparation = _prepare(package, version)
+            preparation = _prepare(package, version, before_restart=before_restart)
+            if capture_handoff is not None:
+                capture_handoff((version, preparation[3]))
         try:
             yield switch.close
         except BaseException as error:
-            if preparation and (installed / "routing" / "blocklist_rollback.py").is_file():
+            if capture_handoff is None and preparation and (installed / "routing" / "blocklist_rollback.py").is_file():
                 compensate(error, [("Правила блокировки прежней версии", lambda: _undo(preparation))])
             raise

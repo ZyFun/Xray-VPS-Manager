@@ -4,7 +4,7 @@ import sys
 from copy import deepcopy
 from unittest import TestCase, mock
 
-from tests.support.sandbox import Sandbox
+from tests.support.sandbox import ProcessResult, Sandbox
 from tests.test_routing_apply_compensation import free_lock, runtime
 from xray_vps_manager.activity import blocklist as activity
 from xray_vps_manager.commands import manager_update
@@ -12,7 +12,7 @@ from xray_vps_manager.routing import blocklist as current_rules, blocklist_histo
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import settings
 from xray_vps_manager.core.locks import manager_update_lock
-from xray_vps_manager.core.errors import ApplyConfigError, ConflictError
+from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, StateError
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.apply import ApplyResult
 
@@ -47,6 +47,197 @@ def current_owned(box):
 
 
 class BlocklistRollbackTests(TestCase):
+    def test_recovering_335_cancels_only_the_proven_interrupted_handoff(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            written = current_owned(box)
+            original = box.paths.config.read_bytes()
+            record = save_owned(written)
+            handoff = history.settle(record, handoff="3.3.4", rollback_proof=history.proof_for(original, written))
+            for target, content in (("3.3.3", original), ("3.3.4", original + b"\n")):
+                box.paths.config.write_bytes(content)
+                with self.assertRaisesRegex(ConflictError, "прерванного перехода"):
+                    rollback.recover_interrupted_writer(target, lambda: self.fail("Конфликт пропустил замену пакета"))
+                with database.session() as db:
+                    self.assertEqual(settings.get_metadata_record(db, history.KEY), handoff)
+            box.paths.config.write_bytes(original)
+            def restore():
+                self.assertEqual(current_owned(box), written)
+            rollback.recover_interrupted_writer("3.3.4", restore)
+            self.assertIsNone(current_rules.reconcile_xray_config())
+            item, _ = current_rules.add_block("192.0.2.21")
+            current_rules.delete_block(item["id"])
+            self.assertEqual(current_owned(box), written)
+
+    def test_failed_file_restore_retains_handoff_for_retry_after_operator_edit(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            written = current_owned(box)
+            original = box.paths.config.read_bytes()
+            handoff = history.settle(save_owned(written), handoff="3.3.4",
+                                     rollback_proof=history.proof_for(original, written))
+            def disk_full():
+                raise OSError("disk full")
+            with self.assertRaises(StateError) as failure:
+                rollback.recover_interrupted_writer("3.3.4", disk_full)
+            self.assertIsInstance(failure.exception.__cause__, OSError)
+            with database.session() as db:
+                self.assertEqual(settings.get_metadata_record(db, history.KEY), handoff)
+            box.paths.config.write_bytes(original + b"\n")
+            for live_version in (None, "3.3.5"):
+                with self.assertRaises(ConflictError):
+                    rollback.recover_interrupted_writer("3.3.4", self.fail, live_version=live_version)
+
+    def test_named_return_after_crash_between_before_marker_and_copy(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            owned = current_owned(box)
+            original = box.paths.config.read_bytes()
+            proof = history.proof_for(original, owned)
+            record = history.settle(save_owned(owned), handoff="3.3.4", rollback_proof=proof)
+            with database.write_session() as db:
+                settings.set_metadata(db, history.KEY, json.dumps({**json.loads(record[0]), "before": proof["sha256"]}))
+            copy = mock.Mock()
+            rollback.recover_interrupted_writer("3.3.4", copy)
+            copy.assert_called_once_with()
+            self.assertEqual(current_owned(box), owned)
+            self.assertIsNone(current_rules.reconcile_xray_config())
+
+    def test_partial_new_directory_keeps_confirmed_handoff_for_named_restore(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            owned = current_owned(box)
+            original = box.paths.config.read_bytes()
+            history.settle(save_owned(owned), handoff="3.3.4", rollback_proof=history.proof_for(original, owned))
+            with self.assertRaisesRegex(ConflictError, "--rollback"):
+                rollback.require_reinstall_without_handoff()
+            box.paths.config.write_bytes(original + b"\n")
+            with self.assertRaises(ConflictError):
+                rollback.recover_interrupted_writer("", self.fail, previous_writer=True)
+            box.paths.config.write_bytes(original)
+            restored = mock.Mock()
+            rollback.recover_interrupted_writer("", restored, previous_writer=True)
+            restored.assert_called_once_with()
+            self.assertEqual(current_owned(box), owned)
+            rollback.require_reinstall_without_handoff()
+
+    def test_named_return_checks_xray_before_installing_files_with_live_335(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            command = (str(box.paths.xray_bin), "run", "-test", "-config", str(box.paths.config))
+            box.processes.script({command: ProcessResult(returncode=1, stderr="отклонён Xray")})
+            copy = mock.Mock()
+            with self.assertRaises(rollback.process.ProcessCommandError):
+                rollback.recover_interrupted_writer("", copy, live_version="3.3.5")
+            copy.assert_not_called()
+
+    def test_interrupted_same_version_reinstall_preserves_source_until_first_sync(self):
+        with Sandbox() as box, runtime(box):
+            _, marker = certify(box, "3.3.4")
+            restored = mock.Mock()
+            rollback.recover_interrupted_writer("3.3.5", restored)
+            restored.assert_called_once_with()
+            with database.session() as db:
+                self.assertEqual(settings.get_metadata_record(db, history.KEY), marker)
+            rollback.recover_interrupted_writer("", restored, previous_writer=True)
+            self.assertEqual(restored.call_count, 2)
+            with database.session() as db:
+                self.assertEqual(settings.get_metadata_record(db, history.KEY), marker)
+
+    def test_corrupt_proof_cannot_claim_operator_rule_by_index(self):
+        with Sandbox() as box, runtime(box):
+            config = box.config()
+            config["routing"]["rules"].append(DOMAIN)
+            box.paths.config.write_text(json.dumps(config))
+            original = box.paths.config.read_bytes()
+            confirmed = history.proof_for(original, [])
+            for kind in ("rollback", "source"):
+                for legacy in (True, False):
+                    with self.subTest(kind=kind, legacy=legacy):
+                        proof = {**confirmed, "indices": [len(config["routing"]["rules"]) - 1]}
+                        if legacy:
+                            del proof["selectionSha256"]
+                        with database.write_session() as db:
+                            settings.set_metadata(db, history.KEY, json.dumps({
+                                "version": 1, "rules": [], "handoff": "3.3.4", kind: proof}))
+                        with self.assertRaisesRegex(ConflictError, "привязка"):
+                            rollback.recover_interrupted_writer("", self.fail, previous_writer=True)
+                        self.assertEqual(box.paths.config.read_bytes(), original)
+
+    def test_obsolete_saved_rule_does_not_certify_legacy_index_even_on_recheck(self):
+        with Sandbox() as box, runtime(box):
+            activity.add_block("active.example")
+            operator = {**DOMAIN, "domain": ["domain:former.example"]}
+            active = {**DOMAIN, "domain": ["domain:active.example"]}
+            config = box.config()
+            rules = config["routing"]["rules"]
+            rules.extend([operator, active])
+            box.paths.config.write_text(json.dumps(config))
+            original = box.paths.config.read_bytes()
+            old = {"sha256": hashlib.sha256(original).hexdigest(), "indices": [rules.index(operator)]}
+            for kind in ("source", "rollback"):
+                with self.subTest(kind=kind), database.write_session() as db:
+                    settings.set_metadata(db, history.KEY, json.dumps({
+                        "version": 1, "rules": [operator], "handoff": "3.3.3", kind: old}))
+                with self.assertRaises(ConflictError):
+                    rollback.recover_interrupted_writer("", self.fail, previous_writer=True)
+                with self.assertRaises(ConflictError):
+                    certify(box, "3.3.3")
+                self.assertEqual(box.paths.config.read_bytes(), original)
+
+    def test_legacy_empty_source_survives_partial_reinstall_until_first_sync(self):
+        for version in ("3.3.3", "3.3.4"):
+            with self.subTest(version=version), Sandbox() as box, runtime(box):
+                original = box.paths.config.read_bytes()
+                source = {"sha256": hashlib.sha256(original).hexdigest(), "indices": []}
+                with database.write_session() as db:
+                    settings.set_metadata(db, history.KEY, json.dumps({
+                        "version": 1, "rules": None, "handoff": version, "source": source}))
+                    marker = settings.get_metadata_record(db, history.KEY)
+                restored = mock.Mock()
+                rollback.recover_interrupted_writer("", restored, previous_writer=True)
+                restored.assert_called_once_with()
+                with database.session() as db:
+                    self.assertEqual(settings.get_metadata_record(db, history.KEY), marker)
+                current_rules.reconcile_xray_config()
+                self.assertEqual(current_owned(box), [])
+
+    def test_original_335_policy_is_applied_as_part_of_named_restore(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            initial = current_owned(box)
+            config = box.config()
+            bypass = {**CUSTOM, "domain": DOMAIN["domain"]}
+            config["routing"]["rules"].insert(1, bypass)
+            legacy = []
+            blocklist.prepare_legacy_rules(config, ITEMS[:1], ITEMS[:1], owned=initial, written=legacy)
+            box.paths.config.write_text(json.dumps(config))
+            original = box.paths.config.read_bytes()
+            history.settle(save_owned(legacy), handoff="3.3.3", rollback_proof=history.proof_for(original, legacy))
+            def restore():
+                self.assertEqual(box.paths.config.read_bytes(), original)
+            rollback.recover_interrupted_writer("3.3.3", restore)
+            active = current_owned(box)
+            self.assertTrue(active)
+            self.assertLess(box.config()["routing"]["rules"].index(active[0]), box.config()["routing"]["rules"].index(bypass))
+            self.assertIsNone(current_rules.reconcile_xray_config())
+
+    def test_changed_legacy_config_recovers_exec_stop_after_validation_before_restart(self):
+        with Sandbox() as box, runtime(box):
+            current_rules.add_block("blocked.example")
+            box.processes.script({(sys.executable, "-I", "-B", "-c", rollback._CHECK_333, str(box.root.parent)):
+                                  box.processes.result()})
+            original = box.paths.config.read_bytes()
+            calls = []
+            def recover():
+                self.assertEqual(box.paths.config.read_bytes(), original)
+                calls.append("recover")
+            with mock.patch.object(rollback, "apply_config", wraps=rollback.apply_config) as apply:
+                with rollback.compatible_rollback(box.root, box.root, "3.3.3", before_restart=recover):
+                    self.assertEqual(calls, ["recover"])
+                    self.assertEqual(apply.call_args.kwargs["before_install"], recover)
+            self.assertNotEqual(box.paths.config.read_bytes(), original)
+
     def test_only_managed_rules_change_and_second_pass_preserves_result(self):
         service = {"type": "field", "inboundTag": ["telegram-bot-socks"], "outboundTag": "direct"}
         other = {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"}
@@ -453,7 +644,9 @@ class BlocklistRollbackTests(TestCase):
             box.paths.config.write_text(json.dumps(config))
             original = box.paths.config.read_bytes()
             for operation in (current_rules.reconcile_xray_config, lambda: current_rules.delete_block(entries[0]["id"]),
-                              lambda: rollback._prepare(box.root, "3.3.3")):
+                              lambda: rollback._prepare(box.root, "3.3.3"),
+                              lambda: rollback.recover_interrupted_writer("", self.fail, live_version="3.3.5"),
+                              lambda: rollback.recover_interrupted_writer("3.3.3", self.fail)):
                 with self.assertRaisesRegex(ConflictError, "исходной версии"):
                     operation()
             self.assertEqual(box.paths.config.read_bytes(), original)
@@ -513,7 +706,7 @@ class BlocklistRollbackTests(TestCase):
             with database.session() as connection:
                 record, rules = history.read(connection, original)
             self.assertEqual(json.loads(record[0]), {"version": 1, "rules": None, "handoff": "3.3.4",
-                                                   "rollback": {"sha256": hashlib.sha256(original).hexdigest(), "indices": []}})
+                                                   "rollback": history.proof_for(original, [])})
             self.assertIsNone(rules)
 
     def test_handoff_refuses_mixed_new_ip_and_operator_overlap(self):

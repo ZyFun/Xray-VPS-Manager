@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 import warnings
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -27,6 +27,38 @@ from xray_vps_manager.core import paths as core_paths
 
 
 class ManagerUpdateTests(unittest.TestCase):
+    def test_cold_manager_update_loads_its_config_validator_before_switch(self):
+        code = (
+            "import sys, inspect; sys.path.insert(0, sys.argv[1]); "
+            "from xray_vps_manager.runner import command_main; command_main('manager-update'); "
+            "validator = sys.modules['xray_vps_manager.xray.invariants'].validate; "
+            "inspect.signature(validator).bind({}, previous_config={})"
+        )
+        subprocess.run([sys.executable, "-IB", "-c", code, str(Path(__file__).resolve().parents[1])], check=True)
+
+    def test_exec_stop_recovery_loads_the_old_command_before_restoring_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = root / "lib/xray_vps_manager"
+            previous = package.with_suffix(".old")
+            previous.mkdir(parents=True)
+            (previous / "__init__.py").touch()
+            dispatch = previous / "runner.py"
+            wrapper = root / "xray-traffic-sync"
+            source = Path(__file__).resolve().parents[1] / wrapper.name
+            wrapper.write_bytes(b"#!" + os.fsencode(sys.executable) + b"\n" + source.read_bytes().split(b"\n", 1)[1])
+            wrapper.chmod(0o755)
+            with mock.patch.multiple(manager_update, MANAGER_PACKAGE_DIR=package, SBIN_DIR=root):
+                dispatch.write_text("def command_main(name):\n    return print\n")
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "ExecStop"):
+                    manager_update.recover_traffic_sync_package()
+                self.assertFalse(package.exists())
+                dispatch.write_text("def command_main(name):\n    return print if name == 'traffic-sync' else None\n"
+                                    "def run_command(name):\n    return command_main(name)()\n")
+                manager_update.recover_traffic_sync_package()
+                self.assertTrue((package / "runner.py").is_file())
+                self.assertFalse(previous.exists())
+
     def test_usage_shows_current_release_tag(self) -> None:
         """XR-REV-026: пример обновления использует версию установленного пакета."""
         example = f"  xray-manager-update --update v{xray_vps_manager.__version__}"
@@ -307,6 +339,7 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
             manager_update.install_release_source(old)
         self.server.processes.executables["systemctl"] = "/bin/systemctl"
         responses = {
+            (str(self.server.paths.xray_bin), "run", "-test", "-config", str(self.server.paths.config)): ProcessResult(),
             ("/bin/systemctl", "daemon-reload"): ProcessResult(),
             ("/bin/systemctl", "reset-failed", *manager_update.MANAGER_SYSTEMD_UNITS): ProcessResult(),
             (str(self.server.paths.sbin_dir / "xray-vps-manager"), "--help"): ProcessResult(),
@@ -360,13 +393,112 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
                 manager_update.restore_backup(backup)
             copy_files.assert_not_called()
 
-    def run_update(self):
+    def run_update(self, tag="v99.0.0", *options):
         release = self.make_release("new")
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w:gz") as archive:
             archive.add(release, arcname="release")
-        self.server.http.script({manager_update.release_archive_url("v99.0.0"): data.getvalue()})
-        return self.server.run_cli("manager-update", "--update", "v99.0.0")
+        self.server.http.script({manager_update.release_archive_url(tag): data.getvalue()})
+        return self.server.run_cli("manager-update", "--update", tag, *options)
+
+    def test_force_reinstall_after_interrupted_swap_backs_up_previous_package(self):
+        self.package.rename(self.package.with_suffix(".old"))
+        pending = self.package.with_suffix(".new")
+        pending.mkdir()
+        (pending / "runner.py").write_text("interrupted")
+        result = self.run_update("v" + xray_vps_manager.__version__, "--force")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        backup = manager_update.choose_backup(None)
+        self.assertEqual((backup / "package/xray_vps_manager/runner.py").read_text(), "old")
+        self.assertEqual((self.package / "runner.py").read_text(), "new")
+        self.assertFalse(pending.exists())
+
+    def test_same_tag_restores_interrupted_package_before_already_installed_message(self):
+        previous = self.package.with_suffix(".old")
+        self.package.rename(previous)
+        pending = self.package.with_suffix(".new")
+        pending.mkdir()
+        with mock.patch("xray_vps_manager.core.fs._remove_tree", side_effect=OSError("busy")):
+            failed = self.server.run_cli("manager-update", "--update", "v" + xray_vps_manager.__version__)
+        self.assertNotEqual(failed.exit_code, 0)
+        self.assertTrue(previous.is_dir())
+        self.assertFalse(self.package.exists())
+        result = self.server.run_cli("manager-update", "--update", "v" + xray_vps_manager.__version__)
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual((self.package / "runner.py").read_text(), "old")
+        self.assertFalse(pending.exists())
+        self.assertFalse(manager_update.BACKUP_DIR.exists())
+
+    def test_interrupted_cross_version_swap_requires_original_backup(self):
+        old = self.package.with_suffix(".old")
+        self.package.rename(old)
+        (manager_update.SOURCE_DIR / "xray_vps_manager/__init__.py").write_text('__version__ = "3.3.4"\n')
+        result = self.server.run_cli("manager-update", "--update", "v" + xray_vps_manager.__version__, "--force")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("--rollback", result.stderr)
+        self.assertFalse(self.package.exists())
+        self.assertEqual((old / "runner.py").read_text(), "old")
+        self.assertFalse(manager_update.BACKUP_DIR.exists())
+
+    def test_restored_bundle_does_not_erase_pending_downgrade_evidence(self):
+        previous = self.package.with_suffix(".old")
+        self.package.rename(previous)
+        pending = self.package.with_suffix(".new")
+        pending.mkdir()
+        (pending / "__init__.py").write_text('__version__ = "3.3.4"\n')
+        with self.assertRaisesRegex(manager_update.ManagerUpdateError, "--rollback"):
+            manager_update.install_tag("3.3.5", force=False, run_xray_test=False)
+        self.assertEqual(manager_update.package_version(previous), "3.3.5")
+        self.assertEqual(manager_update.package_version(pending), "3.3.4")
+        self.assertFalse(self.package.exists())
+
+    def test_partial_new_and_handoff_without_proof_refuse_before_same_tag_message(self):
+        from xray_vps_manager.db import database
+        from xray_vps_manager.db.repositories import settings
+        from xray_vps_manager.routing import blocklist_history
+        previous = self.package.with_suffix(".old")
+        self.package.rename(previous)
+        pending = self.package.with_suffix(".new")
+        pending.mkdir()
+        with database.write_session() as db:
+            settings.set_metadata(db, blocklist_history.KEY, json.dumps({"version": 1, "rules": [], "handoff": "3.3.4"}))
+        result = self.server.run_cli("manager-update", "--update", "v3.3.5")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("--rollback", result.stderr)
+        self.assertTrue(previous.is_dir() and pending.is_dir())
+        self.assertFalse(self.package.exists())
+
+    def test_diagnostic_failure_on_installed_old_version_returns_335_inside_window(self):
+        from tests.test_routing_apply_compensation import free_lock, runtime
+        from xray_vps_manager.routing import blocklist_rollback as rollback
+        for version, script in (("3.3.3", rollback._CHECK_333), ("3.3.4", rollback._CHECK_334)):
+            release = self.make_release(version)
+            (release / "xray_vps_manager/__init__.py").write_text(f'__version__ = "{version}"\n')
+            self.server.processes.script({(sys.executable, "-I", "-B", "-c", script, str(release)): ProcessResult()})
+            observed = []
+            @contextmanager
+            def window(runtime_path, target, *, resume):
+                self.assertEqual(target, version)
+                try:
+                    yield 42
+                finally:
+                    self.assertTrue(free_lock(self.server.paths.manager_update_lock))
+                    observed.append(manager_update.package_version(self.package))
+            def diagnose(_):
+                observed.append(manager_update.package_version(self.package))
+                raise manager_update.ManagerUpdateError("отказ после установки")
+            with self.subTest(version=version), runtime(self.server), \
+                 mock.patch.object(manager_update, "require_root"), \
+                 mock.patch.object(manager_update, "download_release_archive"), \
+                 mock.patch.object(manager_update, "safe_extract_archive", return_value=release), \
+                 mock.patch.object(manager_update.transition_window, "check_units"), \
+                 mock.patch.object(manager_update.transition_window, "defer_jobs", side_effect=window), \
+                 mock.patch.object(manager_update.transition_window, "verify_window") as verify, \
+                 mock.patch.object(manager_update, "validate_installed_manager", side_effect=diagnose):
+                with self.assertRaisesRegex(manager_update.ManagerUpdateError, "^отказ после установки$"):
+                    manager_update.update_to_tag(version, force=True, run_xray_test=True)
+                self.assertEqual(observed, [version, "3.3.5"])
+                verify.assert_called_with(self.server.paths.run_dir, version, 42)
 
     def test_failed_rollback_sync_still_restarts_restored_package_and_keeps_original_failure(self):
         self.server.processes.script({
@@ -479,6 +611,9 @@ class WrapperInterpreterTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.enterContext(mock.patch.object(manager_update, "check_backup_package"))
+        # Набор проверяет shebang на отдельном дереве без установленных Xray и SQLite.
+        self.enterContext(mock.patch.object(manager_update, "recover_interrupted_writer",
+                                           side_effect=lambda target, restore, **kwargs: restore()))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()

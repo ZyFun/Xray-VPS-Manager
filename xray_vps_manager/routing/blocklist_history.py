@@ -28,9 +28,19 @@ def valid_positions(indices):
     return isinstance(indices, list) and all(type(i) is int and i >= 0 for i in indices) and indices == sorted(set(indices))
 
 
+def selection_digest(indices, selected):
+    value = json.dumps([indices, selected], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 def proof_for(original, owned):
     rules = effective_routing_field(parse_config(original), "rules", [])
-    return {"sha256": hashlib.sha256(original).hexdigest(), "indices": [i for i, rule in enumerate(rules) if rule in owned]}
+    indices = [i for i, rule in enumerate(rules) if rule in owned]
+    selected = [rules[i] for i in indices]
+    if len(selected) != len(owned) or any(selected.count(rule) != 1 for rule in owned):
+        raise ConflictError("Не подтверждено единственное положение каждого правила менеджера.")
+    return {"sha256": hashlib.sha256(original).hexdigest(), "indices": indices,
+            "selectionSha256": selection_digest(indices, selected)}
 
 
 def rules_at(config, proof):
@@ -38,6 +48,13 @@ def rules_at(config, proof):
         rules = effective_routing_field(config, "rules", [])
         selected = [rules[i] for i in proof["indices"]]
         if not all(blocklist.is_written_rule(rule) for rule in selected):
+            raise ValueError
+        if "selectionSha256" in proof:
+            if proof["selectionSha256"] != selection_digest(proof["indices"], selected):
+                raise ValueError
+        # Список rules мог устареть на прежней версии. Старые индексы без
+        # отпечатка доказывают лишь пустой набор при отсутствии подходящих правил.
+        elif selected or any(blocklist.is_written_rule(rule) for rule in rules):
             raise ValueError
         return selected
     except (IndexError, TypeError, ValueError) as error:
@@ -61,14 +78,16 @@ def read(connection, original, *, rechecking_version=None):
             raise ValueError
         if "rollback" in data:
             proof = data["rollback"]
-            if ("handoff" not in data or "source" in data or set(proof) != {"sha256", "indices"}
+            if ("handoff" not in data or "source" in data or set(proof) - {"sha256", "indices", "selectionSha256"}
                     or not re.fullmatch(r"[0-9a-f]{64}", proof["sha256"])
                     or not valid_positions(proof["indices"])):
                 raise ValueError
+            if "selectionSha256" not in proof:
+                rules_at(parse_config(original), proof)
         if "source" in data:
             source = data["source"]
             indices = source["indices"]
-            if ("handoff" not in data or set(source) - {"sha256", "indices", "routingSha256"} or not isinstance(indices, list)
+            if ("handoff" not in data or set(source) - {"sha256", "indices", "routingSha256", "selectionSha256"} or not isinstance(indices, list)
                     or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
                     or ("routingSha256" in source and not re.fullmatch(r"[0-9a-f]{64}", source["routingSha256"]))
                     or not valid_positions(indices)):
@@ -77,6 +96,8 @@ def read(connection, original, *, rechecking_version=None):
             matches_routes = "routingSha256" in source and source["routingSha256"] == rules_digest(parse_config(original))
             if not verified_again and not matches_routes and source["sha256"] != hashlib.sha256(original).hexdigest():
                 raise ConflictError("Конфигурация изменилась после проверки исходной версии. Сверьте правила до продолжения.")
+            if "selectionSha256" not in source or matches_routes or source["sha256"] == hashlib.sha256(original).hexdigest():
+                rules_at(parse_config(original), source)
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise ConflictError("В manager.db повреждена копия управляемых правил блокировки.") from error
     if "before" in data and data["before"] != hashlib.sha256(original).hexdigest():
@@ -127,6 +148,7 @@ def interrupted(record):
     return record is not None and bool(json.loads(record[0]).keys() & {"before", "source"})
 
 
+
 def settle(record, *, handoff=None, rollback_proof=None, db_path=None):
     if record is None and not handoff:
         return None
@@ -149,6 +171,34 @@ def restore_handoff(installed, prior):
     _write(installed, prior, None)
 
 
+def interrupted_handoff_rules(record, original, config, interrupted_target):
+    """Проверить происхождение правил без изменения записи до успешного возврата."""
+    if record is None:
+        return
+    data = json.loads(record[0])
+    if "handoff" not in data:
+        return
+    if "source" in data and interrupted_target == "3.3.5":
+        # До первой синхронизации сохраняется проверка исходной версии.
+        return
+    proof = data.get("rollback", {})
+    if interrupted_target != data["handoff"] or proof.get("sha256") != hashlib.sha256(original).hexdigest():
+        raise ConflictError("Не подтверждены правила прерванного перехода. Сверьте конфигурацию до замены пакета.")
+    return rules_at(config, proof)
+
+
+def preview_sync(config, active, known, owned):
+    preview = deepcopy(config)
+    generated = []
+    blocklist.sync_blocklist_rules(preview, active, known_items=known, owned=owned, written=generated)
+    ensure_api_rule_first(preview)
+    independent = [rule for rule in effective_routing_field(config, "rules", []) if rule not in owned]
+    after = [rule for rule in effective_routing_field(preview, "rules", []) if rule not in generated]
+    if repr(independent) != repr(after):
+        raise ConflictError("Синхронизация 3.3.5 изменит приоритет правила API. Сверьте маршруты до продолжения.")
+    return preview, generated
+
+
 def certify_source(config_path, db_path, version, digest):
     """Вызывается под блокировками установленного менеджера до замены его пакета."""
     original = config_path.read_bytes()
@@ -160,14 +210,7 @@ def certify_source(config_path, db_path, version, digest):
         known = activity_blocklist.list_blocks(connection)
         active = activity_blocklist.active_blocks(connection, utc_stamp())
     owned = blocklist.after_handoff(config, prior[1] or [], version, known, active)
-    preview = deepcopy(config)
-    generated = []
-    blocklist.sync_blocklist_rules(preview, active, known_items=known, owned=owned, written=generated)
-    ensure_api_rule_first(preview)
-    independent = [rule for rule in effective_routing_field(config, "rules", []) if rule not in owned]
-    after = [rule for rule in effective_routing_field(preview, "rules", []) if rule not in generated]
-    if repr(independent) != repr(after):
-        raise ConflictError("Первая синхронизация 3.3.5 изменит приоритет правила API. Сверьте маршруты до обновления.")
+    preview_sync(config, active, known, owned)
     data = _confirmed(prior[0])
     data.pop("rollback", None)
     data.update(handoff=version, source={**proof_for(original, owned), "routingSha256": rules_digest(config)})

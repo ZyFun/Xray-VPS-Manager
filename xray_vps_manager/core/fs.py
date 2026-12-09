@@ -90,6 +90,16 @@ def complete_line_batch(
                      cursor < file_end, truncated, partial_through)
 
 
+def recover_directory_swap(destination: Path, *, validate_old: Callable[[Path], None] | None = None) -> None:
+    """Вернуть ранее установленный каталог, если процесс прервался между переименованиями."""
+    old_dir = destination.with_name(destination.name + ".old")
+    if not _exists(destination) and _exists(old_dir):
+        if validate_old is not None:
+            validate_old(old_dir)
+        _remove_tree(destination.with_name(destination.name + ".new"))
+        os.rename(old_dir, destination)
+
+
 def replace_directory(source: Path, destination: Path, prepare: Optional[Callable[[Path], None]] = None) -> None:
     """Replace ``destination`` with a copy of ``source`` using two renames.
 
@@ -107,8 +117,7 @@ def replace_directory(source: Path, destination: Path, prepare: Optional[Callabl
     new_dir = destination.with_name(destination.name + ".new")
     old_dir = destination.with_name(destination.name + ".old")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if _exists(old_dir) and not _exists(destination):
-        os.rename(old_dir, destination)
+    recover_directory_swap(destination)
     _remove_tree(new_dir)
     _remove_tree(old_dir)
 

@@ -14,9 +14,27 @@ file = Path(__file__).resolve().parents[1] / "maintenance/update-to-3.3.5.py"
 spec = importlib.util.spec_from_file_location("update_window_335", file)
 window = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(window)
+control = window.window
 
 
 class UpdateWindowTests(TestCase):
+    def test_standalone_parent_downloads_checked_module_once_and_child_reuses_it(self):
+        import io
+        with mock.patch.object(window, "__file__", "/standalone/maintenance/update.py"), \
+             mock.patch.dict(window.os.environ, clear=True), \
+             mock.patch.object(window, "urlopen", return_value=io.BytesIO(window.window_bytes)) as fetch:
+            loaded, data = window.read_window_module()
+            self.assertEqual(loaded.WINDOW_JOBS, control.WINDOW_JOBS)
+            with mock.patch.object(window, "manager_python", return_value="/python"), \
+                 mock.patch.object(window.subprocess, "run") as launch:
+                window.launch_stock(Path("/package"), "3.3.4", 9)
+            with mock.patch.dict(window.os.environ, launch.call_args.kwargs["env"]):
+                self.assertEqual(window.read_window_module()[1], data)
+                window.os.environ[window.WINDOW_ENV] = "eA=="
+                with self.assertRaisesRegex(RuntimeError, "Контрольная сумма"):
+                    window.read_window_module()
+            fetch.assert_called_once()
+
     def test_native_preflight_rejection_precedes_backup_and_first_replacement(self):
         for version in ("3.3.3", "3.3.4"):
             with self.subTest(version=version), TemporaryDirectory() as tmp:
@@ -43,7 +61,7 @@ class UpdateWindowTests(TestCase):
                 root = Path(tmp)
                 runs = []
                 def permitted():
-                    with window.window_lock(root, "3.3.3").open() as handle:
+                    with control.window_lock(root, "3.3.3").open() as handle:
                         try:
                             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError:
@@ -60,17 +78,17 @@ class UpdateWindowTests(TestCase):
                         self.assertTrue(permitted())
                         runs.extend(args[2:])
 
-                with mock.patch.object(window, "loaded_condition", side_effect=condition), \
-                     mock.patch.object(window, "wait_idle"), \
+                with mock.patch.object(control, "loaded_condition", side_effect=condition), \
+                     mock.patch.object(control, "wait_idle"), \
                      mock.patch.object(window.subprocess, "run", side_effect=systemctl):
                     try:
-                        with window.defer_jobs(root, "3.3.3"):
+                        with control.defer_jobs(root, "3.3.3"):
                             self.assertFalse(permitted())
                             if not success:
                                 raise subprocess.CalledProcessError(1, "update")
                     except subprocess.CalledProcessError:
                         self.assertFalse(success)
-                self.assertEqual(runs, [job + ".service" for job in window.WINDOW_JOBS["3.3.3"]])
+                self.assertEqual(runs, [job + ".service" for job in control.WINDOW_JOBS["3.3.3"]])
                 self.assertEqual(list(root.rglob("*.conf")), [])
 
     def test_source_rejects_native_changes_even_if_old_function_reports_false(self):
@@ -110,15 +128,15 @@ class UpdateWindowTests(TestCase):
                 return True
             def during_update(path, version, fd):
                 self.assertEqual((path, version), (package, "3.3.4"))
-                self.assertTrue(window.os.path.samestat(window.os.fstat(fd), window.window_lock(root, version).stat()))
+                self.assertTrue(window.os.path.samestat(window.os.fstat(fd), control.window_lock(root, version).stat()))
                 self.assertEqual([p.parent.name for p in root.rglob("*.conf")], [traffic + ".service.d"])
                 self.assertEqual(command.call_args.args[0], ["systemctl", "daemon-reload"])
                 waited.assert_called_once_with((traffic,))
             with mock.patch.object(window, "PACKAGE", package), mock.patch.object(window, "RUNTIME", root), \
                  mock.patch.object(window.os, "geteuid", return_value=0), \
-                 mock.patch.object(window, "show", side_effect=["loaded", "active"]) as show, \
-                 mock.patch.object(window, "loaded_condition", side_effect=installed), \
-                 mock.patch.object(window, "wait_idle") as waited, \
+                 mock.patch.object(control, "show", side_effect=["loaded", "active"]) as show, \
+                 mock.patch.object(control, "loaded_condition", side_effect=installed), \
+                 mock.patch.object(control, "wait_idle") as waited, \
                  mock.patch.object(window.subprocess, "run") as command, \
                  mock.patch.object(window, "launch_stock", side_effect=during_update):
                 window.main()
@@ -131,16 +149,69 @@ class UpdateWindowTests(TestCase):
         service = "xray-traffic-sync.service"
         with TemporaryDirectory() as tmp:
             runtime = Path(tmp)
-            with mock.patch.object(window, "loaded_condition", return_value=True), \
-                 mock.patch.object(window, "show", side_effect=["active", "inactive", "inactive"]) as states, \
-                 mock.patch.object(window, "output", side_effect=["42 xray-traffic-sync.service start waiting", ""]) as queue, \
-                 mock.patch.object(window.time, "sleep"), mock.patch.object(window.subprocess, "run") as command:
-                with window.defer_jobs(runtime, "3.3.4"):
+            with mock.patch.object(control, "loaded_condition", return_value=True), \
+                 mock.patch.object(control, "show", side_effect=["active", "inactive", "inactive"]) as states, \
+                 mock.patch.object(control, "output", side_effect=["42 xray-traffic-sync.service start waiting", ""]) as queue, \
+                 mock.patch.object(control.time, "sleep"), mock.patch.object(window.subprocess, "run") as command:
+                with control.defer_jobs(runtime, "3.3.4"):
                     self.assertEqual(states.call_args_list, [mock.call(service, "ActiveState")] * 3)
                     self.assertEqual(queue.call_count, 2)
                     self.assertTrue(all(call.args[-1] == service for call in queue.call_args_list))
                     self.assertEqual(command.call_count, 1)
             self.assertEqual(command.call_args.args[0], ["systemctl", "start", "xray-traffic-sync.service"])
+
+    def test_skipped_diagnostics_preserve_inactive_timers_and_still_guard_their_services(self):
+        jobs = control.WINDOW_JOBS["3.3.3"]
+        def state(unit, field):
+            if field == "LoadState":
+                return "loaded"
+            return "active" if unit == jobs[1] + ".timer" else "inactive"
+        with TemporaryDirectory() as tmp, mock.patch.object(control, "show", side_effect=state), \
+             mock.patch.object(control, "loaded_condition", return_value=True), mock.patch.object(control, "wait_idle"), \
+             mock.patch.object(control.subprocess, "run") as command:
+            resume = control.check_units("3.3.3", require_active=False)
+            with control.defer_jobs(Path(tmp), "3.3.3", resume=resume):
+                self.assertEqual(len(list(Path(tmp).rglob("*.conf"))), 3)
+            self.assertEqual(command.call_args.args[0], ["systemctl", "start", jobs[1] + ".service"])
+
+    def test_failed_catchup_keeps_initial_diagnostic_and_names_the_service(self):
+        def systemctl(argv, **kwargs):
+            if argv[1] == "start":
+                raise subprocess.CalledProcessError(1, argv)
+        for original in ("отказ диагностики", None):
+            with self.subTest(original=original), TemporaryDirectory() as tmp, \
+                 mock.patch.object(control, "loaded_condition", return_value=True), \
+                 mock.patch.object(control, "wait_idle"), mock.patch.object(control.subprocess, "run", side_effect=systemctl):
+                with self.assertRaises(control.WindowCleanupError) as failure:
+                    with control.defer_jobs(Path(tmp), "3.3.4"):
+                        if original:
+                            raise RuntimeError(original)
+                self.assertIn("xray-traffic-sync.service", str(failure.exception))
+                if original:
+                    self.assertIn(original, str(failure.exception))
+                self.assertFalse(list(Path(tmp).rglob("*.conf")))
+
+    def test_standalone_prints_success_only_after_catchup(self):
+        for fails in (False, True):
+            events = []
+            def command(argv, **kwargs):
+                if argv[1] == "start":
+                    events.append("start")
+                    if fails:
+                        raise subprocess.CalledProcessError(1, argv)
+            with self.subTest(fails=fails), TemporaryDirectory() as tmp, \
+                 mock.patch.object(window, "RUNTIME", Path(tmp)), mock.patch.object(window, "preflight", return_value="3.3.4"), \
+                 mock.patch.object(window.os, "geteuid", return_value=0), mock.patch.object(control, "wait_idle"), \
+                 mock.patch.object(control, "loaded_condition", return_value=True), mock.patch.object(window, "launch_stock"), \
+                 mock.patch.object(control.subprocess, "run", side_effect=command), \
+                 mock.patch("builtins.print", side_effect=lambda message: events.append(message)):
+                if fails:
+                    with self.assertRaises(control.WindowCleanupError):
+                        window.main()
+                    self.assertEqual(events, ["start"])
+                else:
+                    window.main()
+                    self.assertEqual(events, ["start", "Xray VPS Manager обновлён до v3.3.5."])
 
     def test_cross_mount_staging_stays_outside_legacy_backup_list(self):
         with TemporaryDirectory() as directory:
@@ -224,21 +295,21 @@ class UpdateWindowTests(TestCase):
                     return "loaded"
                 return "inactive" if unit.startswith("xray-client-expire") else "active"
             with mock.patch.object(window, "PACKAGE", package), mock.patch.object(window.os, "geteuid", return_value=0), \
-                 mock.patch.object(window, "show", side_effect=show), mock.patch.object(window, "defer_jobs") as defer, \
+                 mock.patch.object(control, "show", side_effect=show), mock.patch.object(control, "defer_jobs") as defer, \
                  mock.patch.object(window.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
                 with self.assertRaisesRegex(RuntimeError, "client-expire"):
                     window.main()
                 defer.assert_not_called()
 
     def test_timeout_queues_due_jobs_without_waiting_again_for_stuck_job(self):
-        with TemporaryDirectory() as tmp, mock.patch.object(window, "loaded_condition", return_value=True), \
-             mock.patch.object(window, "wait_idle", side_effect=RuntimeError("таймаут")), \
+        with TemporaryDirectory() as tmp, mock.patch.object(control, "loaded_condition", return_value=True), \
+             mock.patch.object(control, "wait_idle", side_effect=RuntimeError("таймаут")), \
              mock.patch.object(window.subprocess, "run") as command:
             with self.assertRaisesRegex(RuntimeError, "таймаут"):
-                with window.defer_jobs(Path(tmp), "3.3.3"):
+                with control.defer_jobs(Path(tmp), "3.3.3"):
                     self.fail("обновлятор запущен при незавершённой службе")
             self.assertEqual(command.call_args.args[0], ["systemctl", "--no-block", "start",
-                                                         *(job + ".service" for job in window.WINDOW_JOBS["3.3.3"])])
+                                                         *(job + ".service" for job in control.WINDOW_JOBS["3.3.3"])])
 
     def test_existing_operator_dropin_is_preserved(self):
         with TemporaryDirectory() as tmp:
@@ -248,7 +319,7 @@ class UpdateWindowTests(TestCase):
             guard = directory / "95-virei-update-335-from-3.3.3.conf"
             guard.write_text("[Service]\nNice=5\n")
             with self.assertRaisesRegex(RuntimeError, "проверки"):
-                with window.defer_jobs(root, "3.3.3"):
+                with control.defer_jobs(root, "3.3.3"):
                     self.fail("чужой файл был принят за собственное условие")
             self.assertEqual(guard.read_text(), "[Service]\nNice=5\n")
 
@@ -259,7 +330,7 @@ class UpdateWindowTests(TestCase):
 import os, sys, runpy
 from pathlib import Path
 from unittest.mock import patch
-defer = runpy.run_path(sys.argv[1])['defer_jobs']
+defer = runpy.run_path(sys.argv[1])['window'].defer_jobs
 with patch('os.link', side_effect=lambda *args: os._exit(64)), patch('subprocess.run'):
     with defer(Path(sys.argv[2]), '3.3.4'):
         sys.exit(2)
@@ -267,9 +338,9 @@ with patch('os.link', side_effect=lambda *args: os._exit(64)), patch('subprocess
             result = subprocess.run([sys.executable, "-c", script, str(file), str(root)])
             self.assertEqual(result.returncode, 64)
             self.assertFalse(list(root.rglob("*.conf")))
-            with mock.patch.object(window, "loaded_condition", return_value=True), mock.patch.object(window, "wait_idle"), \
+            with mock.patch.object(control, "loaded_condition", return_value=True), mock.patch.object(control, "wait_idle"), \
                  mock.patch.object(window.subprocess, "run"):
-                with window.defer_jobs(root, "3.3.4"):
+                with control.defer_jobs(root, "3.3.4"):
                     guard, = root.rglob("*.conf")
                     self.assertIn("ExecCondition=/usr/bin/flock", guard.read_text())
             self.assertFalse(list(root.rglob("*.conf")))
