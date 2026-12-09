@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import os
 import pwd
 import re
@@ -90,6 +91,30 @@ def complete_line_batch(
                      cursor < file_end, truncated, partial_through)
 
 
+def tree_digest(stage: Path) -> str:
+    """Отпечаток имён, типов и содержимого файлов в частном снимке каталога."""
+    digest = hashlib.sha256()
+    for item in sorted(stage.rglob("*")):
+        name = item.relative_to(stage).as_posix().encode()
+        digest.update(len(name).to_bytes(8, "big") + name)
+        if item.is_dir():
+            digest.update(b"D")
+        else:
+            with item.open("rb") as handle:
+                digest.update(b"F" + hashlib.file_digest(handle, "sha256").digest())
+    return digest.hexdigest()
+
+
+def recover_directory_swap(destination: Path, *, validate_old: Callable[[Path], None] | None = None) -> None:
+    """Вернуть ранее установленный каталог, если процесс прервался между переименованиями."""
+    old_dir = destination.with_name(destination.name + ".old")
+    if not _exists(destination) and _exists(old_dir):
+        if validate_old is not None:
+            validate_old(old_dir)
+        _remove_tree(destination.with_name(destination.name + ".new"))
+        os.rename(old_dir, destination)
+
+
 def replace_directory(source: Path, destination: Path, prepare: Optional[Callable[[Path], None]] = None) -> None:
     """Replace ``destination`` with a copy of ``source`` using two renames.
 
@@ -107,8 +132,7 @@ def replace_directory(source: Path, destination: Path, prepare: Optional[Callabl
     new_dir = destination.with_name(destination.name + ".new")
     old_dir = destination.with_name(destination.name + ".old")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if _exists(old_dir) and not _exists(destination):
-        os.rename(old_dir, destination)
+    recover_directory_swap(destination)
     _remove_tree(new_dir)
     _remove_tree(old_dir)
 

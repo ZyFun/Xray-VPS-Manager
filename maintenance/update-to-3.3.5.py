@@ -3,7 +3,9 @@
 from contextlib import closing, contextmanager, ExitStack
 from copy import deepcopy
 import errno
-import fcntl
+import base64
+from types import ModuleType
+from urllib.request import urlopen
 import hashlib
 import json
 import os
@@ -12,24 +14,39 @@ import signal
 import shutil
 import subprocess
 import sys
-import time
 import tempfile
 
 
-WINDOW_JOBS = {
-    "3.3.3": ("xray-traffic-sync", "xray-client-expire", "xray-raw-log-rotate"),
-    "3.3.4": ("xray-traffic-sync",),
-}
+WINDOW_MODULE = "xray_vps_manager/core/transition_window.py"
+WINDOW_SHA256 = "1ae2d95b58647a8bde80eef5514666b14e38b465f1714a4bf0e85daad963b1b8"
+WINDOW_ENV = "XRAY_MANAGER_335_WINDOW_MODULE"
+
+
+def read_window_module():
+    local = Path(__file__).resolve().parent.parent / WINDOW_MODULE
+    if WINDOW_ENV in os.environ:
+        data = base64.b64decode(os.environ[WINDOW_ENV], validate=True)
+    elif local.is_file():
+        data = local.read_bytes()
+    else:
+        url = "https://raw.githubusercontent.com/ZyFun/Xray-VPS-Manager/v3.3.5/" + WINDOW_MODULE
+        with urlopen(url, timeout=20) as response:
+            data = response.read(65537)
+    if hashlib.sha256(data).hexdigest() != WINDOW_SHA256:
+        raise RuntimeError("Контрольная сумма программы окна 3.3.5 не совпадает.")
+    module = ModuleType("transition_window_335")
+    exec(compile(data, WINDOW_MODULE, "exec"), module.__dict__)
+    return module, data
+
+
+window, window_bytes = read_window_module()
+
 RUNTIME = Path("/run")
 PACKAGE = Path("/usr/local/lib/xray-vps-manager/xray_vps_manager/__init__.py")
 
 
 def output(*command):
     return subprocess.check_output(command, text=True).strip()
-
-
-def show(unit, field):
-    return output("systemctl", "show", unit, "--property", field, "--value")
 
 
 def installed_version(package):
@@ -41,7 +58,7 @@ def installed_version(package):
 
 def preflight():
     version = installed_version(PACKAGE)
-    if version not in WINDOW_JOBS:
+    if version not in window.WINDOW_JOBS:
         raise RuntimeError("Эта процедура предназначена для установленной версии 3.3.3 или 3.3.4.")
     if version == "3.3.3":
         check = subprocess.run(["xray-vps-manager", "units", "sync", "--check"], capture_output=True, text=True)
@@ -50,17 +67,8 @@ def preflight():
             drift = check.stdout.strip()
             if not drift.startswith(prefix) or "xray.service" in drift[len(prefix):].split(", "):
                 raise RuntimeError(f"Проверьте определение xray.service до обновления. {drift} {check.stderr.strip()}")
-    for job in WINDOW_JOBS[version]:
-        if show(job + ".service", "LoadState") != "loaded" or show(job + ".timer", "ActiveState") != "active":
-            raise RuntimeError(f"Для полной диагностики нужны загруженная {job}.service и активный {job}.timer.")
+    window.check_units(version)
     return version
-
-
-def loaded_condition(job, argv):
-    path = "/org/freedesktop/systemd1/unit/" + job.replace("-", "_2d") + "_2eservice"
-    reply = json.loads(output("busctl", "--system", "--json=short", "get-property", "org.freedesktop.systemd1",
-                              path, "org.freedesktop.systemd1.Service", "ExecCondition"))
-    return any(row[0] == argv[0] and row[1] == argv and not row[2] for row in reply["data"])
 
 
 def manager_python(package):
@@ -267,20 +275,14 @@ def run_stock_update(update, version, package, config, db_path):
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
             raise
-        print(f"Xray VPS Manager обновлён до {tag}.")
 
 
 def stock_entry(package, version, fd=None):
     if installed_version(package) != version:
         raise RuntimeError("Версия изменилась после предварительной проверки.")
-    if version not in WINDOW_JOBS:
+    if version not in window.WINDOW_JOBS:
         raise RuntimeError("Неизвестная исходная версия.")
-    path = window_lock(RUNTIME, version)
-    if fd is None or not os.path.samestat(os.fstat(fd), path.stat()):
-        raise RuntimeError(f"Для {version} нужно действующее окно менеджера.")
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    if not all(loaded_condition(job, condition_command(path)) for job in WINDOW_JOBS[version]):
-        raise RuntimeError("Условия окна менеджера изменились.")
+    window.verify_window(RUNTIME, version, fd)
     sys.path.insert(0, str(package.parents[1]))
     from xray_vps_manager import __version__, __file__ as origin
     from xray_vps_manager.commands import manager_update
@@ -290,91 +292,12 @@ def stock_entry(package, version, fd=None):
     run_stock_update(manager_update, version, package, paths().config, paths().manager_db)
 
 
-def window_lock(runtime, version):
-    # Условия, оставшиеся от аварии на другой версии, не задержат посторонние службы.
-    return runtime / f"xray-manager-335-update-{version}.lock"
-
-
-def condition_command(path):
-    return ["/usr/bin/flock", "-n", "-s", str(path), "/usr/bin/true"]
-
-
-def wait_idle(jobs):
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        for job in jobs:
-            service = job + ".service"
-            state = show(service, "ActiveState")
-            if state not in {"inactive", "activating", "active", "deactivating"}:
-                raise RuntimeError(f"Проверьте состояние {service}: {state}")
-            if state != "inactive" or output("systemctl", "list-jobs", "--no-legend", "--no-pager", service):
-                break
-        else:
-            return
-        time.sleep(1)
-    raise RuntimeError("Обработчики менеджера не завершились за две минуты. Установка остановлена.")
-
-
-@contextmanager
-def defer_jobs(runtime, version):
-    jobs = WINDOW_JOBS[version]
-    # Когда процесс завершится, ядро снимет flock и условия снова разрешат запуски.
-    path = window_lock(runtime, version)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    argv = condition_command(path)
-    contents = "[Service]\nExecCondition=" + " ".join(argv) + "\n"
-    guards = []
-    deferred = False
-    drained = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("Такое окно менеджера уже открыто.") from None
-        for job in jobs:
-            directory = runtime / "systemd/system" / (job + ".service.d")
-            directory.mkdir(parents=True, exist_ok=True)
-            if directory.is_symlink():
-                raise RuntimeError(f"Проверьте ссылку {directory} перед обновлением.")
-            guard = directory / f"95-virei-update-335-from-{version}.conf"
-            with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".virei-") as handle:
-                handle.write(contents)
-                handle.flush()
-                try:
-                    os.link(handle.name, guard)
-                except FileExistsError:
-                    if guard.is_symlink() or not guard.is_file() or guard.read_text() != contents:
-                        raise RuntimeError(f"Существующий файл {guard} требует проверки.") from None
-                    guards.append((guard, guard.stat().st_ino))
-                else:
-                    guards.append((guard, os.fstat(handle.fileno()).st_ino))
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        deferred = True
-        if not all(loaded_condition(job, argv) for job in jobs):
-            raise RuntimeError("systemd не подтвердил временные условия запуска выбранных служб.")
-        wait_idle(jobs)
-        drained = True
-        yield fd
-    finally:
-        try:
-            for guard, inode in guards:
-                if guard.exists() and not guard.is_symlink() and guard.stat().st_ino == inode and guard.read_text() == contents:
-                    guard.unlink()
-            if guards:
-                subprocess.run(["systemctl", "daemon-reload"], check=True)
-        finally:
-            os.close(fd)
-            if deferred:
-                # Выполняются обычные проверки срока, лимитов и необходимости ротации после окна.
-                args = ["systemctl", "start"] if drained else ["systemctl", "--no-block", "start"]
-                subprocess.run([*args, *(job + ".service" for job in jobs)], check=True)
-
-
 def launch_stock(package, version, lock_fd):
     args = [manager_python(package), "-I", "-B", __file__, "--stock-update", version]
     if lock_fd is not None:
         args.append(str(lock_fd))
     subprocess.run(args, check=True,
+                   env={**os.environ, WINDOW_ENV: base64.b64encode(window_bytes).decode("ascii")},
                    start_new_session=True, pass_fds=() if lock_fd is None else (lock_fd,))
 
 
@@ -388,7 +311,7 @@ def main():
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous = {sig: signal.signal(sig, lambda signum, frame: received.append(signum)) for sig in watched}
     try:
-        with defer_jobs(RUNTIME, version) as lock_fd:
+        with window.defer_jobs(RUNTIME, version) as lock_fd:
             if received:
                 raise KeyboardInterrupt
             launch_stock(PACKAGE, version, lock_fd)
@@ -397,6 +320,7 @@ def main():
             signal.signal(sig, handler)
     if received:
         raise KeyboardInterrupt
+    print("Xray VPS Manager обновлён до v3.3.5.")
 
 
 if __name__ == "__main__":

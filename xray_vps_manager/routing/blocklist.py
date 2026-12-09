@@ -28,7 +28,7 @@ def _routing_context(config):
 
 
 def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
-                          expected_context=None, previous_active=None):
+                          expected_context=None, previous_active=None, receipt=None):
     with manager_lock(purpose="blocklist reconcile"):
         original, config = read_config_snapshot(paths().config)
         if expected_context is not None and _routing_context(config) != expected_context:
@@ -59,9 +59,13 @@ def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
             if not changed and not acquire:
                 blocklist_history.settle(prior[0], db_path=db_path)
                 return None
+            if receipt is not None:
+                receipt.previous, receipt.rules = prior[0], written
             applied, _ = blocklist_history.apply(original, prior, written,
                 lambda: apply_xray_config(config, expected_original=original, durable=True,
                                           rewrite_identical=acquire), db_path=db_path)
+            if receipt is not None:
+                receipt.completed = True
             return applied.backup
 
 
@@ -89,6 +93,7 @@ def _change(value, *, delete=False, db_path=None, **kwargs):
             key, kind = blocklist.classify_block_value(value)
             new_item = {"kind": kind, "value": key}
         mutation_started = False
+        receipt = blocklist_history.ChangeReceipt()
         try:
             original, config = read_config_snapshot(paths().config)
             expected_context = _routing_context(config)
@@ -117,9 +122,13 @@ def _change(value, *, delete=False, db_path=None, **kwargs):
                         blocklist.add_block(value, connection=connection, **kwargs))
             mutation_started = True
             backup = reconcile_xray_config(removed_items=[item] if delete else None, db_path=db_path,
-                                           expected_context=expected_context, previous_active=previous_active)
+                                           expected_context=expected_context, previous_active=previous_active,
+                                           receipt=receipt)
         except BaseException as error:
             if not mutation_started:
+                raise
+            if receipt.is_applied(db_path):
+                # Запрос уже применён. Отмена при освобождении lock не возвращает один адрес в SQLite.
                 raise
             # apply владеет конфигом при собственном отказе; здесь только БД.
             compensate(error, [("Запись blocklist", lambda: _restore(previous, key, db_path, delete))])

@@ -96,6 +96,16 @@ class SQLiteDatabaseInfrastructureTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_full_database_preserves_original_error_when_sqlite_releases_savepoints(self):
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+            db.execute("CREATE TABLE items(value BLOB)")
+            db.execute("PRAGMA max_page_count = 3")
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                with database.transaction(db), database.transaction(db):
+                    db.execute("INSERT INTO items VALUES(zeroblob(131072))")
+            self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+            self.assertFalse(db.in_transaction)
+
     def test_backup_database_copies_existing_database(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / "manager.db"

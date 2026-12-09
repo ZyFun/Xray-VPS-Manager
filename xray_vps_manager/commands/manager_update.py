@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from functools import partial
 import json
 from contextlib import ExitStack, contextmanager
@@ -23,12 +24,15 @@ from xray_vps_manager.core.http import http_json as _http_json
 from xray_vps_manager.core.systemd import MANAGER_UNITS
 from xray_vps_manager.commands.menu import MENU_VERSION
 from xray_vps_manager.core import interpreter as manager_interpreter
+from xray_vps_manager.core import transition_window
 from xray_vps_manager.core.errors import LockTimeout
-from xray_vps_manager.core.fs import replace_directory
+from xray_vps_manager.core.fs import recover_directory_swap, replace_directory, tree_digest
 from xray_vps_manager.core.locks import manager_update_lock
-from xray_vps_manager.core.paths import SERVER_ENV_PATH
+from xray_vps_manager.core.paths import SERVER_ENV_PATH, paths
 from xray_vps_manager.core.terminal import green, print_table, red, yellow
-from xray_vps_manager.routing.blocklist_rollback import compatible_rollback
+from xray_vps_manager.routing.blocklist_rollback import (
+    compatible_rollback, complete_downgrade, pending_return, recover_interrupted_writer, require_reinstall_without_handoff,
+)
 from xray_vps_manager.system import manager_update as system_manager_update
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
@@ -315,7 +319,7 @@ def validate_release_source(source_root: Path) -> None:
         raise ManagerUpdateError("В архиве релиза нет xray_vps_manager/runner.py.")
 
 
-def create_backup(target_tag: str) -> Path:
+def create_backup(target_tag: str, *, identity: dict | None = None) -> Path:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     backup = BACKUP_DIR / f"{timestamp}-{safe_name(current_manager_version())}-to-{safe_name(target_tag)}"
@@ -347,6 +351,8 @@ def create_backup(target_tag: str) -> Path:
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         chown_tree(stage)
         check_backup(stage)
+        if identity is not None:
+            identity.update(name=backup.name, sha256=tree_digest(stage))
         stage.rename(backup)
     return backup
 
@@ -409,8 +415,9 @@ def install_python_package(source_root: Path) -> None:
     replace_directory(source_root / "xray_vps_manager", MANAGER_PACKAGE_DIR, prepare=prepare_package_tree)
 
 
-def install_release_source(source_root: Path) -> None:
-    validate_release_source(source_root)
+def install_release_source(source_root: Path, *, validated=False) -> None:
+    if not validated:
+        validate_release_source(source_root)
     copy_known_items(source_root, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
     install_wrappers(source_root)
     install_python_package(source_root)
@@ -536,12 +543,27 @@ def choose_backup(name: str | None) -> Path:
 
 def package_version(package: Path) -> str | None:
     version_file = package / "__init__.py"
-    if version_file.is_file():
-        match = re.search(r"""(?m)^__version__\s*=\s*['"](\d+(?:\.\d+){1,3})['"]\s*$""",
-                          version_file.read_text(encoding="utf-8"))
-        if match:
-            return match.group(1)
-    return None
+    if not version_file.is_file():
+        return None
+    try:
+        module = ast.parse(version_file.read_bytes())
+    except (SyntaxError, ValueError):
+        return None
+    body = module.body[1:] if ast.get_docstring(module) is not None else module.body
+    if body and isinstance(body[0], ast.ImportFrom) and body[0].module == "__future__" and body[0].level == 0:
+        if [(name.name, name.asname) for name in body[0].names] == [("annotations", None)]:
+            body = body[1:]
+    # В выпущенных бандлах __init__.py содержит строку описания и версию.
+    # Не исполняем код архива, чтобы определить поколение до резервной копии.
+    match body:
+        case [ast.Assign(targets=[ast.Name(id="__version__")], value=ast.Constant(value=str() as version))]:
+            pass
+        case [ast.AnnAssign(target=ast.Name(id="__version__"), annotation=ast.Name(id="str"),
+                            value=ast.Constant(value=str() as version))]:
+            pass
+        case _:
+            return None
+    return version if re.fullmatch(r"\d+(?:\.\d+){1,3}", version) else None
 
 
 def check_backup_package(package: Path) -> None:
@@ -611,17 +633,96 @@ def check_backup(backup: Path) -> str:
     return version
 
 
-def restore_backup(backup: Path) -> None:
-    version = check_backup(backup)
+def recover_traffic_sync_package() -> None:
+    """После проверки Xray вернуть прежний обработчик ExecStop до первого перезапуска."""
+    wrapper = SBIN_DIR / "xray-traffic-sync"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK) or not system_manager_update.valid_backup_wrapper(
+            wrapper, wrapper.name, bundled=False):
+        raise ManagerUpdateError("Перед перезапуском Xray требуется рабочая обёртка xray-traffic-sync.")
+    shebang = manager_interpreter.read_shebang(wrapper)
+    command = manager_interpreter.shebang_command(shebang)
+    if shebang != manager_interpreter.ENV_SHEBANG and (len(command) != 1 or not manager_interpreter.absolute_interpreter(command)):
+        raise ManagerUpdateError("Не подтверждён интерпретатор xray-traffic-sync.")
+
+    def check_old(old: Path) -> None:
+        if old.is_symlink() or not old.is_dir():
+            raise ManagerUpdateError("Не подтверждён прежний каталог для ExecStop Xray.")
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "xray_vps_manager").symlink_to(old.resolve(), target_is_directory=True)
+            script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                      "from xray_vps_manager.runner import command_main, run_command; import xray_vps_manager as p; "
+                      "sys.exit(not (Path(p.__file__).resolve().parent == Path(sys.argv[2]).resolve() "
+                      "and callable(run_command) and callable(command_main('traffic-sync'))))")
+            result = run([*command, "-I", "-B", "-c", script, temp, str(old)], timeout=20)
+            if result.returncode:
+                raise ManagerUpdateError("Не загружается прежний обработчик ExecStop Xray.")
+
+    recover_directory_swap(MANAGER_PACKAGE_DIR, validate_old=check_old)
+    if not MANAGER_PACKAGE_DIR.is_dir():
+        raise ManagerUpdateError("Не найден прежний пакет для учёта трафика. Перезапуск Xray остановлен.")
+
+
+def backup_snapshot(backup: Path, stage: Path) -> dict[str, str]:
+    """Привязать имя копии и содержимое одного закрытого снимка к попытке возврата."""
+    copy_path(backup, stage)
+    return {"name": backup.name, "sha256": tree_digest(stage)}
+
+
+def restore_files_from(backup: Path):
+    source = backup / "source"
+    if source.exists():
+        copy_known_items(source, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
+    if (backup / "sbin").exists():
+        restore_wrappers(backup / "sbin")
+    replace_directory(backup / "package/xray_vps_manager", MANAGER_PACKAGE_DIR, prepare=prepare_package_tree)
+
+
+def restore_backup(backup: Path, *, protected_handoff=None, attempted_version=None, expected_backup=None, retry_stack=None,
+                   run_xray_test=True) -> None:
     package_backup = backup / "package" / "xray_vps_manager"
-    source_backup = backup / "source"
-    sbin_backup = backup / "sbin"
-    with compatible_rollback(package_backup, MANAGER_PACKAGE_DIR, version):
-        if source_backup.exists():
-            copy_known_items(source_backup, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
-        if sbin_backup.exists():
-            restore_wrappers(sbin_backup)
-        replace_directory(package_backup, MANAGER_PACKAGE_DIR, prepare=prepare_package_tree)
+    version = package_version(package_backup)
+    missing = not os.path.lexists(MANAGER_PACKAGE_DIR)
+    if expected_backup is not None or version == "3.3.5":
+        old = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".old")
+        pending = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".new")
+        interrupted_target = ""
+        previous_writer = (missing and not old.is_symlink() and not pending.is_symlink()
+                           and (old / "runner.py").is_file() and package_version(old) == version)
+        if previous_writer:
+            interrupted_target = package_version(pending) or ""
+        live_version = None if missing else package_version(MANAGER_PACKAGE_DIR) or ""
+        with tempfile.TemporaryDirectory(prefix="xray-manager-restore-") as tmp:
+            stage = Path(tmp) / backup.name
+            backup_id = backup_snapshot(backup, stage)
+            if expected_backup is not None and backup_id != expected_backup:
+                raise ManagerUpdateError("Исходная резервная копия изменилась после создания. Возврат остановлен.")
+            retry_version = None
+            attempt = pending_return()
+            if attempt and attempt[1] != backup_id:
+                raise ManagerUpdateError("Для повтора требуется та же неизменённая резервная копия 3.3.5.")
+            if check_backup(stage) != "3.3.5":
+                raise ManagerUpdateError("Версия резервной копии изменилась при подготовке возврата.")
+            if retry_stack is not None and attempt:
+                retry_version = attempt[0]
+                if missing:
+                    if (old.is_symlink() or pending.is_symlink() or not (old / "runner.py").is_file()
+                            or package_version(old) not in (retry_version, version)
+                            or package_version(pending) not in (None, version, retry_version)):
+                        raise ManagerUpdateError("Не подтверждено поколение прерванной замены пакета.")
+                elif MANAGER_PACKAGE_DIR.is_symlink() or live_version not in (version, retry_version):
+                    raise ManagerUpdateError("Не подтверждено установленное поколение пакета.")
+                open_downgrade_window(retry_stack, retry_version, run_xray_test)
+            recover_interrupted_writer(interrupted_target, partial(restore_files_from, stage), backup_id=backup_id,
+                                       live_version=live_version, protected_handoff=protected_handoff,
+                                       previous_writer=previous_writer, attempted_version=attempted_version,
+                                       retry_version=retry_version)
+        return
+    if pending_return() is not None:
+        raise ManagerUpdateError("Сначала завершите возврат из исходной резервной копии 3.3.5.")
+    version = check_backup(backup)
+    with compatible_rollback(package_backup, MANAGER_PACKAGE_DIR, version,
+                             before_restart=recover_traffic_sync_package if missing else None):
+        restore_files_from(backup)
 
 
 @contextmanager
@@ -638,16 +739,48 @@ def update_lock(purpose: str):
 
 def update_to_tag(tag: str, force: bool, run_xray_test: bool) -> None:
     require_root()
-    with update_lock(f"--update {tag}"):
-        install_tag(tag, force=force, run_xray_test=run_xray_test)
+    # Догоняющие службы должны получить уже освобождённую блокировку обновления.
+    try:
+        with ExitStack() as window_stack, update_lock(f"--update {tag}"):
+            installed = install_tag(tag, force=force, run_xray_test=run_xray_test, window_stack=window_stack)
+    except transition_window.WindowCleanupError as error:
+        raise ManagerUpdateError(str(error)) from error
+    if installed:
+        ok(f"Xray VPS Manager обновлён до {installed}.")
 
 
-def install_tag(tag: str, force: bool, run_xray_test: bool) -> None:
+def open_downgrade_window(stack, version, run_xray_test):
+    try:
+        resume = transition_window.check_units(version, require_active=run_xray_test)
+        return stack.enter_context(transition_window.defer_jobs(paths().run_dir, version, resume=resume))
+    except (RuntimeError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ManagerUpdateError(f"Не удалось открыть окно менеджера перед возвратом: {error}") from error
+
+
+def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None) -> str | None:
+    if pending_return() is not None:
+        raise ManagerUpdateError("Сначала завершите начатый именованный возврат 3.3.5.")
     target_tag = normalize_tag(tag)
     current = current_manager_version()
     current_tuple = parse_version_tuple(current)
     target_tuple = parse_version_tuple(target_tag)
 
+    def check_previous(old: Path) -> None:
+        version = package_version(old)
+        pending = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".new")
+        next_version = package_version(pending) if not pending.is_symlink() else None
+        if (old.is_symlink() or pending.is_symlink() or not (old / "runner.py").is_file() or not version
+                or next_version not in (None, version) or parse_version_tuple(version) != current_tuple
+                or package_version(SOURCE_DIR / "xray_vps_manager") != version):
+            raise ManagerUpdateError("После прерванной замены не подтверждён единый комплект пакета и бандла. "
+                                     "Выполните --rollback с именем исходной резервной копии из проверенного бандла.")
+        if version == "3.3.5":
+            require_reinstall_without_handoff()
+
+    try:
+        recover_directory_swap(MANAGER_PACKAGE_DIR, validate_old=check_previous)
+    except OSError as error:
+        raise ManagerUpdateError(f"Не удалось завершить прерванную замену пакета: {error}. Повторите команду.") from error
     if not force and current_tuple and target_tuple and target_tuple <= current_tuple:
         if target_tuple == current_tuple:
             ok(f"Версия {current} уже установлена. Для переустановки используй --force.")
@@ -655,7 +788,7 @@ def install_tag(tag: str, force: bool, run_xray_test: bool) -> None:
             warn(f"Целевой тег {target_tag} старее текущей версии {current}. Для установки используй --force.")
         return
 
-    with tempfile.TemporaryDirectory(prefix="xray-manager-update-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xray-manager-update-") as tmp, ExitStack() as local_window:
         tmp_path = Path(tmp)
         archive = download_release_archive(target_tag, tmp_path)
         release_source = safe_extract_archive(archive, tmp_path / "extract")
@@ -663,29 +796,59 @@ def install_tag(tag: str, force: bool, run_xray_test: bool) -> None:
 
         target_package = release_source / "xray_vps_manager"
         target_version = package_version(target_package)
-        if target_tuple in ((3, 3, 3), (3, 3, 4)) and parse_version_tuple(target_version or "") != target_tuple:
+        if not target_version or (target_tuple and parse_version_tuple(target_version) != target_tuple):
             raise ManagerUpdateError(f"В архиве {target_tag} не подтверждена версия Python-пакета.")
-        backup = create_backup(target_tag)
+        if target_version in transition_window.WINDOW_JOBS and current_tuple == (3, 3, 5) and not force:
+            raise ManagerUpdateError(f"Для понижения до {target_version} нужен --force.")
+        window_fd = None
+        handoff = []
+        if force and current_tuple == (3, 3, 5) and target_version in transition_window.WINDOW_JOBS:
+            window_fd = open_downgrade_window(window_stack or local_window, target_version, run_xray_test)
+        original_backup = {} if current_tuple == (3, 3, 5) else None
+        backup = create_backup(target_tag, identity=original_backup)
         print(f"Backup: {backup}")
-        with compatible_rollback(target_package, MANAGER_PACKAGE_DIR, target_version) as finish_switch:
+        with compatible_rollback(target_package, MANAGER_PACKAGE_DIR, target_version,
+                                 backup_id=original_backup if window_fd is not None else None,
+                                 capture_handoff=handoff.append if window_fd is not None else None) as finish_switch:
             try:
-                install_release_source(release_source)
+                if handoff:
+                    # Архив проверен до окна. После последней сверки конфига начинаем копирование.
+                    install_release_source(release_source, validated=True)
+                else:
+                    install_release_source(release_source)
                 finish_switch()
                 sync_raw_log_units()
                 restart_manager_services()
+                if window_fd is not None:
+                    transition_window.verify_window(paths().run_dir, target_version, window_fd)
                 validate_installed_manager(run_xray_test)
-            except Exception:
+                if window_fd is not None:
+                    transition_window.verify_window(paths().run_dir, target_version, window_fd)
+            except (Exception, KeyboardInterrupt) as failure:
                 warn("Обновление менеджера не прошло; восстанавливаю предыдущую версию.")
-                restore_backup(backup)
-                finish_switch()
+                try:
+                    if window_fd is not None:
+                        finish_switch()
+                        transition_window.verify_window(paths().run_dir, target_version, window_fd)
+                        restore_backup(backup, protected_handoff=handoff[0], expected_backup=original_backup)
+                    elif current_tuple == (3, 3, 5) and target_version not in transition_window.WINDOW_JOBS:
+                        restore_backup(backup, attempted_version=target_version, expected_backup=original_backup)
+                    else:
+                        restore_backup(backup)
+                    finish_switch()
+                except Exception as recovery_error:
+                    raise ManagerUpdateError(f"Ошибка обновления: {failure}. Возврат остановлен: {recovery_error}. "
+                                             f"Исходная резервная копия: {backup.name}") from recovery_error
                 try:
                     sync_raw_log_units()
                 except ManagerUpdateError as exc:
                     warn(f"Синхронизация units при откате не прошла: {exc}")
                 restart_manager_services()
                 raise
+            if handoff:
+                complete_downgrade(handoff[0])
 
-    ok(f"Xray VPS Manager обновлён до {target_tag}.")
+    return target_tag
 
 
 def update_latest(force: bool, run_xray_test: bool) -> None:
@@ -695,13 +858,19 @@ def update_latest(force: bool, run_xray_test: bool) -> None:
 
 def rollback(name: str | None, run_xray_test: bool) -> None:
     require_root()
-    with update_lock(f"--rollback {name or ''}".strip()):
-        rollback_locked(name, run_xray_test=run_xray_test)
+    try:
+        with ExitStack() as retry_stack, update_lock(f"--rollback {name or ''}".strip()):
+            restored = rollback_locked(name, run_xray_test=run_xray_test, retry_stack=retry_stack)
+    except transition_window.WindowCleanupError as error:
+        raise ManagerUpdateError(str(error)) from error
+    ok(f"Xray VPS Manager восстановлен из backup: {restored}")
 
 
-def rollback_locked(name: str | None, run_xray_test: bool) -> None:
+def rollback_locked(name: str | None, run_xray_test: bool, *, retry_stack=None) -> str:
+    if not name and pending_return() is not None:
+        raise ManagerUpdateError("Укажите имя исходной резервной копии для продолжения возврата 3.3.5.")
     backup = choose_backup(name)
-    restore_backup(backup)
+    restore_backup(backup, retry_stack=retry_stack, run_xray_test=run_xray_test)
     sync_error = None
     try:
         sync_raw_log_units()
@@ -712,7 +881,7 @@ def rollback_locked(name: str | None, run_xray_test: bool) -> None:
     validate_installed_manager(run_xray_test)
     if sync_error is not None:
         raise sync_error
-    ok(f"Xray VPS Manager восстановлен из backup: {backup.name}")
+    return backup.name
 
 
 def usage() -> str:
