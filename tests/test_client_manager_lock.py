@@ -107,7 +107,7 @@ def script_apply(box, *, restart=None, record=None):
         ("/usr/local/bin/xray", "uuid"): lambda *_args, **_kwargs: box.processes.ok(str(uuid.uuid4())),
         ("/usr/local/bin/xray", "x25519"): box.processes.ok("PrivateKey: " + "C" * 43 + "\nPublicKey: " + "A" * 43),
         ("/usr/local/bin/xray", "x25519", "-i", "test-private-key"): box.processes.ok("PublicKey: " + "A" * 43),
-        (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".json.tmp"))): response,
+        (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".tmp.json"))): response,
         (str(box.paths.xray_bin), "run", "-test", "-config", str(box.paths.config)): response,
         "openssl rand -hex 8": box.processes.ok("0123456789abcdef"),
         "systemctl stop xray": response,

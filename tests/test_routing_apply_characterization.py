@@ -139,7 +139,7 @@ class RoutingApplyTests(unittest.TestCase):
         processes.script({
             ("/usr/local/bin/xray", *test_args): ok,
             (str(self.box.paths.xray_bin), *test_args): ok,
-            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix(".json.tmp"))): ok,
+            (str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix(".tmp.json"))): ok,
             "systemctl stop xray": ok,
             "systemctl reset-failed xray": ok,
             "systemctl restart xray": record_restart,
@@ -367,7 +367,7 @@ class RoutingApplyTests(unittest.TestCase):
                 self.script_force_registration(after_generate=finish)
                 if failure == "validation":
                     test = (str(location.xray_bin), "run", "-test", "-format", "json", "-config",
-                            str(self.path.with_suffix(".json.tmp")))
+                            str(self.path.with_suffix(".tmp.json")))
                     self.box.processes.script({test: self.box.processes.result(1, stderr=message)})
                 result = self.box.run_cli("warp", "create", "--force")
                 self.assertEqual(result.exit_code, 1)
@@ -392,7 +392,7 @@ class RoutingApplyTests(unittest.TestCase):
 
         self.box.processes.script({
             curl(10809, TRACE): observe,
-            (str(location.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix(".json.tmp"))): observe,
+            (str(location.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix(".tmp.json"))): observe,
         })
         self.cli("warp", "create", "--force")
         self.assertEqual(observations, ["curl", str(location.xray_bin)])

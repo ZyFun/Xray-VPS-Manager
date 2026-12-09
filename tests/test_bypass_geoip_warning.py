@@ -455,7 +455,7 @@ class BypassGeoipWarningTests(TestCase):
                     if failure == "candidate":
                         box.processes.script({
                             (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config",
-                             str(box.paths.config.with_suffix(".json.tmp"))): box.processes.result(1, stderr="invalid route"),
+                             str(box.paths.config.with_suffix(".tmp.json"))): box.processes.result(1, stderr="invalid route"),
                         })
                         result = box.run_cli("bypass", operation[0], "edge", *operation[1:])
                     else:

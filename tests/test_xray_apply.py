@@ -284,14 +284,14 @@ class ApplyTests(unittest.TestCase):
         return config
 
     def script_candidate_test(self, box, response):
-        candidate = box.paths.config.with_suffix(".json.tmp")
+        candidate = box.paths.config.with_suffix(".tmp.json")
         box.processes.script({
             (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate)): response,
         })
 
     def script_test(self, box, *, result=None, existing_backups=()):
         original = box.paths.config.read_bytes()
-        candidate = box.paths.config.with_suffix(".json.tmp")
+        candidate = box.paths.config.with_suffix(".tmp.json")
 
         def test(argv, **kwargs):
             self.assertEqual(argv[argv.index("-format") + 1], "json")
@@ -304,7 +304,7 @@ class ApplyTests(unittest.TestCase):
         return original
 
     def assert_clean(self, box):
-        self.assertFalse(box.paths.config.with_suffix(".json.tmp").exists())
+        self.assertFalse(box.paths.config.with_suffix(".tmp.json").exists())
         self.assertEqual(list(box.paths.config.parent.glob(".*.new")), [])
 
     def test_success_tests_candidate_before_backup_and_verifies_full_window(self):
@@ -554,10 +554,38 @@ class ApplyTests(unittest.TestCase):
                 backup, = box.paths.config_dir.glob("config.json.bak.*")
                 self.assertEqual(backup.read_bytes(), original)
 
+    def test_existing_json_candidate_survives_successful_validation(self):
+        with Sandbox() as box:
+            occupied = box.paths.config.with_suffix(".tmp.json")
+            occupied.write_text("operator file")
+            with mock.patch("xray_vps_manager.xray.apply.test_config_file") as validate:
+                apply_config(self.candidate(box), restart=False)
+            tested = validate.call_args.args[0]
+            self.assertEqual(tested.suffix, ".json")
+            self.assertNotEqual(tested, occupied)
+            self.assertFalse(tested.exists())
+            self.assertEqual(occupied.read_text(), "operator file")
+
+    def test_candidate_validation_preserves_neighbor_on_success_and_rejection(self):
+        for directory, reject in ((True, True), (False, False)):
+            with self.subTest(directory=directory, reject=reject), Sandbox() as box:
+                neighbor = box.paths.config.parent / ".config.tmp.json.new"
+                if directory:
+                    neighbor.mkdir()
+                saved = neighbor / "operator" if directory else neighbor
+                saved.write_text("keep me")
+                self.script_candidate_test(box, box.processes.result(1) if reject else box.processes.ok())
+                if reject:
+                    with self.assertRaises(ApplyConfigError):
+                        apply_config(self.candidate(box), restart=False)
+                else:
+                    apply_config(self.candidate(box), restart=False)
+                self.assertEqual(saved.read_text(), "keep me")
+
     def test_invalid_invariants_do_not_touch_even_stale_candidate(self):
         with Sandbox() as box:
             original = box.paths.config.read_bytes()
-            tmp = box.paths.config.with_suffix(".json.tmp")
+            tmp = box.paths.config.with_suffix(".tmp.json")
             tmp.write_text("previous")
             candidate = self.candidate(box)
             candidate["outbounds"].reverse()
@@ -629,7 +657,7 @@ class ApplyTests(unittest.TestCase):
     def test_cancellation_during_candidate_test_cleans_up_without_writing(self):
         with Sandbox() as box:
             original = self.script_test(box)
-            candidate = box.paths.config.with_suffix(".json.tmp")
+            candidate = box.paths.config.with_suffix(".tmp.json")
             box.processes.script({(str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate)): KeyboardInterrupt()})
             with self.assertRaises(ApplyConfigError) as raised:
                 apply_config(self.candidate(box))
@@ -709,7 +737,7 @@ class ApplyTests(unittest.TestCase):
             original = self.script_test(box)
             unlink = Path.unlink
             def fail(path, *args, **kwargs):
-                if path == box.paths.config.with_suffix(".json.tmp"):
+                if path == box.paths.config.with_suffix(".tmp.json"):
                     raise PermissionError("cleanup failed")
                 return unlink(path, *args, **kwargs)
             with mock.patch.object(Path, "unlink", fail), self.assertRaises(ApplyConfigError) as raised:

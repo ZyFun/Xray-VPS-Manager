@@ -19,6 +19,7 @@ from xray_vps_manager.clients import service as client_service
 from xray_vps_manager.commands import menu, menu_activity_actions, menu_xray_actions
 from xray_vps_manager.core import settings
 from xray_vps_manager.core.errors import ApplyConfigError, ManagerError
+from xray_vps_manager.core.locks import manager_update_lock
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity_blocklist as blocks, bypass as bypass_db
 from xray_vps_manager.routing import blocklist, bypass, cascade, geoip_warning
@@ -31,7 +32,7 @@ from xray_vps_manager.xray import apply
 def runtime(box):
     script_probe(box)
     box.processes.script({
-        (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): box.processes.ok(),
+        (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.tmp.json'))): box.processes.ok(),
         (str(box.paths.xray_bin), 'run', '-test', '-config', str(box.paths.config)): box.processes.ok(),
         'systemctl stop xray': box.processes.ok(),
         'systemctl reset-failed xray': box.processes.ok(),
@@ -186,7 +187,7 @@ class TemporaryConfigTests(TestCase):
                 original = box.paths.config.read_bytes()
                 response = box.processes.result(error) if isinstance(error, int) else error
                 box.processes.script({
-                    (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): response,
+                    (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.tmp.json'))): response,
                 })
                 with self.assertRaises(ApplyConfigError) as caught:
                     with apply.temporary_config(box.config()):
@@ -194,7 +195,7 @@ class TemporaryConfigTests(TestCase):
                 self.assertEqual(caught.exception.exit_code, 1 if isinstance(error, int) else 130)
                 self.assertEqual(box.paths.config.read_bytes(), original)
                 box.assert_restarted(0)
-                self.assertFalse(box.paths.config.with_suffix('.json.tmp').exists())
+                self.assertFalse(box.paths.config.with_suffix('.tmp.json').exists())
 
     def test_body_cancellation_restores_once_and_rollback_failure_is_fatal(self):
         for rollback_failed in (False, True):
@@ -270,6 +271,38 @@ class LegacyTelegramCandidateTests(TestCase):
 
 
 class ActivitySyncErrorTests(TestCase):
+    def test_update_failure_can_return_to_333_after_activity_timer_runs(self):
+        with Sandbox() as box, runtime(box):
+            config = box.config()
+            config['outbounds'].append({'tag': 'cascade-office', 'protocol': 'freedom'})
+            setup.ensure_telegram_proxy_config(config)
+            rules = config['routing']['rules']
+            telegram_index = next(i for i, rule in enumerate(rules)
+                                  if 'telegram-bot-socks' in rule.get('inboundTag', []))
+            rules.insert(telegram_index, {'type': 'field', 'domain': ['domain:allowed.example'],
+                                          'outboundTag': 'direct'})
+            items = (('blocked.example', 'domain', 'domain:blocked.example'), ('192.0.2.21', 'ip', '192.0.2.21'))
+            # 3.3.3 добавляет запреты в конец при отсутствии управляемого catch-all.
+            for value, field, destination in items:
+                activity_blocks.add_block(value)
+                rules.append({'type': 'field', field: [destination], 'outboundTag': 'blocked'})
+            box.paths.config.write_text(json.dumps(config))
+            original = box.paths.config.read_bytes()
+            from hashlib import sha256
+            from xray_vps_manager.routing.blocklist_history import certify_source
+            certify_source(box.paths.config, box.paths.manager_db, "3.3.3", sha256(original).hexdigest())
+            with manager_update_lock(purpose='update'), mock.patch.object(activity_sync, 'sync_activity', return_value=0):
+                self.assertEqual(activity_sync.sync(lambda _: None), 0)
+            self.assertEqual(box.paths.config.read_bytes(), original)
+            box.assert_restarted(0)
+            with mock.patch.object(activity_sync, 'sync_activity', return_value=0):
+                self.assertEqual(activity_sync.sync(lambda _: None), 0)
+            updated = box.config()['routing']['rules']
+            for _, field, destination in items:
+                self.assertTrue(any(rule.get(field) == [destination] and rule.get('user')
+                                    and rule.get('outboundTag') == 'blocked' for rule in updated))
+            box.assert_restarted(1)
+
     def test_sync_preserves_cancellation_and_reports_failed_rollback_even_when_quiet(self):
         for quiet in (False, True):
             for rollback_failed in (False, True):
@@ -444,7 +477,7 @@ class CompensationTests(TestCase):
                     activity_blocks.add_block(value, comment='old comment')
                 before = box.db_rows('activity_blocklist', 'activity_blocklist_hits')
                 box.processes.script({
-                    (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.json.tmp'))): box.processes.result(1),
+                    (str(box.paths.xray_bin), 'run', '-test', '-format', 'json', '-config', str(box.paths.config.with_suffix('.tmp.json'))): box.processes.result(1),
                 })
                 with self.assertRaises(ApplyConfigError):
                     blocklist.add_block(value, comment='new comment')

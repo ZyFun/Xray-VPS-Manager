@@ -71,7 +71,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
         path = self.box.paths.config
         self.candidate_test = (
             str(self.box.paths.xray_bin), "run", "-test", "-format", "json", "-config",
-            str(path.with_suffix(".json.tmp")),
+            str(path.with_suffix(".tmp.json")),
         )
 
     def cli(self, *argv):
@@ -433,6 +433,29 @@ class ClientServiceCompensationTests(unittest.TestCase):
         self.assertEqual(self.processes.calls[:2], [(str(sync), "--quiet"), self.candidate_test])
         self.assertLess(output.index("Traffic limit is already exceeded"), output.index("Disabled clients by traffic limit"))
         self.assertEqual(self.query("SELECT enabled,disabled_reason FROM clients"), [(0, "traffic-limit")])
+
+    def test_due_client_between_package_switch_and_block_sync_stays_disabled(self):
+        import hashlib
+        from xray_vps_manager.activity import blocklist as activity
+        from xray_vps_manager.routing import blocklist_history as history
+        from xray_vps_manager.xray import blocklist
+        self.seed_active_traffic()
+        self.prepare_policy("expire-due")
+        item = activity.add_block("blocked.example")
+        config = self.box.config()
+        blocklist.sync_blocklist_rules(config, [item])
+        for rule in config["routing"]["rules"]:
+            if rule.get("ruleTag") in blocklist.CLIENT_BLOCK_TAGS and not ({"user", "inboundTag"} & rule.keys()):
+                del rule["ruleTag"]
+        path = self.box.paths.config
+        path.write_text(json.dumps(config))
+        history.certify_source(path, self.box.paths.manager_db, "3.3.4", hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertIn("Disabled expired clients: alice", self.cli("expire-due"))
+        for args in (("block-sync",), ("block-delete", str(item["id"]))):
+            result = self.box.run_cli("activity", *args)
+            self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(self.query("SELECT enabled,disabled_reason FROM clients"), [(0, "expired")])
+        self.assertFalse(activity.active_block_items())
 
     def test_policy_execstop_persists_traffic_after_client_commit(self):
         email = self.seed_active_traffic()
@@ -855,7 +878,7 @@ class ClientServiceCompensationTests(unittest.TestCase):
             self.assertFalse(lock_is_free(self.box.paths.manager_lock))
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(self.query("SELECT name FROM clients ORDER BY name"), [("alice",), ("bob",)])
-            candidate = json.loads(path.with_suffix(".json.tmp").read_text())
+            candidate = json.loads(path.with_suffix(".tmp.json").read_text())
             self.assertEqual(candidate["routing"]["rules"][0], api)
             return self.processes.ok()
 

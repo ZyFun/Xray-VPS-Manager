@@ -820,7 +820,7 @@ class RealityMenuConnectionTests(unittest.TestCase):
             box.paths.initial_link.parent.mkdir(parents=True, exist_ok=True)
             box.paths.initial_link.write_text("CLIENT_URI=starter\n")
             before = state(box)
-            candidate = box.paths.config.with_suffix(".json.tmp")
+            candidate = box.paths.config.with_suffix(".tmp.json")
 
             def reject(*args, **kwargs):
                 record = repository.load_db_sql()["connections"][INBOUND_TAG]
@@ -980,7 +980,7 @@ class ConnectionTransportScopeTests(unittest.TestCase):
             self.seed_routed_clients(box, 1)
             seed_starter_file(box)
             before_files, before_rows = state(box)
-            candidate = box.paths.config.with_suffix(".json.tmp")
+            candidate = box.paths.config.with_suffix(".tmp.json")
             check = (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(candidate))
 
             def reject(*args, **kwargs):
@@ -1731,7 +1731,7 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                 return box.processes.ok()
 
             box.processes.script_program("caddy", validate_caddy)
-            candidate = box.paths.config.with_suffix(".json.tmp")
+            candidate = box.paths.config.with_suffix(".tmp.json")
             box.processes.script({
                 (box.paths.xray_bin, "run", "-test", "-format", "json", "-config", candidate): validate_xray,
             })
@@ -1871,7 +1871,7 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
 
                 box.processes.script_program("bash", package_installer)
                 box.processes.script_program("dpkg-deb", extract)
-                candidate = box.paths.config.with_suffix(".json.tmp")
+                candidate = box.paths.config.with_suffix(".tmp.json")
                 box.processes.script({
                     (box.paths.xray_bin, "run", "-test", "-format", "json", "-config", candidate): validate_xray,
                     ("caddy", "validate", "--config", box.paths.caddyfile): validate_installed_caddy,
@@ -2033,7 +2033,7 @@ class ConnectionCaddyCompensationTests(unittest.TestCase):
                 return box.processes.ok()
 
             box.processes.script_program("caddy", check_candidate)
-            candidate_config = box.paths.config.with_suffix(".json.tmp")
+            candidate_config = box.paths.config.with_suffix(".tmp.json")
             box.processes.script({
                 (box.paths.xray_bin, "run", "-test", "-format", "json", "-config", candidate_config): check_xray,
                 RELOAD: [reject_reload, reload_old_site],
@@ -2392,7 +2392,7 @@ class ConnectionSettingsTests(unittest.TestCase):
                         return box.processes.ok()
                     return box.processes.result(1, stderr="synthetic Xray rejection")
 
-                candidate = box.paths.config.with_suffix(".json.tmp")
+                candidate = box.paths.config.with_suffix(".tmp.json")
                 box.processes.script({
                     (box.paths.xray_bin, "run", "-test", "-format", "json", "-config", candidate): validate_xray,
                 })

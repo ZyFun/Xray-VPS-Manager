@@ -59,7 +59,7 @@ class CommandJournal:
         box.processes.script({
             ("/usr/local/bin/xray", *test_args): self.test_config,
             (str(box.paths.xray_bin), *test_args): self.test_config,
-            (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix('.json.tmp'))): self.test_config,
+            (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(self.path.with_suffix('.tmp.json'))): self.test_config,
             "systemctl stop xray": box.processes.ok(),
             "systemctl reset-failed xray": box.processes.ok(),
             "systemctl restart xray": self.restart,
@@ -200,7 +200,7 @@ class ApplyCharacterizationTests(unittest.TestCase):
         expected_copies = set(sorted(older)[-19:]) | {new_copy} if created else older
         self.assertEqual(copies, expected_copies)
         self.assertEqual(copies_at_test, [None if module in MIGRATED else original])
-        test_args = ("run", "-test", "-format", "json", "-config", str(path.with_suffix('.json.tmp'))) if module in MIGRATED else ("run", "-test", "-config", str(path))
+        test_args = ("run", "-test", "-format", "json", "-config", str(path.with_suffix('.tmp.json'))) if module in MIGRATED else ("run", "-test", "-config", str(path))
         self.assertEqual(box.processes.calls[0][1:], test_args)
         if created:
             self.assertEqual(new_copy.read_bytes(), original)

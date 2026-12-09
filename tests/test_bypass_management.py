@@ -1156,7 +1156,7 @@ class BypassManagementTests(unittest.TestCase):
         box.paths.config.write_text(json.dumps(config))
         self.enterContext(running_xray(box))
         box.processes.script({
-            (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".json.tmp"))): box.processes.ok(),
+            (str(box.paths.xray_bin), "run", "-test", "-format", "json", "-config", str(box.paths.config.with_suffix(".tmp.json"))): box.processes.ok(),
             "systemctl stop xray": box.processes.ok(),
             "systemctl reset-failed xray": box.processes.ok(),
             "systemctl restart xray": box.processes.ok(),
