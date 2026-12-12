@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
@@ -31,7 +32,8 @@ from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import settings as sqlite_settings
-from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db, sync_geoip_warning_outbounds
+from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db
+from xray_vps_manager.routing.geoip_warning import sync_geoip_warning_outbounds
 from xray_vps_manager.routing.route_test import (
     ProbeFailed, add_forced_inbound, curl_probe, probe_config, require_stopped_xray_for_wireguard,
 )
@@ -335,6 +337,7 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
     """Проверить профиль и IPv4 в одном запуске, применить только выбранный endpoint."""
     profile = outbound["settings"]["peers"][0]["endpoint"]
     endpoints = [profile, *ipv4_endpoint_candidates(profile)]
+    previous_config = deepcopy(config) if bypass_config.warning_tags(config) else None
     previous_balancer = bypass_config.effective_balancer_sources(config)
     remove_endpoint_probe_artifacts(config)
     available = (port for port in endpoint_probe_ports(config) if not process.tcp_port_in_use(port, SOCKS_HOST))
@@ -367,9 +370,8 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
                 raise ManagerError(message)
             progress(f"WARN: {message} Keeping profile endpoint in config; do not enable WARP until test passes.")
         configure(outbound_at_endpoint(outbound, selected))
-        if (required or cascade_config.effective_catchall_tag(config) == WARP_OUTBOUND_TAG
-                or WARP_OUTBOUND_TAG in bypass_config.effective_balancer_sources(config).outbounds):
-            sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer, require_bypass_state=True)
+        sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer,
+                                     check_dependencies=True, previous_config=previous_config)
         return config
 
     # Построитель добавляет по одному временному входу в конец списка на каждый выделенный порт.
@@ -776,6 +778,7 @@ def disable_warp_route(
     config: dict, db, previous_catchall: str | None = None, *,
     cascade_history: tuple[str, ...] = (), remove_outbound=False,
 ) -> bool:
+    previous_config = deepcopy(config) if bypass_config.warning_tags(config) else None
     previous_balancer = bypass_config.effective_balancer_sources(config)
     changed = warp_config.disable_warp_route(config, previous_catchall, cascade_history=cascade_history)
     removed = remove_outbound and warp_config.remove_warp_outbound(config)
@@ -784,7 +787,7 @@ def disable_warp_route(
         changed = client_route_service.ensure_all_client_route_config(config, db) or changed
     warnings_changed = sync_geoip_warning_outbounds(
         config, previous_balancer=previous_balancer, removed_tag=WARP_OUTBOUND_TAG if removed else None,
-        check_wireguard_source=True, require_bypass_state=True,
+        check_wireguard_source=True, previous_config=previous_config,
     )
     return changed or removed or warnings_changed
 

@@ -17,10 +17,10 @@ from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictEr
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
-from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.db.repositories import cascades as sqlite_cascades
 from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing import route_test
+from xray_vps_manager.routing.geoip_warning import sync_geoip_warning_outbounds
 from xray_vps_manager.xray import bypass as bypass_config, cascade as cascade_config
 from xray_vps_manager.xray import client_routes, config as xray_config, outbound_links, socks
 from xray_vps_manager.xray.apply import apply_config, restore_config_backup
@@ -211,36 +211,6 @@ def tag_for_input(value: str) -> str:
         return cascade_config.cascade_tag(cascade_config.normalize_cascade_name(value))
     except ValueError as error:
         raise ValidationError(str(error)) from None
-
-
-def _enabled_bypass_routes(warn: Report | None, *, required: bool):
-    try:
-        with database.session(database.database_path()) as connection:
-            return sqlite_bypass.list_enabled_routes(connection)
-    except Cancelled:
-        raise
-    except Exception as error:
-        if required:
-            raise StateError(f"Cannot read enabled GeoIP bypass routes from SQLite: {error}") from error
-        if warn is not None:
-            warn(f"WARN: bypass route DB sync skipped: {error}")
-        return None
-
-
-def sync_geoip_warning_outbounds(config, warn=None, *, previous_balancer=None, removed_tag=None,
-                                 check_wireguard_source=False, require_bypass_state=False) -> bool:
-    if not bypass_config.warning_tags(config):
-        return False
-    routes = {}
-    if require_bypass_state or any(
-        bypass_config.is_bypass_tag(xray_config.json_string_field(outbound, "tag"))
-        for outbound in xray_config.json_field(config, "outbounds") or ()
-    ):
-        routes = _enabled_bypass_routes(warn, required=require_bypass_state)
-    return bypass_config.sync_geoip_warning_outbounds(
-        config, enabled_routes=routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
-        check_wireguard_source=check_wireguard_source,
-    )
 
 
 def configure_cascade(config, outbound, *, warn: Report | None = None):

@@ -437,7 +437,9 @@ class RoutingTargetIndex:
         if fallback in self.outbounds:
             selected.add(fallback)
         nodes = {name: self.outbounds[name] for name in sorted(selected, key=self._positions.__getitem__)}
-        return BalancerSources(tag, nodes, fallback, cascade_config.balancer_may_use_default(balancer, has_candidates=bool(nodes)))
+        may_use_default = cascade_config.balancer_may_use_default(balancer, has_candidates=bool(nodes))
+        default = _warning_default_outbound(self.config) if may_use_default else None
+        return BalancerSources(tag, nodes, fallback, may_use_default, default)
 
     def balancer_candidates(self, tag: str) -> list[dict | None]:
         sources = self.balancer_sources(tag)
@@ -445,7 +447,7 @@ class RoutingTargetIndex:
             return [None]
         nodes = list(sources.outbounds.values())
         if sources.may_use_default:
-            nodes.append(_warning_default_outbound(self.config))
+            nodes.append(sources.default_outbound)
         return nodes
 
     def outbound_path(self, node: dict | None, *, cache_terminal: bool = False) -> tuple[list[dict], dict | None]:
@@ -606,7 +608,16 @@ def remove_geoip_warning_route(config: dict[str, Any], region_code: str) -> bool
     if any(json_string_field(rule, "outboundTag") == tag for rule in kept):
         raise ValidationError(f"Cannot remove {tag}: a custom routing rule still uses this outbound.")
     outbounds = json_field(config, "outbounds") or []
-    changed = _remove_warning_outbounds(outbounds, tag)
+    remaining = [item for item in outbounds if json_string_field(item, "tag") != tag]
+    changed = len(remaining) != len(outbounds)
+    if changed:
+        balancers = probe_balancers(config)
+        references = cascade_config.referenced_outbound_tags({"outbounds": remaining}, balancers=balancers)
+        if tag in references:
+            raise ValidationError(f"Cannot remove {tag}: another outbound or a balancer fallback still uses it.")
+        if any(tag.startswith(prefix) for balancer in balancers for prefix in balancer["selector"]):
+            raise ValidationError(f"Cannot remove {tag}: a balancer selector still matches this outbound.")
+        outbounds[:] = remaining
     if len(kept) != len(rules):
         rules[:] = kept
         changed = True
@@ -714,6 +725,7 @@ class BalancerSources:
     outbounds: dict[str, dict]
     fallback: str
     may_use_default: bool = False
+    default_outbound: dict | None = None
 
 
 def _balancer_sources(config: dict, tag: str | None) -> BalancerSources:
@@ -897,7 +909,7 @@ def ordinary_warning_outbound(config: dict, region: str, *, previous_balancer: B
     complete = not current.fallback or current.fallback in current.outbounds
     possible = list(candidates.values())
     if current.may_use_default:
-        default = _warning_default_outbound(config)
+        default = current.default_outbound
         if default is None:
             complete = False
         else:
@@ -946,17 +958,18 @@ def warning_source_outbound(
     previous_balancer: BalancerSources | None = None,
     removed_tag: str | None = None,
     graph: WarningSourceGraph | None = None,
+    reuse_marker: bool = True,
 ) -> dict[str, Any]:
     if (outbound := _enabled_bypass_source(config, region_code, enabled_routes)) is not None:
         return outbound
-    if enabled_routes is None:
+    if reuse_marker and enabled_routes is None:
         existing = diagnostic_outbound_by_tag(config, geoip_warning_tag(region_code))
         matched_bypass = matching_bypass_outbound_for_warning(config, existing)
         if matched_bypass:
             return matched_bypass
     return ordinary_warning_outbound(config, region_code, previous_balancer=previous_balancer,
                                     removed_tag=removed_tag, fallback_source=source_outbound,
-                                    graph=graph)
+                                    graph=graph, reuse_marker=reuse_marker)
 
 
 def sync_geoip_warning_outbounds(
@@ -967,38 +980,38 @@ def sync_geoip_warning_outbounds(
     previous_balancer: BalancerSources | None = None,
     removed_tag: str | None = None,
     check_wireguard_source: bool = False,
+    check_dependencies: bool = False,
+    reselect_region: str = "",
 ) -> bool:
     tags = warning_tags(config)
     if not tags:
         return False
     if enabled_routes is not None and not isinstance(enabled_routes, dict):
         enabled_routes = tuple(enabled_routes)
+    outbounds_by_tag = RoutingTargetIndex(config).outbounds if check_dependencies or check_wireguard_source else {}
     graph = None
     if check_wireguard_source:
         # Используем привязки bypass, которые получит итоговый config.json.
         # Обычные маркеры до выбора их источников не подтверждают друг друга.
-        outbounds_by_tag = {
-            tag: item for item in json_field(config, "outbounds") or ()
-            if (tag := json_string_field(item, "tag"))
-        }
         bound = {tag: source for tag in tags
                  if (source := _enabled_bypass_source(config, region_from_geoip_warning_tag(tag), enabled_routes))}
         unavailable = set(tags) - bound.keys()
         if removed_tag:
             unavailable.add(removed_tag)
         graph = WarningSourceGraph(outbounds_by_tag | bound, unavailable)
+    reselect_tag = geoip_warning_tag(reselect_region) if reselect_region else ""
     sources = {
         tag: warning_source_outbound(
             config,
             region_from_geoip_warning_tag(tag),
             source_outbound=source_outbound,
             enabled_routes=enabled_routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
-            graph=graph,
+            graph=graph, reuse_marker=tag != reselect_tag,
         )
         for tag in tags
     }
-    if graph is not None:
-        final = WarningSourceGraph(graph.outbounds | sources, {removed_tag} if removed_tag else set())
+    if check_dependencies or check_wireguard_source:
+        final = WarningSourceGraph(outbounds_by_tag | sources, {removed_tag} if removed_tag else set())
         for tag, source in sources.items():
             if final.wireguard_profiles(source) is None:
                 raise ValidationError(f"Cannot resolve outbound dependencies for {tag} in the final routing configuration.")
@@ -1018,7 +1031,9 @@ def sync_geoip_warning_outbounds(
     return changed
 
 
-def apply_bypass_route(config: dict[str, Any], tag: str, region_code: str, *, replaced_tag: str = "") -> None:
+def apply_bypass_route(
+    config: dict[str, Any], tag: str, region_code: str, *, replaced_tag: str = "", check_reachability: bool = True,
+) -> None:
     region = normalize_region_code(region_code)
     source = bypass_outbound(config, tag)
     if not source:
@@ -1031,15 +1046,40 @@ def apply_bypass_route(config: dict[str, Any], tag: str, region_code: str, *, re
     ensure_geoip_warning_outbound(config, region, source)
     index = RoutingTargetIndex(config)
     ensure_geoip_warning_rule(config, region, index=index)
-    conflict = shadowing_region_rule(config, region, index=index)
-    if conflict is not None:
-        if len(conflict["tcp"]) == len(conflict["udp"]) == 1 and conflict["tcp"][0] is conflict["udp"][0]:
-            target = region_shadow_targets(conflict)["tcp"][0]
-            detail = f"an earlier routing rule sends the entire region to {target}"
-        else:
-            detail = f"earlier routing rules cover the entire region ({region_shadow_summary(conflict)})"
-        raise ValidationError(f"Cannot enable {tag} for {region}: {detail}.")
+    if check_reachability:
+        ensure_bypass_route_reachable(config, tag, region, index=index)
     ensure_geoip_domain_strategy(config)
+
+
+def ensure_retained_bypass_routes_reachable(
+    config: dict, previous: dict, routes: Iterable[dict], *, index: RoutingTargetIndex | None = None,
+) -> None:
+    """Отклонить только новое полное перекрытие уже включённого обхода."""
+    index = index or RoutingTargetIndex(config)
+    previous_index = RoutingTargetIndex(previous)
+    for route in routes:
+        if route.get("regionCode"):
+            ensure_bypass_route_reachable(
+                config, route["tag"], route["regionCode"], index=index, previous_index=previous_index,
+            )
+
+
+def ensure_bypass_route_reachable(
+    config: dict, tag: str, region: str, *, index: RoutingTargetIndex | None = None,
+    previous_index: RoutingTargetIndex | None = None,
+) -> None:
+    conflict = shadowing_region_rule(config, region, index=index)
+    if conflict is None or (
+        previous_index is not None and shadowing_region_rule(previous_index.config, region, index=previous_index)
+    ):
+        return
+    if len(conflict["tcp"]) == len(conflict["udp"]) == 1 and conflict["tcp"][0] is conflict["udp"][0]:
+        target = region_shadow_targets(conflict)["tcp"][0]
+        detail = f"an earlier routing rule sends the entire region to {target}"
+    else:
+        detail = f"earlier routing rules cover the entire region ({region_shadow_summary(conflict)})"
+    operation = f"enable {tag} for {region}" if previous_index is None else f"keep {tag} reachable for {region}"
+    raise ValidationError(f"Cannot {operation}: {detail}.")
 
 
 def disable_bypass_route(
@@ -1050,8 +1090,10 @@ def disable_bypass_route(
     remove_outbound: bool = False,
     env_values: dict[str, str] | None = None,
     retained_owner: str = "",
+    defer_warning_source: bool = False,
 ) -> None:
     region = normalize_region_code(region_code)
+    cascade_config.ensure_direct_first(config)
     if retained_owner and retained_owner != tag:
         remove_direct_bypass_region_rules(config, region, tag=tag)
         if remove_outbound:
@@ -1063,9 +1105,9 @@ def disable_bypass_route(
     remove_direct_bypass_region_rules(config, region, tag=tag)
     if remove_outbound:
         _remove_unused_bypass_outbound(config, tag)
-    cascade_config.ensure_direct_first(config)
     if keep_warning:
-        ensure_geoip_warning_outbound(config, region, ordinary_warning_outbound(config, region, reuse_marker=False))
+        if not defer_warning_source:
+            ensure_geoip_warning_outbound(config, region, ordinary_warning_outbound(config, region, reuse_marker=False))
         ensure_geoip_warning_rule(config, region)
         ensure_geoip_domain_strategy(config, env_values)
     else:
