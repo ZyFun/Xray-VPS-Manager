@@ -90,11 +90,17 @@ def managed_inbounds(config):
 
 
 def known_credentials(db_path: Path, *, client_owners: dict | None = None, client_entries: dict | None = None):
-    credentials = {}
     try:
         config = xray_config.load_config(paths().config)
     except (FileNotFoundError, json.JSONDecodeError):
         config = {}
+    if client_entries is None:
+        client_entries = client_repository.db_clients(client_repository.load_db_sql(db_path=db_path))
+    return _credentials(config, client_entries, client_owners)
+
+
+def _credentials(config, client_entries, client_owners):
+    credentials = {}
     inbounds = managed_inbounds(config)
     if not inbounds:
         try:
@@ -112,8 +118,6 @@ def known_credentials(db_path: Path, *, client_owners: dict | None = None, clien
                 continue
             credentials[(split_email(email)[0], tag)] = email
 
-    if client_entries is None:
-        client_entries = client_repository.db_clients(client_repository.load_db_sql(db_path=db_path))
     for name, entry in client_entries.items():
         if client_owners is not None:
             client_owners[name] = access_owner(name, entry)
@@ -550,6 +554,47 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         db = traffic_repository.load_traffic_db_for_read(
             db_path=db_path, include_client_handoff=True, include_pending_access=True,
         )
+    changed_totals, retained_changes, next_pending, access = _calculate_sample(
+        db, runtime, credentials, client_entries, client_owners, progress,
+    )
+    if deadline is not None and time.monotonic() >= deadline:
+        progress("Traffic sync skipped: Xray stop deadline exceeded.")
+        return False
+    traffic_repository.save_totals(
+        changed_totals,
+        retained_changes,
+        db_path=db_path,
+        access_log=db.get("accessLog"),
+        handoff=db.get(DB_FIELD),
+        pending_access=next_pending,
+    )
+    if access.finished_archive is not None:
+        try:
+            remove_traffic_archive(access.finished_archive)
+        except OSError as exc:
+            progress(f"Cannot remove drained Xray access log archive: {exc}")
+    if access.read_error is not None:
+        raise StateError(f"Cannot read Xray access log {paths().access_log}: {access.read_error}") from access.read_error
+    progress(f"Traffic stats saved: {db_path}")
+    return True
+
+
+def preview_for_list(config: dict, client_entries: dict, db: dict, runtime: dict) -> None:
+    """Уточнить отдельный снимок для списка без сохранения итогов и удаления архивов."""
+    owners = {}
+    credentials = _credentials(config, client_entries, owners)
+    # До первого замера показываем текущие счётчики ключа. Общий итог
+    # без базы Stats API не позволяет приписать трафик отдельному ключу.
+    credentials = {
+        key: email for key, email in credentials.items()
+        if db["credentials"].get(key[0])
+        or any(value is not None for value in db["clients"].get(key[0], {}).get("last", {}).values())
+    }
+    _calculate_sample(db, runtime, credentials, client_entries, owners, lambda message: None)
+
+
+def _calculate_sample(db, runtime, credentials, client_entries, client_owners, progress):
+    """Рассчитать замер в памяти. Запись в SQLite и очистка архивов остаются в _sync_locked."""
     previous_totals = traffic_repository.TrafficTotals.from_snapshot(db).values()
     handoff = db.pop(DB_FIELD, {})
     orphan_handoff = db.get("orphanHandoff", False)
@@ -886,9 +931,6 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
     totals = traffic_repository.TrafficTotals.from_snapshot(db)
     changed_totals = totals.changed_since(previous_totals)
     retained_changes = history_changes.for_owners(totals.clients, totals.credentials)
-    if deadline is not None and time.monotonic() >= deadline:
-        progress("Traffic sync skipped: Xray stop deadline exceeded.")
-        return False
     next_pending = {key: value for key, value in (
         ("legacyBeforeAdd", before_add), ("legacy", next_legacy),
         ("online", next_online), ("retiredAccess", next_retired_access),
@@ -906,23 +948,7 @@ def _sync_locked(progress: Progress, db_path: Path, deadline: float | None) -> b
         defaults = {name: default_credentials[name] for name in next_legacy.keys() & default_credentials.keys()}
         if defaults:
             next_pending["legacyDefaults"] = defaults
-    traffic_repository.save_totals(
-        changed_totals,
-        retained_changes,
-        db_path=db_path,
-        access_log=db.get("accessLog"),
-        handoff=db.get(DB_FIELD),
-        pending_access=next_pending if pending_access or next_pending else None,
-    )
-    if access.finished_archive is not None:
-        try:
-            remove_traffic_archive(access.finished_archive)
-        except OSError as exc:
-            progress(f"Cannot remove drained Xray access log archive: {exc}")
-    if access.read_error is not None:
-        raise StateError(f"Cannot read Xray access log {paths().access_log}: {access.read_error}") from access.read_error
-    progress(f"Traffic stats saved: {db_path}")
-    return True
+    return changed_totals, retained_changes, next_pending if pending_access or next_pending else None, access
 
 
 def _exec_stop_deadline() -> float | None:

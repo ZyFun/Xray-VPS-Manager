@@ -364,10 +364,10 @@ def client_route_rows_for_selection(name: str) -> list[dict]:
     db = load_db_sql()
     client_route_service.sync_routes_from_config(config, db)
     entry = db_clients(db).get(name, {})
-    current_tag = client_routes.selected_route_tag(entry)
+    current_tag = client_routes.manual_route_tag(entry) or "auto"
     active_tag = cascade_config.effective_cascade_tag(config)
     rows = []
-    for index, item in enumerate(client_route_service.route_options(db, config), start=1):
+    for index, item in enumerate(client_route_service.client_route_options(db, config), start=1):
         tag = str(item["tag"])
         rows.append(
             {
@@ -397,6 +397,8 @@ def choose_client_route(name: str) -> str:
         return ""
 
     print(f"Выбери страну подключения для клиента: {name}.")
+    if any(row["tag"] == "auto" for row in rows):
+        print("Авто следует за активным каскадом. Выбор страны закрепляет её за клиентом.")
     print_client_route_selection_table(rows)
     while True:
         choice = input("Страна: ").strip()
@@ -418,8 +420,11 @@ def update_selected_client_route() -> None:
     if not tag:
         print("Действие отменено.")
         return
-    run_client_action("route", name, tag)
-    print("После смены страны переподключи VPN, чтобы новые соединения пошли через выбранный маршрут.")
+    with client_change_errors():
+        result = client_service.set_route(name, tag, by_tag=True).result
+    print(f"Страна подключения: {result.label}")
+    if result.runtime_changed:
+        print("После смены страны переподключи VPN, чтобы новые соединения пошли через выбранный маршрут.")
 
 
 def update_selected_client_days() -> None:

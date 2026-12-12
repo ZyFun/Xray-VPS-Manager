@@ -309,6 +309,8 @@ erDiagram
 
 ### Подключения и клиенты
 
+В `clients.extra_json.cascadeSelectionMode` хранится режим `auto` или `manual`, а `clients.selected_cascade_tag` содержит выбранный либо вычисленный тег. Запись без режима и с существующим тегом считается ручной, без действующего тега — автоматической. Новые клиенты используют `auto`. Удаление выбранного каскада переводит клиента в `auto`. Схема остаётся версии 8. Массовая перезапись при обновлении не требуется. Просмотр списка не записывает изменения. Режим и тег входят в `manager.db` и сохраняются в backup/restore.
+
 | Таблица | Назначение |
 |---|---|
 | `reality_connections` | Managed подключения. Имя таблицы осталось legacy-совместимым, поэтому оно не переименовывается без отдельной рискованной миграции. Для VLESS Reality хранятся порт, SNI, fingerprint, public key и short id; для TLS/XHTTP через Caddy дополнительные поля (`security`, `publicHost`, `publicPort`, `localPort`, `xhttpPath`, `xhttpMode`, `xhttpExtra`, TLS version) лежат в `extra_json`. Для Trojan через Caddy в `extra_json` хранятся `protocol=trojan`, `security=tls`, `transport=ws`, `publicHost`, `publicPort`, `localPort`, `wsPath`, TLS version и другие protocol-specific поля; legacy direct TLS/TCP может хранить `certFile` и `keyFile`. |

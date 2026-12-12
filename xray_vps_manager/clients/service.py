@@ -11,14 +11,14 @@ from uuid import uuid4
 from xray_vps_manager.clients import access, connections, credentials, crud, limits, payments, repository, routes, status
 from xray_vps_manager.core import access_log_files, process
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import ApplyConfigError, ConflictError, StateError, ValidationError
+from xray_vps_manager.core.errors import ApplyConfigError, CompensationError, ConflictError, StateError, ValidationError
 from xray_vps_manager.core.locks import activity_lock, current_manager_operation, manager_lock, traffic_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.time import utc_stamp
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_policy_recovery, client_traffic_handoff, traffic as sqlite_traffic
 from xray_vps_manager.xray.apply import apply_config, restart_installed_config, restore_config_backup
-from xray_vps_manager.xray import client_route_runtime, client_routes
+from xray_vps_manager.xray import cascade, client_route_runtime, client_routes
 from xray_vps_manager.xray.config import (
     active_client_any,
     ensure_api_rule_first,
@@ -62,6 +62,7 @@ class RouteSelection:
     tag: str
     label: str
     changed: bool
+    runtime_changed: bool = False
 
 
 def validate_name(name):
@@ -125,6 +126,7 @@ def repair_clients(confirmed: tuple[credentials.RepairCandidate, ...]) -> int:
                         "id": client_id,
                         "created": first.created,
                         "connection": first.tag,
+                        "cascadeSelectionMode": "auto",
                         "credentials": records,
                     })
     return len(candidates)
@@ -225,7 +227,8 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, ini
                         if not mutation.persist:
                             return ClientChange(mutation.result, config, previous, None)
                         if mutation.apply:
-                            routes.ensure_all_client_route_config(config, db)
+                            # Существующий конфликт имён не должен мешать отзыву доступа и проверке лимитов.
+                            routes.ensure_all_client_route_config(config, db, allow_unchanged=True)
                             ensure_api_rule_first(config)
                     except ValidationError:
                         raise
@@ -558,12 +561,12 @@ def rotate_trojan_password(name, connection_tag=None):
     return _change("rotate-trojan-password", mutate)
 
 
-def set_route(name, route_value=None):
+def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
     """Синхронизировать выбор и при необходимости переключить runtime без рестарта."""
     validate_name(name)
     if route_value is None:
         config, db = read_state()
-        routes.sync_routes_from_config(config, db)
+        routes.prepare_route_view(config, db)
         entry = repository.db_clients(db).get(name)
         if entry is None:
             _, item = active_client_any(config, name)
@@ -604,24 +607,36 @@ def set_route(name, route_value=None):
                 with database.report_errors(message="SQLite clients cannot be read"):
                     db = repository.load_db_from_sqlite(conn)
                 previous = deepcopy(db)
-                routes.sync_routes_from_config(config, db)
                 entry = crud.db_entry_for_existing_client(config, db, name)
+                if expected_client_id is not None and str(entry.get("id") or "").strip().lower() != expected_client_id:
+                    raise ConflictError("Клиент изменился. Обнови подписку.")
+                active = cascade.effective_cascade_tag(config)
+                if not active:
+                    raise ValidationError(
+                        "Выбор страны недоступен: общий маршрут сейчас не каскад "
+                        "(включён WARP или каскадный маршрут отключён). Выбери страну после возврата каскадного маршрута."
+                    )
+                routes.sync_route_metadata_from_config(config, db)
+                auto = route_value.strip() == "auto"
+                if by_tag and not auto and not cascade.cascade_outbound(config, route_value):
+                    raise ValidationError("Эта страна сейчас недоступна. Выбери другую.")
+                tag = active if auto else routes.resolve_route_tag(config, db, route_value)
+                # Сохранённый тег авто мог устареть после восстановления или пересборки правил.
+                normalized = client_routes.sync_client_selection(entry, active, set(cascade.cascade_tags(config)))
                 current = client_routes.selected_route_tag(entry)
-                tag = routes.resolve_route_tag(config, db, route_value)
-                changed = current != tag
-                if changed:
-                    if not client_routes.client_routes_allowed(config):
-                        raise ValidationError(
-                            "Выбор страны недоступен: общий маршрут сейчас не каскад "
-                            "(включён WARP или каскадный маршрут отключён). Выбери страну после возврата каскадного маршрута."
-                        )
-                    entry["selectedCascadeTag"] = tag
+                balancer = client_routes.client_balancer_tag(name, entry)
+                client_routes.validate_client_selectors(config, {balancer: tag})
+                matches = client_routes.client_route_matches(config, balancer, credentials.client_emails(name, entry), tag)
+                runtime_changed = current != tag or not matches
+                mode = "auto" if auto else "manual"
+                if not normalized and not runtime_changed and entry.get("cascadeSelectionMode", "manual") == mode:
+                    return ClientChange(RouteSelection(tag, routes.selected_route_label(db, entry), False), config, db, None)
+                entry.update(cascadeSelectionMode=mode, selectedCascadeTag=tag)
+                if runtime_changed:
                     routes.ensure_client_route_config(config, name, entry, tag)
                     ensure_api_rule_first(config)
-                    balancer = client_routes.client_balancer_tag(name, entry)
-                    repository.db_clients(db)[name] = entry
                 undo = repository.write_client_change(conn, db, previous, undo_resources=undo_resources)
-            if changed:
+            if runtime_changed:
                 try:
                     apply_config(config, restart=False, on_applied=remember_apply, before_install=remember_runtime)
                 except ApplyConfigError:
@@ -629,7 +644,7 @@ def set_route(name, route_value=None):
                     raise
                 attempted_override = True
                 client_route_runtime.set_override(balancer, tag)
-            result = RouteSelection(tag, routes.selected_route_label(db, entry), changed)
+            result = RouteSelection(tag, routes.selected_route_label(db, entry), True, runtime_changed)
             return ClientChange(result, config, db, applied.backup if applied else None)
         except BaseException as error:
             if undo is None:
@@ -643,8 +658,9 @@ def set_route(name, route_value=None):
                 actions.append(("Балансер Xray", restore_runtime))
             actions.append(("Клиентские данные SQLite", restore_db))
             if isinstance(error, ApplyConfigError) and error.stage == "rollback":
-                error = StateError("Не удалось восстановить конфигурацию Xray; состояние не подтверждено",
-                                   detail=error.detail)
+                error = CompensationError(
+                    "Не удалось восстановить конфигурацию Xray; состояние не подтверждено", detail=error.detail,
+                )
             compensate(error, actions)
 
 

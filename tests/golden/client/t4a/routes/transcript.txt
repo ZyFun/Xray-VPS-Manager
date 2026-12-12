@@ -4,12 +4,13 @@ exit: 0
 stdout:
 Client cascade routes synchronized.
 Backup: <ROOT>/usr/local/etc/xray/config.json.bak.20261006120000000000
-+---------+-------------+---------------+
-| COUNTRY | TAG         | GLOBAL ACTIVE |
-+---------+-------------+---------------+
-| new     | cascade-new | -             |
-| old     | cascade-old | yes           |
-+---------+-------------+---------------+
++------------+-------------+---------------+
+| COUNTRY    | TAG         | GLOBAL ACTIVE |
++------------+-------------+---------------+
+| new        | cascade-new | -             |
+| old        | cascade-old | yes           |
+| Авто (old) | auto        | -             |
++------------+-------------+---------------+
 
 stderr:
 
@@ -24,7 +25,7 @@ state:
 +++ after/SQLite
 @@ -2 +2 @@
 -["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{}", null]
-+["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", "cascade-old"]
++["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\",\"cascadeSelectionMode\":\"auto\"}", "cascade-old"]
 @@ -7,0 +8,2 @@
 +["cascade-new", "", "new", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
 +["cascade-old", "", "old", "2026-10-06T12:00:00Z", "2026-10-06T12:00:00Z", "{}"]
@@ -60,14 +61,15 @@ state:
 exit: 0
 stdout:
 Client: alice
-Current country: old
+Current country: Авто (old)
 Current cascade: cascade-old
-+---------+-------------+---------------+
-| COUNTRY | TAG         | GLOBAL ACTIVE |
-+---------+-------------+---------------+
-| new     | cascade-new | -             |
-| old     | cascade-old | yes           |
-+---------+-------------+---------------+
++------------+-------------+---------------+
+| COUNTRY    | TAG         | GLOBAL ACTIVE |
++------------+-------------+---------------+
+| new        | cascade-new | -             |
+| old        | cascade-old | yes           |
+| Авто (old) | auto        | -             |
++------------+-------------+---------------+
 
 stderr:
 
@@ -93,8 +95,8 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -2 +2 @@
--["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", "cascade-old"]
-+["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\"}", "cascade-new"]
+-["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\",\"cascadeSelectionMode\":\"auto\"}", "cascade-old"]
++["alice", "00000000-0000-4000-8000-000000000001", "alice|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000001\",\"flow\":\"xtls-rprx-vision\",\"email\":\"alice|created=2026-10-06T12:00:00Z|connection=vless-reality\"}", "{\"protocol\":\"vless\",\"cascadeSelectionMode\":\"manual\"}", "cascade-new"]
 --- before/config backups
 +++ after/config backups
 @@ -1,0 +2 @@
@@ -121,12 +123,13 @@ state:
 exit: 0
 stdout:
 Client cascade routes are already synchronized.
-+---------+-------------+---------------+
-| COUNTRY | TAG         | GLOBAL ACTIVE |
-+---------+-------------+---------------+
-| new     | cascade-new | -             |
-| old     | cascade-old | yes           |
-+---------+-------------+---------------+
++------------+-------------+---------------+
+| COUNTRY    | TAG         | GLOBAL ACTIVE |
++------------+-------------+---------------+
+| new        | cascade-new | -             |
+| old        | cascade-old | yes           |
+| Авто (old) | auto        | -             |
++------------+-------------+---------------+
 
 stderr:
 

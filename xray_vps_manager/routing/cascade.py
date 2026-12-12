@@ -222,7 +222,7 @@ def configure_cascade(config, outbound, *, warn: Report | None = None):
         (
             index
             for index, item in enumerate(config.get("outbounds", []))
-            if item.get("tag") == tag
+            if xray_config.json_string_field(item, "tag") == tag
         ),
         None,
     )
@@ -233,7 +233,7 @@ def configure_cascade(config, outbound, *, warn: Report | None = None):
         # After the other cascades; direct stays first as the route for traffic without a rule.
         insert_index = 1
         for index, item in enumerate(config["outbounds"]):
-            if cascade_config.is_cascade_tag(item.get("tag")):
+            if cascade_config.is_cascade_tag(xray_config.json_string_field(item, "tag")):
                 insert_index = index + 1
         config["outbounds"].insert(insert_index, outbound)
     bypass_config.ensure_private_block_rule(config)
@@ -389,9 +389,6 @@ def remove(tag: str, *, warn: Report) -> CascadeChange:
         if db is not None:
             client_route_service.sync_route_metadata_from_config(before, db)
             repository.db_cascade_routes(db).pop(tag, None)
-            for entry in repository.db_clients(db).values():
-                if isinstance(entry, dict) and entry.get("selectedCascadeTag") == tag:
-                    entry["selectedCascadeTag"] = cascade_config.effective_cascade_tag(config)
             client_route_service.ensure_all_client_route_config(config, db, after_cascade_removal=True)
         applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)), history=history)
     return CascadeChange(applied.backup, current_route_label(config))

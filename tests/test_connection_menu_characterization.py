@@ -305,7 +305,7 @@ class ConnectionMenuCharacterizationTests(unittest.TestCase):
             })
 
     def test_reality_menu(self):
-        """VIREI-256: меняются параметры транспорта и flow, прочие метаданные сохраняются."""
+        """VIREI-256: меняются транспорт и flow. VIREI-235: удаляемая запись нового клиента содержит auto."""
         with self.scenario("reality_menu") as (box, action):
             self.seed_legacy_vless_file(box)
             action(REALITY, "1")

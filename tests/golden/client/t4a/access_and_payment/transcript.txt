@@ -134,7 +134,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -2,0 +3 @@
-+["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-07T00:00:00+03:00", 1, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
++["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-07T00:00:00+03:00", 1, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -4,0 +6 @@
 +["bob", "vless-reality", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 @@ -12,0 +15 @@
@@ -172,8 +172,8 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -3 +3 @@
--["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-05T21:00:00Z", 1, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
-+["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 0, "expired", "2026-10-06T12:00:00Z", "2026-10-05T21:00:00Z", 1, "2026-10-06T12:00:00Z", "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
+-["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-05T21:00:00Z", 1, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
++["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 0, "expired", "2026-10-06T12:00:00Z", "2026-10-05T21:00:00Z", 1, "2026-10-06T12:00:00Z", "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -6 +6 @@
 -["bob", "vless-reality", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 +["bob", "vless-reality", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 0, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]

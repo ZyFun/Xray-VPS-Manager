@@ -595,6 +595,54 @@ class RoutingT6Tests(TestCase):
         with database.session() as connection:
             return cascade_db.activation_history_record(connection)
 
+    def test_ambiguous_client_selector_refuses_use_and_manual_choice_before_write(self):
+        self.add_cascade("de2")
+        self.add_cascade("de")
+        before = self.path.read_bytes()
+        history = self.cascade_history_record()
+        rows = self.box.db_rows("clients", "cascade_routes")
+        for command in (("cascade", "use", "de"), ("client", "route", "alice", "cascade-de")):
+            result = self.cli(*command, code=1)
+            self.assertIn("cascade-de2", result.stderr)
+            self.assertIn("cascade-de ", result.stderr)
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(self.cascade_history_record(), history)
+            self.assertEqual(self.box.db_rows("clients", "cascade_routes"), rows)
+        self.cli("client", "sync-routes")
+        config = self.box.config()
+        balancer = config["routing"]["balancers"][0]["tag"]
+        sources = bypass_config.RoutingTargetIndex(config).balancer_sources(balancer)
+        self.assertEqual(list(sources.outbounds), ["cascade-de2"])
+        self.cli("cascade", "remove", "de2", processes=(1, 1), backups=1)
+        self.cli("client", "sync-routes")
+        sources = bypass_config.RoutingTargetIndex(self.box.config()).balancer_sources(balancer)
+        self.assertEqual(list(sources.outbounds), ["cascade-de"])
+
+    def test_add_cannot_widen_an_existing_client_selector(self):
+        self.add_cascade("de")
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("clients", "cascade_routes")
+        result = self.cli("cascade", "add", "de-backup", stdin=CASCADE_LINK + "\n", code=1)
+        self.assertIn("cascade-de-backup", result.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.box.db_rows("clients", "cascade_routes"), rows)
+
+    def test_imported_selector_conflict_blocks_sync_and_mode_change_but_allows_disabling_client(self):
+        self.add_cascade("de")
+        config = self.box.config()
+        original = next(out for out in config["outbounds"] if out["tag"] == "cascade-de")
+        config["outbounds"].append({**original, "tag": "cascade-de2"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        rows = self.box.db_rows("clients", "cascade_routes")
+        for command in (("sync-routes",), ("route", "alice", "auto"), ("route", "alice", "de")):
+            result = self.cli("client", *command, code=1)
+            self.assertIn("cascade-de2", result.stderr)
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(self.box.db_rows("clients", "cascade_routes"), rows)
+        self.cli("client", "disable", "alice", processes=(1, 1), backups=1)
+        self.assertFalse(clients.load_db_sql()["clients"]["alice"]["enabled"])
+
     def test_cascade_remove_restores_recent_selection_and_forgets_removed_tags(self):
         for name in ("main", "backup", "nl"):
             self.add_cascade(name)
@@ -608,6 +656,8 @@ class RoutingT6Tests(TestCase):
 
         self.cli("cascade", "remove", "backup", processes=(1, 1), backups=1)
         self.assert_routes(("direct", "cascade-main", "cascade-nl", "blocked"), "cascade-nl")
+        self.assertEqual(self.box.config()["routing"]["balancers"][0]["selector"], ["cascade-nl"])
+        self.assertEqual(clients.load_db_sql()["clients"]["alice"]["cascadeSelectionMode"], "auto")
         self.add_cascade("backup")
         self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
         self.cli("cascade", "remove", "nl", processes=(1, 1), backups=1)
@@ -708,12 +758,13 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(cascade_db.activation_history_tags(self.cascade_history_record()), ("cascade-main",))
 
     def test_cascade_remove_compensates_after_actual_commit(self):
+        """VIREI-235: удаление ручного выбора переводит в авто, отмена возвращает и тег, и режим."""
         for name in ("main", "backup", "nl"):
             self.add_cascade(name)
         self.cli("cascade", "use", "nl", processes=(1, 1), backups=1)
         self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
         db = clients.load_db_sql()
-        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-backup"
+        db["clients"]["alice"].update(selectedCascadeTag="cascade-backup", cascadeSelectionMode="manual")
         clients.save_db(db)
         original = self.path.read_bytes()
         history = self.cascade_history_record()
@@ -732,7 +783,8 @@ class RoutingT6Tests(TestCase):
                 failed = True
                 with write_session() as connection:
                     self.assertIsNone(cascade_db.get_route(connection, "cascade-backup"))
-                    self.assertEqual(clients.get_client(connection, "alice")["selectedCascadeTag"], "cascade-nl")
+                    client = clients.get_client(connection, "alice")
+                    self.assertEqual((client["selectedCascadeTag"], client["cascadeSelectionMode"]), ("cascade-nl", "auto"))
                     self.assertEqual(cascade_db.activation_history_tags(cascade_db.activation_history_record(connection)),
                                      ("cascade-nl", "cascade-main"))
                     sqlite_settings.set_metadata(connection, "test.independentWrite", "committed")
@@ -758,7 +810,7 @@ class RoutingT6Tests(TestCase):
                 self.add_cascade("backup")
                 self.cli("cascade", "use", "backup", processes=(1, 1), backups=1)
                 db = clients.load_db_sql()
-                db["clients"]["alice"]["selectedCascadeTag"] = "cascade-backup"
+                db["clients"]["alice"].update(selectedCascadeTag="cascade-backup", cascadeSelectionMode="manual")
                 clients.save_db(db)
                 tables = ("cascade_routes", "clients", "client_credentials")
                 original = self.path.read_bytes(), self.box.db_rows(*tables), self.cascade_history_record()
@@ -2434,7 +2486,7 @@ class RoutingT6Tests(TestCase):
         for name in ("main", "west", "spare", "extra"):
             self.add_cascade(name)
         db = clients.load_db_sql()
-        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-west"
+        db["clients"]["alice"].update(selectedCascadeTag="cascade-west", cascadeSelectionMode="manual")
         clients.save_db(db)
         config = self.box.config()
         rules = config["routing"]["rules"]
@@ -2482,7 +2534,7 @@ class RoutingT6Tests(TestCase):
         for name in ("main", "west", "spare", "extra"):
             self.add_cascade(name)
         db = clients.load_db_sql()
-        db["clients"]["alice"]["selectedCascadeTag"] = "cascade-west"
+        db["clients"]["alice"].update(selectedCascadeTag="cascade-west", cascadeSelectionMode="manual")
         clients.save_db(db)
         config = self.box.config()
         client_rule = next(rule for rule in config["routing"]["rules"] if rule.get("balancerTag"))
@@ -3261,6 +3313,7 @@ class RoutingT6Tests(TestCase):
             self.assertEqual(self.box.config()["routing"]["rules"], rules)
 
     def test_warp_cycle_synchronizes_geoip_and_reports_restored_cascade_across_commands(self):
+        """VIREI-235: клиент в авто следует за восстановленным каскадом вместе с обычными GeoIP-маркерами."""
         self.add_cascade("north")
         self.add_cascade("west", VLESS_LINK)
         self.add_bypass("DE", link=CASCADE_LINK)
@@ -3292,6 +3345,7 @@ class RoutingT6Tests(TestCase):
         restored = self.box.config()
         self.assertEqual([rule for rule in restored["routing"]["rules"] if "network" in rule], [scoped, west, office])
         self.assertTrue(client_route_config.client_route_rule_count(restored))
+        self.assertEqual(restored["routing"]["balancers"][0]["selector"], ["cascade-west"])
         self.assertIn("active route: cascade-west", xray_test_command.check_cascade_config(SimpleNamespace(context={"config": restored})))
         self.assertIn("Testing outbound through Xray cascade: cascade-west", self.cli("cascade", "test").stdout)
         self.assertIn("use cascade-west", self.cli("telegram", "mode", "cascade", processes=(1, 1), backups=1).stdout)
@@ -3302,6 +3356,8 @@ class RoutingT6Tests(TestCase):
         rules = self.box.config()["routing"]["rules"]
         self.assertEqual([rule for rule in rules if "network" in rule], [scoped, north, office])
         self.assert_warning("US", "cascade-north")
+        self.assert_warning("DE", "bypass-edge")
+        self.assertEqual(self.box.config()["routing"]["balancers"][0]["selector"], ["cascade-north"])
 
     def test_cascade_use_reports_first_user_egress_and_preserves_its_priority(self):
         self.add_cascade("north")

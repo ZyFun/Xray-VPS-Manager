@@ -112,7 +112,7 @@ def bypass_outbound(config: dict[str, Any], tag: str) -> dict[str, Any] | None:
 
 def remove_tagged_outbounds(config: dict[str, Any], tag: str) -> bool:
     outbounds = config.setdefault("outbounds", [])
-    kept = [outbound for outbound in outbounds if outbound.get("tag") != tag]
+    kept = [outbound for outbound in outbounds if json_string_field(outbound, "tag") != tag]
     if len(kept) == len(outbounds):
         return False
     config["outbounds"] = kept

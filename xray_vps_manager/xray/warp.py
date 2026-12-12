@@ -409,7 +409,7 @@ def disable_warp_route(
                 if not cascade_config.is_xray_catchall_rule(candidate, WARP_OUTBOUND_TAG)]
         other_rules = [*rules[:index], *kept]
         if previous_catchall is None or (previous_catchall and not any(
-            outbound.get("tag") == previous_catchall for outbound in config.get("outbounds", [])
+            outbound.get("tag") == previous_catchall for outbound in probe_outbounds(config)
         )):
             previous_catchall = cascade_config.selected_cascade_tag(config, cascade_history)
         if previous_catchall and not any(

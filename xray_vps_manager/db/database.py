@@ -36,9 +36,9 @@ _wait_for_writer = ContextVar("wait_for_sqlite_writer", default=False)
 
 
 @contextmanager
-def wait_for_writer() -> Iterator[None]:
-    """В этом сценарии временная конкуренция писателей может пережить busy_timeout."""
-    token = _wait_for_writer.set(True)
+def wait_for_writer(*, retry_busy: bool = True) -> Iterator[None]:
+    """Разрешить повторы после busy_timeout или временно ограничить ожидание самим таймаутом SQLite."""
+    token = _wait_for_writer.set(retry_busy)
     try:
         yield
     finally:

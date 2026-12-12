@@ -22,6 +22,7 @@ from xray_vps_manager.runner import fail
 from xray_vps_manager.traffic import limits as traffic_limits
 from xray_vps_manager.traffic import reports as traffic_reports
 from xray_vps_manager.traffic import repository as traffic_repository
+from xray_vps_manager.traffic import sync as traffic_sync
 from xray_vps_manager.traffic.stats import query_runtime_stats
 
 GREEN = "\033[92m"
@@ -72,9 +73,10 @@ def cmd_list():
     if not rows:
         print("No clients.")
         return
-    sync_traffic()
-    traffic_db = traffic_repository.load_traffic_db_for_read()
+    traffic_db = traffic_repository.load_traffic_db_for_read(include_client_handoff=True, include_pending_access=True)
     stats = query_user_stats()
+    if stats is not None:
+        traffic_sync.preview_for_list(config, client_repository.db_clients(db), traffic_db, stats)
     display_timezone = client_settings.manager_timezone()
     table_rows = []
     for row in rows:

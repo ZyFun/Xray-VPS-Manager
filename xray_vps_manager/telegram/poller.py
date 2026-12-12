@@ -11,9 +11,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from xray_vps_manager.clients import routes as client_route_service
+from xray_vps_manager.clients import routes as client_route_service, service as client_service
 from xray_vps_manager.core.clock import parse_time
-from xray_vps_manager.core.errors import LockTimeout, StateError
+from xray_vps_manager.core.errors import CompensationError, LockTimeout, ManagerError, StateError
 from xray_vps_manager.db import database
 from xray_vps_manager.telegram import admin, bot_commands, keyboards, messages, subscriptions, traffic
 from xray_vps_manager.xray import client_routes
@@ -22,14 +22,12 @@ USER_POLL_SHORT_TIMEOUT = 2
 USER_POLL_LONG_TIMEOUT = 45
 USER_POLLER_SLEEP_UNCONFIGURED = 30
 USER_POLLER_SLEEP_ERROR = 5
-# xray-client route waits up to 60 s for manager.lock before switching the route;
-# the call budget must outlast that wait so LockTimeout fires instead of a kill mid-write.
-CLIENT_ROUTE_TIMEOUT = 120
 CLIENT_CALLBACK_GUARDS_KEY = "callbackGuards"
 CLIENT_CONSUMED_CALLBACK_LIMIT = 40
 CLIENT_CALLBACK_STALE_TEXT = "Эта кнопка уже устарела. Используй последнее сообщение бота."
 CLIENT_CALLBACK_CROSS_MENU_ACTIONS = ("client:menu",)
 CLIENT_CALLBACK_CROSS_MENU_PREFIXES = ("client:activity-exception:",)
+COUNTRY_INACTIVE = "Выбор страны недоступен, пока не включён каскад."
 
 
 @dataclass(frozen=True)
@@ -241,23 +239,26 @@ def send_client_activity_exceptions_menu(ctx: PollerContext, db, chat_id, text=N
 
 def send_client_country_menu(ctx: PollerContext, db, chat_id, text=None):
     client_db, config = ctx.load_country_routes()
-    client_route_service.assign_default_client_routes(config, client_db)
     _name, entry, error = subscriptions.subscription_entry_for_chat(db, chat_id, client_db)
     if error:
         send_client_menu(ctx, db, chat_id, error)
         return
-    options = client_route_service.route_options(client_db, config)
+    if config and not client_routes.client_routes_allowed(config):
+        send_client_menu(ctx, db, chat_id, COUNTRY_INACTIVE)
+        return
+    options = client_route_service.client_route_options(client_db, config)
     if not options:
         send_client_menu(
             ctx, db, chat_id, "Сейчас нет доступных для выбора стран. Попробуй позже или обратись к администратору."
         )
         return
-    current_tag = client_routes.selected_route_tag(entry)
+    current_tag = client_routes.manual_route_tag(entry) or "auto"
     current_label = client_route_service.selected_route_label(client_db, entry)
+    prompt = "Авто следует за активным каскадом. Выбери страну, чтобы закрепить её."
     response = ctx.send_chat_message(
         db,
         chat_id,
-        text or f"Текущая страна: {current_label}\n\nВыбери страну подключения.",
+        text or f"Текущая страна: {current_label}\n\n{prompt}",
         reply_markup=keyboards.client_country_keyboard(options, current_tag),
     )
     register_client_message(ctx, db, chat_id, response)
@@ -646,35 +647,43 @@ def handle_callback_query(ctx: PollerContext, db, update):
             ctx.answer_callback_query(db, callback_id)
             send_client_menu(ctx, db, chat_id, error)
             return True
+        if config and not client_routes.client_routes_allowed(config):
+            ctx.answer_callback_query(db, callback_id, "Выбор страны недоступен")
+            send_client_menu(ctx, db, chat_id, COUNTRY_INACTIVE)
+            return True
         tag = data[len("client:country:"):]
-        options = {item["tag"]: item for item in client_route_service.route_options(client_db, config)}
+        options = {item["tag"] for item in client_route_service.client_route_options(client_db, config)}
         if tag not in options:
             ctx.answer_callback_query(db, callback_id, "Страна недоступна")
             send_client_country_menu(ctx, db, chat_id, "Эта страна сейчас недоступна. Выбери другую.")
             return True
-        if client_routes.selected_route_tag(entry) == tag:
-            label = client_routes.route_label(options[tag], tag)
-            ctx.answer_callback_query(db, callback_id, "Уже выбрана")
-            send_client_country_menu(ctx, db, chat_id, f"Эта страна уже выбрана: {label}.")
+        try:
+            # Сценарий держит manager.lock. Повторы сверх busy_timeout нужны только самому poller.
+            with database.wait_for_writer(retry_busy=False):
+                result = client_service.set_route(
+                    name, tag, by_tag=True, expected_client_id=subscriptions.client_entry_id(entry),
+                ).result
+        except CompensationError:
+            print("ERROR: восстановление маршрута не подтверждено. Проверьте SQLite, config.json и балансер Xray.",
+                  file=sys.stderr)
+            ctx.answer_callback_query(db, callback_id, "Маршрут требует проверки")
+            send_client_menu(ctx, db, chat_id, "Состояние маршрута требует проверки. Обратись к администратору.")
             return True
-        result = ctx.run_capture([str(ctx.xray_client), "route", name, tag], timeout=CLIENT_ROUTE_TIMEOUT)
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+        except ManagerError:
             ctx.answer_callback_query(db, callback_id, "Не удалось переключить")
-            send_client_country_menu(ctx, db, chat_id, "Не удалось переключить страну: " + detail)
+            send_client_country_menu(
+                ctx, db, chat_id, "Не удалось переключить страну. Попробуй позже или обратись к администратору.",
+            )
             return True
-        label = client_routes.route_label(options[tag], tag)
+        if not result.changed:
+            ctx.answer_callback_query(db, callback_id, "Уже выбрана")
+            send_client_country_menu(ctx, db, chat_id, f"Эта страна уже выбрана: {result.label}.")
+            return True
         ctx.answer_callback_query(db, callback_id, "Готово")
-        updated_db = ctx.load_client_db()
-        updated_entry = subscriptions.client_db_clients(updated_db).get(name, entry)
-        send_client_country_menu(
-            ctx,
-            db,
-            chat_id,
-            f"Страна подключения изменена: {label}.\n\n"
-            f"Текущая страна: {client_route_service.selected_route_label(updated_db, updated_entry)}\n\n"
-            "Переподключи VPN, чтобы новые соединения пошли через выбранный маршрут.",
-        )
+        text = f"Страна подключения изменена: {result.label}."
+        if result.runtime_changed:
+            text += "\n\nПереподключи VPN, чтобы новые соединения пошли через выбранный маршрут."
+        send_client_country_menu(ctx, db, chat_id, text)
         return True
     if data.startswith("client:traffic:"):
         ctx.answer_callback_query(db, callback_id)
