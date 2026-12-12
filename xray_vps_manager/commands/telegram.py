@@ -118,13 +118,12 @@ def load_country_routes():
         config = xray_config.load_config()
     except Exception:
         return db, {}
-    client_route_service.sync_route_metadata_from_config(config, db)
+    client_route_service.prepare_route_view(config, db)
     return db, config
 
 
 def load_client_db():
-    db, config = load_country_routes()
-    client_route_service.assign_default_client_routes(config, db)
+    db, _ = load_country_routes()
     return db
 
 

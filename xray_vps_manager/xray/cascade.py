@@ -7,7 +7,8 @@ from collections.abc import Iterable
 from typing import Any
 
 from xray_vps_manager.xray.config import (
-    effective_routing_field, json_field, json_string_field, literal_port_ranges, routing_member, routing_rule_list,
+    effective_routing_field, json_field, json_string_field, literal_port_ranges, probe_outbounds, routing_member,
+    routing_rule_list,
 )
 
 CASCADE_TAG_PREFIX = "cascade-"
@@ -182,15 +183,20 @@ def effective_balancer_tag(config: dict[str, Any]) -> str:
 
 
 def cascade_outbounds(config: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        outbound
-        for outbound in config.get("outbounds", [])
-        if is_cascade_tag(outbound.get("tag"))
-    ]
+    """Представление для чтения с фактическим тегом Xray без изменения исходного конфига."""
+    # При повторе секции Outbounds предыдущий слот может дать тег даже для null.
+    if sum(key.casefold() == "outbounds" for key in config) > 1:
+        return [item for item in probe_outbounds(config) if is_cascade_tag(item.get("tag"))]
+    result = []
+    for outbound in json_field(config, "outbounds") or ():
+        tag = json_string_field(outbound, "tag")
+        if is_cascade_tag(tag):
+            result.append(outbound if outbound.get("tag") == tag else {**outbound, "tag": tag})
+    return result
 
 
 def cascade_tags(config: dict[str, Any]) -> list[str]:
-    return [str(outbound.get("tag")) for outbound in cascade_outbounds(config) if outbound.get("tag")]
+    return [outbound["tag"] for outbound in cascade_outbounds(config)]
 
 
 def cascade_outbound(config: dict[str, Any], tag: str) -> dict[str, Any] | None:

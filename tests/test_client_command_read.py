@@ -11,8 +11,10 @@ from tests.test_client_characterization import (
 )
 from xray_vps_manager.clients import links, repository
 from xray_vps_manager.commands import client_arguments
+from xray_vps_manager.core import access_log_files
 from xray_vps_manager.db import database
 from xray_vps_manager.caddy import sites
+from xray_vps_manager.traffic import sync as traffic_sync
 
 
 def script_caddy(box):
@@ -32,7 +34,60 @@ class ClientCommandReadTests(unittest.TestCase):
         self.assertEqual(result.exit_code, code, result.stderr)
         return result
 
-    def test_list_uses_live_stats_for_a_new_key_when_presync_fails(self):
+    def test_list_previews_each_counter_without_saving_or_double_counting(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            self.run_client(box, "add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+            self.run_client(box, "add", "bob", "0", "--connection", "vless-reality")
+            self.run_client(box, "add", "bob", "--connection", "vless-reality-2")
+            credentials = repository.load_db()["clients"]["bob"]["credentials"]
+            emails = [credentials[tag]["client"]["email"] for tag in sorted(credentials)]
+            helper = box.paths.sbin_dir / "xray-traffic-sync"
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            helper.touch()
+            query = (box.paths.xray_bin, "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+
+            def installed_sync(*args, **kwargs):
+                self.assertTrue(traffic_sync.run(lambda message: None))
+                return box.processes.ok()
+
+            def snapshot():
+                with database.session(read_snapshot=True) as conn:
+                    return tuple(conn.iterdump())
+
+            def check_preview(counters, expected):
+                stats = [{"name": f"user>>>{email}>>>traffic>>>downlink", "value": mb * 1024**2}
+                         for email, mb in zip(emails, counters, strict=True)]
+                box.processes.script({query: box.processes.ok(json.dumps({"stat": stats}))})
+                before = snapshot()
+                for _ in range(2):
+                    output = self.run_client(box, "list").stdout
+                    rows = [line for line in output.splitlines() if line.startswith("| bob ")]
+                    for row, mb in zip(rows, [sum(expected), *expected], strict=True):
+                        self.assertIn(f"{mb}.00MB", row)
+                        self.assertIn("online", row)
+                    self.assertEqual(snapshot(), before)
+                self.assertNotIn((str(helper), "--quiet"), box.processes.calls)
+
+            box.processes.script({(helper, "--quiet"): installed_sync})
+            log = box.paths.access_log
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(f"2026/10/06 14:59:00 from 192.0.2.1:1234 accepted tcp:example.org:443 email: {emails[0]}\n")
+            access_log_files.retain_traffic_archive(log, "20261006-115930000000Z")
+            log.unlink()
+            log.touch()
+            access_log_files.seal_traffic_archives(log)
+            archive, = access_log_files.traffic_archives(log)
+            check_preview([2, 3], [2, 3])
+            self.assertTrue(archive.exists())
+            self.assertTrue(traffic_sync.run(lambda message: None))
+            self.assertFalse(archive.exists())
+            # Первый счётчик вырос, второй начал отсчёт заново после перезапуска.
+            check_preview([5, 1], [5, 4])
+            self.assertTrue(traffic_sync.run(lambda message: None))
+            check_preview([5, 1], [5, 4])
+
+    def test_list_uses_live_stats_for_a_new_key_without_presync(self):
         with Sandbox() as box, running_xray(box):
             script_processes(box)
             self.run_client(box, "add", "bob", "0")

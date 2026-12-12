@@ -43,6 +43,21 @@ def add_client_route(config: dict, selector: str = "cascade-main") -> None:
 
 
 class CascadeManagementTests(unittest.TestCase):
+    def test_imported_cascade_uses_effective_tag_without_reordering_or_mutating_on_read(self):
+        config = base_config()
+        imported = {**cascade_outbound("old"), "Tag": "cascade-main", "TAG": None}
+        config["outbounds"].extend([imported, cascade_outbound("backup")])
+        original = json.dumps(config)
+        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-main", "cascade-backup"])
+        self.assertIsNone(cascade_config.cascade_outbound(config, "cascade-MAIN"))
+        self.assertIsNone(cascade_config.cascade_outbound(config, "cascade-old"))
+        split = {**config, "Outbounds": [None, None, {"Tag": None}, {"TAG": "cascade-other"}]}
+        self.assertEqual(cascade_config.cascade_tags(split), ["cascade-main", "cascade-other"])
+        self.assertEqual(json.dumps(config), original)
+        cascade_routing.configure_cascade(config, cascade_outbound("main"))
+        self.assertEqual(cascade_config.cascade_tags(config), ["cascade-main", "cascade-backup"])
+        self.assertEqual(config["outbounds"][2], cascade_outbound("main"))
+
     def test_use_and_remove_keep_cli_error_for_invalid_geoip_region(self):
         for command in ("use", "remove"):
             with self.subTest(command=command), Sandbox() as box:

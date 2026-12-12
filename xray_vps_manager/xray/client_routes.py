@@ -7,7 +7,10 @@ from typing import Any
 
 from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray.config import effective_routing_field, effective_struct_sections, json_field, json_string_field, json_string_list, routing_member
+from xray_vps_manager.xray.config import (
+    effective_routing_field, effective_struct_sections, json_field, json_string_field, json_string_list,
+    probe_balancers, probe_outbounds, routing_member,
+)
 
 ROUTING_SERVICE = "RoutingService"
 CLIENT_BALANCER_PREFIX = "client-route-"
@@ -41,6 +44,28 @@ def selected_route_tag(entry: dict[str, Any] | None) -> str:
     if not isinstance(entry, dict):
         return ""
     return str(entry.get("selectedCascadeTag") or "").strip()
+
+
+def manual_route_tag(entry: dict[str, Any] | None) -> str:
+    """До появления режима сохранённый тег мог быть ручным, даже если совпадает с общим."""
+    if not entry or entry.get("cascadeSelectionMode") == "auto":
+        return ""
+    return selected_route_tag(entry)
+
+
+def sync_client_selection(entry: dict[str, Any], active: str, configured: set[str]) -> bool:
+    """Сохранить закрепление или обновить вычисленный тег, не превращая его в закрепление."""
+    selected = selected_route_tag(entry)
+    # При WARP и direct запоминаем последний доступный каскад до восстановления правил.
+    if selected in configured and (not active or manual_route_tag(entry)):
+        return False
+    # Старая запись без тега уже означает авто. Не нужна запись ради одного поля.
+    if not active and not selected and "cascadeSelectionMode" not in entry:
+        return False
+    if selected == active and entry.get("cascadeSelectionMode") == "auto":
+        return False
+    entry.update(cascadeSelectionMode="auto", selectedCascadeTag=active)
+    return True
 
 
 def client_balancer_tag(name: str, entry: dict[str, Any]) -> str:
@@ -120,6 +145,51 @@ def client_route_rule_count(config: dict[str, Any]) -> int:
     return sum(1 for rule in rules if is_client_balancer_tag(rule_balancer_tag(rule)))
 
 
+def validate_client_selectors(config: dict, targets: dict[str, str], *, allow_unchanged: bool = False) -> None:
+    """Xray читает selector как префикс. У клиентского маршрута должен быть один выход."""
+    if not targets:
+        return
+    previous = {b["tag"]: b["selector"] for b in probe_balancers(config)} if allow_unchanged else {}
+    selected = {tag for owner, tag in targets.items() if tag and previous.get(owner) != [tag]}
+    if not selected:
+        return
+    tags = [node.get("tag", "") for node in probe_outbounds(config)]
+    for target in sorted(selected):
+        for other in tags:
+            if other != target and other.startswith(target):
+                raise ValidationError(
+                    f"Селектор {target} также выбирает {other}. "
+                    "Выбери каскад с однозначным тегом или устрани совпадение префиксов."
+                )
+
+
+def client_route_matches(config: dict, balancer_tag: str, emails: list[str], target: str) -> bool:
+    """Проверить маршрут до общего правила. API меняет только цель существующего балансера."""
+    balancers = effective_routing_field(config, "balancers") or ()
+    balancer = next((b for b in balancers if json_string_field(b, "tag") == balancer_tag), None)
+    missing = set(emails)
+    inconsistent = "Клиентские правила Xray требуют синхронизации. Выполни xray-client sync-routes."
+    for rule in effective_routing_field(config, "rules") or ():
+        if cascade_config.is_xray_catchall_rule(rule):
+            break
+        owner = rule_balancer_tag(rule)
+        if not is_client_balancer_tag(owner):
+            continue
+        users = json_string_list(json_field(rule, "user"))
+        if missing.isdisjoint(users):
+            continue
+        if owner != balancer_tag or not cascade_config.is_xray_catchall_rule({"network": "tcp,udp", **rule, "user": []}):
+            raise ValidationError(inconsistent)
+        missing.difference_update(users)
+
+    # До первой синхронизации клиент без индивидуального правила идёт через общий каскад.
+    if balancer is None and missing == set(emails) and target == cascade_config.effective_cascade_tag(config):
+        return True
+    if balancer is None or missing:
+        raise ValidationError(inconsistent)
+    return json_string_list(json_field(balancer, "selector")) == (target,)
+
+
 def remove_client_route_config(config: dict[str, Any], balancer_tag: str) -> bool:
     rules = cascade_config.routing_rules(config)
     balancers = routing_balancers(config)
@@ -184,7 +254,9 @@ def prepare_client_route_config(
     active = cascade_config.effective_cascade_tag(config)
     if not active:
         return remove_client_route_config(config, client_balancer_tag(name, entry))
-    selected = selected_tag or selected_route_tag(entry) or active
+    if not selected_tag:
+        sync_client_selection(entry, active, set(cascade_config.cascade_tags(config)))
+    selected = selected_tag or selected_route_tag(entry)
     if not selected or not cascade_config.cascade_outbound(config, selected):
         return False
     before = repr(config.get("api", {})) + repr(tuple(effective_struct_sections(config, "routing")))

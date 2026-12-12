@@ -43,7 +43,7 @@ def usage():
   xray-client extend-days NAME DAYS
   xray-client set-payment NAME paid|free
   xray-client sync-routes
-  xray-client route NAME [COUNTRY_OR_TAG]
+  xray-client route NAME [COUNTRY_OR_TAG|auto]
   xray-client expire-due [--quiet]
   xray-client traffic-summary [YYYY-MM]
   xray-client traffic-day NAME [YYYY-MM-DD]

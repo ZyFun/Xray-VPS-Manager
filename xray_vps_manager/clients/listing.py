@@ -37,7 +37,7 @@ def client_rows(
 
     view = {"clients": entries, "cascadeRoutes": deepcopy(db.get("cascadeRoutes", {}))}
     if resolve_countries:
-        client_route_service.sync_routes_from_config(config, view)
+        client_route_service.prepare_route_view(config, view)
 
     for name, entry in entries.items():
         credentials = client_credentials.normalize_entry_credentials(entry)

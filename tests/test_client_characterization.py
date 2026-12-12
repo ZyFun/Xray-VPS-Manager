@@ -237,6 +237,7 @@ class ClientCharacterizationTests(unittest.TestCase):
                 transcript.assert_golden(name)
 
     def test_cli_inventory(self):
+        """VIREI-235: route принимает auto без добавления новой команды."""
         with Sandbox() as box:
             help_result = box.run_cli("client", "--help")
             self.assertEqual((help_result.exit_code, help_result.stderr), (0, ""))
@@ -253,6 +254,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         self.assertCountEqual(aliases, CLIENT.keys())
 
     def test_client_lifecycle(self):
+        """VIREI-235: новые клиенты получают режим auto, список показывает «Авто»."""
         self.check(self.client_lifecycle)
 
     def client_lifecycle(self, box, run):
@@ -279,6 +281,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("remove", "alice")
 
     def test_access_and_payment(self):
+        """VIREI-235: при изменении оплаты и срока нового клиента сохраняется auto."""
         self.check(self.access_and_payment)
 
     def access_and_payment(self, box, run):
@@ -332,6 +335,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("remove-connection", "vless-reality")
 
     def test_trojan_credentials(self):
+        """VIREI-235: клиент Trojan также создаётся в режиме auto."""
         self.check(self.trojan_credentials)
 
     def trojan_credentials(self, box, run):
@@ -369,7 +373,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("enforce-limits", "--sync")
 
     def test_routes(self):
-        """VIREI-156 / XR-REV-027: пустые страны и подписи по именам вместо Германия/США."""
+        """VIREI-235: при sync записывается auto, при выборе страны manual. Без страны остаётся имя (VIREI-156)."""
         self.check(self.routes)
 
     def routes(self, box, run):
@@ -437,7 +441,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         self.assertEqual(run("key", "alice").stdout.strip(), f"vpn-key:{ALICE_KEY}")
 
     def test_trojan_only_in_config(self):
-        """XR-REV-059: ссылка доступна на чтении, запись создаёт подтверждённый repair."""
+        """XR-REV-059 и VIREI-235: список показывает «Авто», подтверждённый repair создаёт запись с auto."""
         self.check(self.trojan_only_in_config)
 
     def trojan_only_in_config(self, box, run):
@@ -486,7 +490,7 @@ class ClientCharacterizationTests(unittest.TestCase):
         run("link", "alice", "--connection", "vless-reality", exit_code=1)
 
     def test_clear_limit_preserves_disabled_status(self):
-        """Текущее поведение, баг XR-REV-037."""
+        """VIREI-235: список показывает «Авто». Текущее поведение лимита, баг XR-REV-037."""
         self.check(self.clear_limit_preserves_disabled_status)
 
     def clear_limit_preserves_disabled_status(self, box, run):

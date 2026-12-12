@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -899,6 +900,21 @@ class ConnectionTransportScopeTests(unittest.TestCase):
             conn.execute("UPDATE clients SET extra_json = '{}' WHERE name = 'alice'")
         write_config(box, config)
         return config
+
+    def test_transport_rebuild_reads_selection_mode_alongside_cached_tag(self):
+        with Sandbox() as box, running_xray(box):
+            script_processes(box)
+            self.seed_routed_clients(box, 1)
+            with database.write_session() as conn:
+                conn.execute("UPDATE clients SET selected_cascade_tag = 'cascade-other', extra_json = ? WHERE name = 'alice'",
+                             (json.dumps({"cascadeSelectionMode": "auto"}),))
+            result = box.run_cli("client", "connection-transport", INBOUND_TAG, "grpc", "--grpc-service-name", "fixture")
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            routing = box.config()["routing"]
+            selectors = {item["tag"]: item["selector"] for item in routing["balancers"]}
+            self.assertEqual({rule["user"][0].split("|")[0]: selectors[rule["balancerTag"]]
+                              for rule in routing["rules"] if is_client_balancer_tag(rule.get("balancerTag"))},
+                             {"alice": ["cascade-active"], "outside-1": ["cascade-other"]})
 
     def test_writer_reads_are_bounded_by_selected_connection(self):
         traced_reads = []

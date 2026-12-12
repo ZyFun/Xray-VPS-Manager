@@ -51,19 +51,23 @@ def sync_route_metadata_from_config(config: dict[str, Any], db: dict[str, Any]) 
 
 def assign_default_client_routes(config: dict[str, Any], db: dict[str, Any]) -> bool:
     active = cascade_config.effective_cascade_tag(config)
-    if not active:
-        return False
     configured = set(cascade_config.cascade_tags(config))
     changed = False
     for entry in client_repository.db_clients(db).values():
-        if not isinstance(entry, dict):
-            continue
-        selected = str(entry.get("selectedCascadeTag") or "").strip()
-        if selected and selected in configured:
-            continue
-        entry["selectedCascadeTag"] = active
-        changed = True
+        if isinstance(entry, dict):
+            changed = client_routes.sync_client_selection(entry, active, configured) or changed
     return changed
+
+
+def prepare_route_view(config: dict[str, Any], db: dict[str, Any]) -> None:
+    """Только для отображения. Не показывать сохранённый тег авто как действующий под WARP."""
+    if not config:
+        return
+    sync_routes_from_config(config, db)
+    if not client_routes.client_routes_allowed(config):
+        for entry in client_repository.db_clients(db).values():
+            if isinstance(entry, dict) and not client_routes.manual_route_tag(entry):
+                entry["selectedCascadeTag"] = ""
 
 
 def upsert_route_country(db: dict[str, Any], tag: str, country: str, *, label: str = "") -> None:
@@ -96,24 +100,37 @@ def route_options(db: dict[str, Any], config: dict[str, Any] | None = None) -> l
     return sorted(options, key=lambda item: (str(item.get("display") or "").lower(), str(item.get("tag") or "")))
 
 
+def client_route_options(db: dict, config: dict) -> list[dict]:
+    options = route_options(db, config)
+    active = cascade_config.effective_cascade_tag(config)
+    if active:
+        label = selected_route_label(db, {"cascadeSelectionMode": "auto", "selectedCascadeTag": active})
+        options.append({"tag": "auto", "display": label})
+    return options
+
+
 def selected_route_label(db: dict[str, Any], entry: dict[str, Any] | None) -> str:
     tag = client_routes.selected_route_tag(entry)
     if not tag:
-        return "не выбрана"
+        return "Авто"
     record = client_repository.db_cascade_routes(db).get(tag, {})
-    return client_routes.route_label(record, tag)
+    label = client_routes.route_label(record, tag)
+    return label if client_routes.manual_route_tag(entry) else f"Авто ({label})"
 
 
-def ensure_all_client_route_config(config: dict[str, Any], db: dict[str, Any], *, after_cascade_removal: bool = False) -> bool:
+def ensure_all_client_route_config(
+    config: dict[str, Any], db: dict[str, Any], *, after_cascade_removal: bool = False, allow_unchanged: bool = False,
+) -> bool:
     changed = sync_routes_from_config(config, db)
     if not client_routes.client_routes_allowed(config):
         return client_routes.remove_all_client_route_config(config) or changed
-    expected_balancers = {
-        client_routes.client_balancer_tag(name, entry)
+    targets = {
+        client_routes.client_balancer_tag(name, entry): client_routes.selected_route_tag(entry)
         for name, entry in client_repository.db_clients(db).items()
         if isinstance(entry, dict)
     }
-    changed = client_routes.remove_stale_client_route_config(config, expected_balancers) or changed
+    client_routes.validate_client_selectors(config, targets, allow_unchanged=allow_unchanged)
+    changed = client_routes.remove_stale_client_route_config(config, set(targets)) or changed
     for name, entry in client_repository.db_clients(db).items():
         if isinstance(entry, dict):
             if after_cascade_removal:

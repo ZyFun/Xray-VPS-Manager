@@ -24,7 +24,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -2,0 +3 @@
-+["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-11T00:00:00+03:00", 5, null, "paid", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
++["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-11T00:00:00+03:00", 5, null, "paid", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -4,0 +6 @@
 +["bob", "vless-reality", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 @@ -6 +8 @@
@@ -77,7 +77,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -3,0 +4 @@
-+["carol", "00000000-0000-4000-8000-000000000003", "carol|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-09T00:00:00+03:00", 3, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000003\",\"level\":0,\"email\":\"carol|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
++["carol", "00000000-0000-4000-8000-000000000003", "carol|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-09T00:00:00+03:00", 3, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000003\",\"level\":0,\"email\":\"carol|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -6,0 +8 @@
 +["carol", "vless-reality", "00000000-0000-4000-8000-000000000003", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000003\",\"level\":0,\"email\":\"carol|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 @@ -20,0 +23 @@
@@ -121,7 +121,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -4,0 +5 @@
-+["dave", "00000000-0000-4000-8000-000000000004", "dave|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000004\",\"level\":0,\"email\":\"dave|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
++["dave", "00000000-0000-4000-8000-000000000004", "dave|created=2026-10-06T12:00:00Z|connection=vless-reality", "vless-reality", "2026-10-06T12:00:00Z", 1, null, null, null, null, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000004\",\"level\":0,\"email\":\"dave|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -8,0 +10 @@
 +["dave", "vless-reality", "00000000-0000-4000-8000-000000000004", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000004\",\"level\":0,\"email\":\"dave|created=2026-10-06T12:00:00Z|connection=vless-reality\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 @@ -23,0 +26 @@
@@ -263,14 +263,14 @@ exit: 0
 stdout:
 
 Clients
-+-------+---------+---------+------------+---------+-------------+--------+------------+-----------------+------------------+-------+
-| NAME  | STATUS  | PAYMENT | COUNTRY    | ONLINE  | LAST ONLINE | TOTAL  | LIMIT      | TRAFFIC UPDATED | ACCESS UNTIL     | CREDS |
-+-------+---------+---------+------------+---------+-------------+--------+------------+-----------------+------------------+-------+
-| alice | enabled | [92mfree   [0m | не выбрана | offline | never       | 5.00GB | без лимита | never           | бессрочно        | 1/1   |
-| bob   | enabled | [93mpaid   [0m | не выбрана | offline | never       | 0.00KB | без лимита | never           | 2026-10-11 00:00 | 2/2   |
-| carol | enabled | [92mfree   [0m | не выбрана | offline | never       | 0.00KB | без лимита | never           | 2026-10-09 00:00 | 1/1   |
-| dave  | enabled | [92mfree   [0m | не выбрана | offline | never       | 0.00KB | без лимита | never           | бессрочно        | 1/1   |
-+-------+---------+---------+------------+---------+-------------+--------+------------+-----------------+------------------+-------+
++-------+---------+---------+---------+---------+-------------+--------+------------+-----------------+------------------+-------+
+| NAME  | STATUS  | PAYMENT | COUNTRY | ONLINE  | LAST ONLINE | TOTAL  | LIMIT      | TRAFFIC UPDATED | ACCESS UNTIL     | CREDS |
++-------+---------+---------+---------+---------+-------------+--------+------------+-----------------+------------------+-------+
+| alice | enabled | [92mfree   [0m | Авто    | offline | never       | 5.00GB | без лимита | never           | бессрочно        | 1/1   |
+| bob   | enabled | [93mpaid   [0m | Авто    | offline | never       | 0.00KB | без лимита | never           | 2026-10-11 00:00 | 2/2   |
+| carol | enabled | [92mfree   [0m | Авто    | offline | never       | 0.00KB | без лимита | never           | 2026-10-09 00:00 | 1/1   |
+| dave  | enabled | [92mfree   [0m | Авто    | offline | never       | 0.00KB | без лимита | never           | бессрочно        | 1/1   |
++-------+---------+---------+---------+---------+-------------+--------+------------+-----------------+------------------+-------+
 
 Credentials
 +--------+----------+----------+-----------+-----------------+---------+---------+---------+-----------------+-------------+

@@ -17,6 +17,7 @@ from unittest import mock
 from types import SimpleNamespace
 
 from tests import test_client_manager_lock as client_lock_tests
+from tests.test_client_route_service import prepared_route
 from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import telegram as telegram_command
@@ -768,9 +769,52 @@ class TelegramSetupLockTests(unittest.TestCase):
                 self.assertNotIn("manager_lock", source)
                 self.assertNotIn("core.locks", source)
 
-    def test_country_switch_waits_for_route_longer_than_lock_timeout(self) -> None:
-        """58-R01: бот ждёт xray-client route дольше, чем тот ждёт manager.lock, иначе kill опережает LockTimeout."""
-        self.assertGreater(telegram_poller.CLIENT_ROUTE_TIMEOUT, core_locks.DEFAULT_TIMEOUT)
+    def test_country_switch_releases_lock_after_busy_timeout_and_restores_poller_retries(self) -> None:
+        with prepared_route() as (box, _, _, _), database.session() as writer:
+            db = {"clientSubscriptions": {CLIENT_CHAT: {"client": "alice"}}}
+            ctx = replace(telegram_command.poller_context(), send_chat_message=mock.Mock(return_value=None),
+                          answer_callback_query=mock.Mock())
+            update = {"callback_query": {"id": "choose", "data": "client:country:cascade-old",
+                                         "message": {"chat": {"id": CLIENT_CHAT, "type": "private"}}}}
+            before = box.db_rows("clients", "cascade_routes")
+            writer.execute("BEGIN IMMEDIATE")
+
+            def release_writer(_delay):
+                with box.paths.manager_lock.open("a") as lock:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                writer.execute("ROLLBACK")
+
+            with database.wait_for_writer(), mock.patch.object(database, "DEFAULT_BUSY_TIMEOUT_MS", 10), \
+                    mock.patch.object(database, "time") as timer:
+                timer.sleep.side_effect = release_writer
+                self.assertTrue(telegram_poller.handle_callback_query(ctx, db, update))
+                timer.sleep.assert_not_called()
+                self.assertIn("Попробуй позже", ctx.send_chat_message.call_args.args[2])
+                self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+                self.assertEqual(box.processes.calls, [])
+                # Запись собственного состояния бота вновь дожидается SQLite уже без manager.lock.
+                telegram_settings.save_db({"enabled": True, "chatId": OWNER_CHAT})
+                timer.sleep.assert_called_once()
+                self.assertEqual(telegram_settings.load_db()["chatId"], OWNER_CHAT)
+
+    def test_country_switch_handles_scenario_lock_timeout_without_subprocess(self) -> None:
+        """58-R01 и VIREI-235: таймаут задаёт сам сценарий, внешний процесс не прерывает запись."""
+        with prepared_route() as (box, _, _, _):
+            db = {"clientSubscriptions": {CLIENT_CHAT: {"client": "alice"}}}
+            ctx = replace(telegram_command.poller_context(), run_capture=mock.Mock(),
+                          send_chat_message=mock.Mock(return_value=None), answer_callback_query=mock.Mock())
+            update = {"callback_query": {"id": "choose", "data": "client:country:cascade-old",
+                                         "message": {"chat": {"id": CLIENT_CHAT, "type": "private"}}}}
+            before = box.db_rows("clients", "cascade_routes")
+            with mock.patch.object(core_locks, "acquire_flock", side_effect=LockTimeout(HOLDER)) as lock:
+                self.assertTrue(telegram_poller.handle_callback_query(ctx, db, update))
+            self.assertEqual(lock.call_args.args[1], core_locks.DEFAULT_TIMEOUT)
+            ctx.run_capture.assert_not_called()
+            text = ctx.send_chat_message.call_args.args[2]
+            self.assertIn("Не удалось переключить страну", text)
+            self.assertNotIn(HOLDER, text)
+            self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+            self.assertEqual(box.processes.calls, [])
 
 
 if __name__ == "__main__":

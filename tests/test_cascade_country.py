@@ -45,6 +45,7 @@ class CascadeCountryTests(unittest.TestCase):
         self.assertFalse(any(argv[0] == "xray-set-cascade" for argv in box.processes.calls))
 
     def test_interactive_add_blank_country_uses_name_in_prompt_and_label(self):
+        """VIREI-235: в авто без страны видим имя каскада, как и в VIREI-156."""
         with Sandbox() as box, runtime(box):
             result = box.run_cli("cascade", "add", "north", stdin=InteractiveInput(f"\n{CASCADE_LINK}\n"))
 
@@ -53,7 +54,7 @@ class CascadeCountryTests(unittest.TestCase):
             self.assertIn("Country: not specified", result.stdout)
             db = repository.load_db_sql()
             self.assertEqual(db["cascadeRoutes"]["cascade-north"]["country"], "")
-            self.assertEqual(routes.selected_route_label(db, db["clients"]["alice"]), "north")
+            self.assertEqual(routes.selected_route_label(db, db["clients"]["alice"]), "Авто (north)")
             self.assertEqual(cascade_config.active_cascade_tag(box.config()), "cascade-north")
             validate(box.config())
 

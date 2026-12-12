@@ -26,7 +26,7 @@ def prepared_route(*, override=None):
         config["routing"]["rules"].append({"type": "field", "network": "tcp,udp", "outboundTag": "cascade-old"})
         db = repository.load_db()
         db["clients"]["bob"] = {
-            "id": "00000000-0000-4000-8000-000000000002",
+            "id": "10000000-0000-4000-8000-000000000002",
             "connection": "vless-reality", "selectedCascadeTag": "cascade-other", "paymentType": "paid",
         }
         routes.ensure_all_client_route_config(config, db)
@@ -59,6 +59,125 @@ def prepared_route(*, override=None):
 
 
 class ClientRouteServiceTests(unittest.TestCase):
+    def test_repaired_client_reconciles_old_selector_before_reporting_success(self):
+        for choice, mode in (("auto", "auto"), ("cascade-old", "manual")):
+            with self.subTest(choice=choice), prepared_route(override="cascade-new") as (box, _, runtime, commands):
+                check, read, _, restore = commands
+                config = box.config()
+                balancer = read[-1]
+                next(b for b in config["routing"]["balancers"] if b["tag"] == balancer)["selector"] = ["cascade-new"]
+                box.paths.config.write_text(json.dumps(config))
+                runtime["candidates"] = ["cascade-new"]
+                with database.write_session() as conn:
+                    conn.execute("DELETE FROM clients WHERE name = 'alice'")
+                repaired = box.run_cli("client", "repair", stdin="yes\n")
+                self.assertEqual(repaired.exit_code, 0, repaired.stderr)
+                self.assertFalse(repository.load_db_sql()["clients"]["alice"]["selectedCascadeTag"])
+                switch = (*restore[:-1], "cascade-old")
+
+                def select_active(*args, **kwargs):
+                    runtime["override"] = "cascade-old"
+                    return box.processes.ok()
+
+                box.processes.script({switch: select_active})
+                for _ in range(2):
+                    result = box.run_cli("client", "route", "alice", choice)
+                    self.assertEqual(result.exit_code, 0, result.stderr)
+                    entry = repository.load_db_sql()["clients"]["alice"]
+                    self.assertEqual((entry["cascadeSelectionMode"], entry["selectedCascadeTag"]), (mode, "cascade-old"))
+                    selected = next(b for b in box.config()["routing"]["balancers"] if b["tag"] == balancer)
+                    self.assertEqual(selected["selector"], ["cascade-old"])
+                    self.assertEqual(runtime["override"], "cascade-old")
+                    self.assertEqual(box.processes.calls, [check, read, switch])
+                box.assert_restarted(0)
+
+    def test_existing_selection_checks_rule_and_balancer_before_skipping_apply(self):
+        for failure in ("missing_rule", "other_balancer", "missing_runtime"):
+            with self.subTest(failure=failure), prepared_route() as (box, _, _, commands):
+                check, read, *_ = commands
+                config = box.config()
+                routing = config["routing"]
+                rule = next(r for r in routing["rules"] if r.get("balancerTag") == read[-1])
+                if failure == "missing_rule":
+                    routing["rules"].remove(rule)
+                elif failure == "other_balancer":
+                    rule["balancerTag"] = next(b["tag"] for b in routing["balancers"] if b["tag"] != read[-1])
+                else:
+                    next(b for b in routing["balancers"] if b["tag"] == read[-1])["selector"] = ["cascade-new"]
+                    box.processes.script({read: box.processes.result(1, stderr="cannot find tag")})
+                original = json.dumps(config).encode()
+                box.paths.config.write_bytes(original)
+                before = box.db_rows("clients", "cascade_routes")
+                result = box.run_cli("client", "route", "alice", "cascade-old")
+                self.assertEqual(result.exit_code, 1, result.stdout)
+                self.assertIn("xray-client sync-routes", result.stderr)
+                self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+                self.assertEqual(box.paths.config.read_bytes(), original)
+                self.assertEqual(box.processes.calls, [check, read] if failure == "missing_runtime" else [])
+
+    def test_pinning_cached_auto_tag_switches_from_actual_active_cascade(self):
+        with prepared_route() as (box, _, runtime, commands):
+            check, read, switch, _ = commands
+            db = repository.load_db_sql()
+            db["clients"]["alice"].update(cascadeSelectionMode="auto", selectedCascadeTag="cascade-new")
+            repository.save_db(db)
+            balancer = client_balancer_tag("alice", db["clients"]["alice"])
+
+            def selector():
+                return next(item["selector"] for item in box.config()["routing"]["balancers"] if item["tag"] == balancer)
+
+            self.assertEqual(selector(), ["cascade-old"])
+            before = box.db_rows("clients")
+            self.assertIn("Авто (old)", box.run_cli("client", "route", "alice").stdout)
+            self.assertEqual(box.db_rows("clients"), before)
+
+            result = box.run_cli("client", "route", "alice", "cascade-new")
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            entry = repository.load_db_sql()["clients"]["alice"]
+            self.assertEqual((entry["cascadeSelectionMode"], entry["selectedCascadeTag"]), ("manual", "cascade-new"))
+            self.assertEqual(selector(), ["cascade-new"])
+            self.assertEqual(runtime["override"], "cascade-new")
+            self.assertEqual(box.processes.calls, [check, read, switch])
+            box.assert_restarted(0)
+
+    def test_return_to_auto_switches_runtime_and_compensates_failed_switch(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), prepared_route(override="cascade-new") as (box, _, runtime, commands):
+                check, read, _, restore = commands
+                db = repository.load_db_sql()
+                db["clients"]["alice"].update(selectedCascadeTag="cascade-new", cascadeSelectionMode="manual", note="keep")
+                config = box.config()
+                routes.ensure_all_client_route_config(config, db)
+                repository.save_db(db)
+                original = json.dumps(config).encode()
+                box.paths.config.write_bytes(original)
+                before = box.db_rows("clients", "cascade_routes")
+                select_active = (*restore[:-1], "cascade-old")
+
+                def switch(*args, **kwargs):
+                    entry = repository.load_db_sql()["clients"]["alice"]
+                    self.assertEqual((entry["cascadeSelectionMode"], entry["selectedCascadeTag"]), ("auto", "cascade-old"))
+                    self.assertEqual(box.config()["routing"]["balancers"][0]["selector"], ["cascade-old"])
+                    runtime["override"] = "cascade-old"
+                    return box.processes.result(1, stderr="RPC failed") if fail else box.processes.ok()
+
+                box.processes.script({select_active: switch})
+                result = box.run_cli("client", "route", "alice", "auto")
+                self.assertEqual(result.exit_code, int(fail), result.stderr)
+                if fail:
+                    self.assertEqual(box.paths.config.read_bytes(), original)
+                    self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+                    self.assertEqual(runtime["override"], "cascade-new")
+                    self.assertEqual(box.processes.calls, [check, read, select_active, restore, read])
+                else:
+                    self.assertIn("Авто (old)", result.stdout)
+                    self.assertEqual(runtime["override"], "cascade-old")
+                    repeated = box.run_cli("client", "route", "alice", "auto")
+                    self.assertEqual(repeated.exit_code, 0, repeated.stderr)
+                    self.assertEqual(box.processes.calls, [check, read, select_active])
+                    self.assertEqual(repository.load_db_sql()["clients"]["alice"]["note"], "keep")
+                box.assert_restarted(0)
+
     def assert_compensated(self, box, original, before, *, code=1):
         result = box.run_cli("client", "route", "alice", "cascade-new")
         self.assertEqual(result.exit_code, code, result.stderr)

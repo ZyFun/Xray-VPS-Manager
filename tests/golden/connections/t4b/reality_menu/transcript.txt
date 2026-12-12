@@ -947,7 +947,7 @@ state:
 --- before/SQLite
 +++ after/SQLite
 @@ -3 +2,0 @@
--["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2", "vless-reality-2", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-16T00:00:00+03:00", 10, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2\",\"flow\":\"xtls-rprx-vision\"}", "{\"protocol\":\"vless\"}", null]
+-["bob", "00000000-0000-4000-8000-000000000002", "bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2", "vless-reality-2", "2026-10-06T12:00:00Z", 1, null, null, "2026-10-16T00:00:00+03:00", 10, null, "free", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2\",\"flow\":\"xtls-rprx-vision\"}", "{\"cascadeSelectionMode\":\"auto\",\"protocol\":\"vless\"}", null]
 @@ -6 +4,0 @@
 -["bob", "vless-reality-2", "00000000-0000-4000-8000-000000000002", "vless", "reality", "tcp", 1, "2026-10-06T12:00:00Z", "{\"id\":\"00000000-0000-4000-8000-000000000002\",\"level\":0,\"email\":\"bob|created=2026-10-06T12:00:00Z|connection=vless-reality-2\",\"flow\":\"xtls-rprx-vision\"}", "{}", "{}"]
 @@ -9 +6,0 @@
