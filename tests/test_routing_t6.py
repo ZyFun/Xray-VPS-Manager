@@ -260,6 +260,291 @@ class RoutingT6Tests(TestCase):
         with database.session() as connection:
             return bypass_db.get_route(connection, "bypass-edge")
 
+    def use_legacy_default_with_warning(self):
+        config = self.box.config()
+        self.assertIsNone(cascade_config.effective_catchall_rule(config))
+        old_default = bypass_config.outbound_by_tag(config, "cascade-old")
+        config["outbounds"].remove(old_default)
+        config["outbounds"].insert(0, old_default)
+        env = self.box.env()
+        geoip_warning.configure_warning(config, "CN", env)
+        self.path.write_text(json.dumps(config))
+        settings.write_env(env)
+        self.assert_warning("CN", "cascade-old")
+
+    def assert_normalized_warning(self):
+        config = self.box.config()
+        self.assertIsNone(cascade_config.effective_catchall_rule(config))
+        self.assertEqual(config["outbounds"][0]["tag"], "direct")
+        self.assert_warning("CN", "direct")
+
+    def test_warp_create_syncs_warning_after_normalizing_legacy_default(self):
+        self.add_cascade("old", CASCADE_LINK.replace("cascade.example.com", "old.example.com"))
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        self.use_legacy_default_with_warning()
+        self.script_wgcf_download()
+
+        self.cli("warp", "create", processes=(1, 1), backups=1)
+
+        self.assert_normalized_warning()
+        self.assert_warning("RU", "bypass-edge")
+        self.assertEqual(self.box.env()[WARNING_CODE], "CN")
+
+    def test_warp_create_syncs_warning_when_balancer_falls_back_to_reordered_default(self):
+        self.add_cascade("old")
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.use_legacy_default_with_warning()
+        config = self.box.config()
+        balancers = [{"tag": "office", "selector": ["unavailable-outbound"]}]
+        catchall = {"network": "tcp,udp", "balancerTag": "office"}
+        config["routing"]["balancers"] = balancers
+        config["routing"]["rules"].append(catchall)
+        self.path.write_text(json.dumps(config))
+        self.script_wgcf_download()
+
+        self.cli("warp", "create", processes=(1, 1), backups=1)
+
+        applied = self.box.config()
+        self.assertEqual(cascade_config.effective_catchall_rule(applied), catchall)
+        self.assertEqual(applied["routing"]["balancers"], balancers)
+        self.assertEqual(applied["outbounds"][0]["tag"], "direct")
+        self.assert_warning("CN", "direct")
+
+    def test_warp_and_bypass_reject_a_warning_cycle_before_apply(self):
+        """231-R01: общий relay через действующий warning не должен зациклить этот warning при пересчёте."""
+        geoip_warning.enable_region("US")
+        config = self.box.config()
+        config["outbounds"].append({
+            "tag": "relay", "protocol": "freedom", "proxySettings": {"tag": "geoip-warning-US"},
+        })
+        cascade_config.append_catchall_route(config, "relay")
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        records = self.box.db_rows("bypass_routes", "manager_metadata")
+        self.script_wgcf_download()
+
+        for family, args, stdin in (
+            ("warp", ("create",), ""),
+            ("bypass", ("add", "edge", "--region", "RU"), f"{VLESS_LINK}\n"),
+        ):
+            with self.subTest(family=family):
+                self.path.write_bytes(original)
+                result = self.cli(family, *args, stdin=stdin, code=1)
+                self.assertIn("Cannot resolve outbound dependencies for geoip-warning-US", result.stderr)
+                self.assert_restored(original)
+                self.assert_warning("US", "direct")
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes", "manager_metadata"), records)
+
+    def test_bypass_rejects_region_shadowed_after_warning_sync(self):
+        """231-R02: ранний маршрут через CN перестаёт блокировать RU после пересчёта CN на direct."""
+        config = self.box.config()
+        blocked = bypass_config.outbound_by_tag(config, "blocked")
+        config["outbounds"].remove(blocked)
+        config["outbounds"].insert(0, blocked)
+        values = self.box.env()
+        geoip_warning.configure_warning(config, "CN", values)
+        self.assertTrue(bypass_config.outbounds_equivalent(
+            bypass_config.outbound_by_tag(config, "geoip-warning-CN"), blocked,
+        ))
+        config["routing"]["rules"].insert(-1, {
+            "type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-CN",
+        })
+        self.path.write_text(json.dumps(config))
+        settings.write_env(values)
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        result = self.cli("bypass", "add", "edge", "--region", "RU", stdin=f"{VLESS_LINK}\n", code=1)
+
+        self.assertIn("an earlier routing rule sends the entire region to outbound geoip-warning-CN", result.stderr)
+        self.assert_restored(original)
+        self.assertIsNone(self.bypass_record())
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def insert_early_ru_rule_via_blocked_cn(self):
+        config = self.box.config()
+        blocked = bypass_config.outbound_by_tag(config, "blocked")
+        bypass_config.ensure_geoip_warning_outbound(config, "CN", blocked)
+        bypass_config.ensure_geoip_warning_rule(config, "CN")
+        rules = config["routing"]["rules"]
+        marker_index = next(i for i, rule in enumerate(rules) if rule.get("outboundTag") == "geoip-warning-RU")
+        rules.insert(marker_index, {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-CN"})
+        self.path.write_text(json.dumps(config))
+        self.assertIsNone(bypass_config.shadowing_region_rule(config, "RU"))
+        return config
+
+    def test_warp_rejects_new_shadow_for_enabled_bypass(self):
+        """231-R02: ни одна операция WARP не должна перекрыть RU после пересчёта маркера CN."""
+        self.add_bypass("RU")
+        self.script_wgcf_download()
+        for action in ("create", "enable", "disable", "remove"):
+            with self.subTest(action=action):
+                before_rule = self.path.read_bytes()
+                self.insert_early_ru_rule_via_blocked_cn()
+                original = self.path.read_bytes()
+                env = self.box.paths.server_env.read_bytes()
+                records = self.box.db_rows("bypass_routes", "manager_metadata", "clients")
+
+                result = self.cli("warp", action, code=1)
+
+                self.assertIn("Cannot keep bypass-edge reachable for RU", result.stderr)
+                self.assertIn("outbound geoip-warning-CN", result.stderr)
+                self.assert_restored(original)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes", "manager_metadata", "clients"), records)
+                self.path.write_bytes(before_rule)
+                if action in ("create", "enable"):
+                    self.cli("warp", action, processes=(1, 1), backups=1)
+
+    def test_bypass_add_rejects_new_shadow_for_another_enabled_region(self):
+        """231-R02: итоговая синхронизация не должна перекрыть уже включённый RU при добавлении DE."""
+        self.add_bypass("RU")
+        config = self.insert_early_ru_rule_via_blocked_cn()
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        records = self.box.db_rows("bypass_routes")
+
+        result = self.cli("bypass", "add", "other", "--region", "DE", stdin=f"{VLESS_LINK}\n", code=1)
+
+        self.assertIn("Cannot keep bypass-edge reachable for RU", result.stderr)
+        self.assertIn("outbound geoip-warning-CN", result.stderr)
+        self.assert_restored(original)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+        self.assertEqual(self.box.db_rows("bypass_routes"), records)
+
+        bypass_config.ensure_geoip_warning_outbound(config, "CN", bypass_config.outbound_by_tag(config, "direct"))
+        self.path.write_text(json.dumps(config))
+        self.assertIsNotNone(bypass_config.shadowing_region_rule(config, "RU"))
+        self.add_bypass("DE", name="other")
+        self.assert_warning("DE", "bypass-other")
+
+    def test_moving_bypass_with_add_reselects_standalone_warning_on_unchanged_balancer(self):
+        """231-R03: копию старого bypass нельзя использовать как самостоятельный warning US."""
+        config = self.box.config()
+        config["routing"]["balancers"] = [{"tag": "pool", "selector": ["direct"]}]
+        config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "pool"})
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("US")
+        self.add_bypass("US")
+        self.assert_warning("US", "bypass-edge")
+
+        self.add_bypass("RU")
+
+        self.assert_warning("US", "direct")
+        self.assert_warning("RU", "bypass-edge")
+        self.assertEqual(self.box.env()[WARNING_CODE], "US")
+        self.assertEqual(self.bypass_record()["regionCode"], "RU")
+
+    def test_bypass_region_replace_reselects_warning_from_final_balancer_candidates(self):
+        """231-R04: общий pool становится однозначным после назначения нового владельца RU."""
+        geoip_warning.enable_region("US")
+        self.add_bypass("US")
+        self.add_bypass("RU", name="previous", link=CASCADE_LINK)
+        config = self.box.config()
+        balancers = [{"tag": "pool", "selector": ["bypass-edge", "geoip-warning-RU"]}]
+        config["routing"]["balancers"] = balancers
+        config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "pool"})
+        self.path.write_text(json.dumps(config))
+
+        self.cli("bypass", "region", "edge", "RU", "--replace", processes=(1, 1), backups=1)
+
+        self.assert_warning("US", "bypass-edge")
+        self.assert_warning("RU", "bypass-edge")
+        self.assertEqual(self.box.config()["routing"]["balancers"], balancers)
+        self.assertEqual(self.box.env()[WARNING_CODE], "US")
+        with database.session() as connection:
+            self.assertIsNone(bypass_db.active_route_for_region(connection, "US"))
+            self.assertEqual(bypass_db.active_route_for_region(connection, "RU")["tag"], "bypass-edge")
+            self.assertFalse(bypass_db.get_route(connection, "bypass-previous")["enabled"])
+
+    def test_bypass_readd_removes_previous_marker_and_restores_domain_strategy_after_remove(self):
+        """231-R05: после переноса обхода без отдельного warning его старый маркер не нужен."""
+        config = self.box.config()
+        config["routing"]["domainStrategy"] = "AsIs"
+        self.path.write_text(json.dumps(config))
+        self.add_bypass("US")
+        self.assert_warning("US", "bypass-edge")
+        self.assertFalse(self.box.env().get(WARNING_CODE))
+
+        self.add_bypass("RU")
+
+        config = self.box.config()
+        self.assert_routes(("direct", "bypass-edge", "blocked", "geoip-warning-RU"), config=config)
+        self.assertNotIn("geoip-warning-US", bypass_config.warning_tags(config))
+        self.assert_warning("RU", "bypass-edge")
+        self.assertEqual(self.box.env()[PREVIOUS_STRATEGY], "AsIs")
+        self.cli("bypass", "remove", "edge", processes=(1, 1), backups=1)
+        self.assert_routes(DIRECT)
+        self.assertEqual(self.box.config()["routing"]["domainStrategy"], "AsIs")
+        self.assertNotIn(PREVIOUS_STRATEGY, self.box.env())
+        self.assertIsNone(self.bypass_record())
+
+    def test_bypass_readd_keeps_marker_used_by_outbound_or_balancer(self):
+        """231-R06: перенос bypass не должен оставлять пользовательский маршрут без выхода."""
+        self.add_bypass("US")
+        marker = "geoip-warning-US"
+        original_config = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        records = self.box.db_rows("bypass_routes")
+        for dependency in ("proxySettings", "selector", "fallbackTag"):
+            with self.subTest(dependency=dependency):
+                config = json.loads(original_config)
+                rule = {"type": "field", "domain": ["full:example.net"]}
+                if dependency == "proxySettings":
+                    config["outbounds"].append({
+                        "tag": "relay", "protocol": "freedom", "proxySettings": {"tag": marker},
+                    })
+                    rule["outboundTag"] = "relay"
+                else:
+                    pool = {"tag": "pool", "selector": ["direct"]}
+                    pool[dependency] = ["geoip-warning-"] if dependency == "selector" else marker
+                    config["routing"]["balancers"] = [pool]
+                    rule["balancerTag"] = "pool"
+                config["routing"]["rules"].insert(1, rule)
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                result = self.cli("bypass", "add", "edge", "--region", "RU", stdin=f"{VLESS_LINK}\n", code=1)
+
+                self.assertIn(f"Cannot remove {marker}", result.stderr)
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes"), records)
+
+    def test_bypass_writes_sync_legacy_default_warning_and_use_final_region_owner(self):
+        self.add_cascade("old", CASCADE_LINK.replace("cascade.example.com", "old.example.com"))
+        self.cli("cascade", "disable", processes=(1, 1), backups=1)
+        self.add_bypass("DE", name="other")
+        self.add_bypass("US", name="previous", link=CASCADE_LINK)
+        for action, args, region in (
+            ("add", ("--region", "RU"), "RU"),
+            ("disable", (), ""),
+            ("enable", (), "RU"),
+            ("region", ("US", "--replace"), "US"),
+            ("remove", (), ""),
+        ):
+            with self.subTest(action=action):
+                self.use_legacy_default_with_warning()
+                self.cli("bypass", action, "edge", *args, stdin=f"{VLESS_LINK}\n" if action == "add" else "",
+                         processes=(1, 1), backups=1)
+
+                expected_previous = action in ("add", "disable", "enable")
+                self.assert_warning("DE", "bypass-other")
+                if region:
+                    self.assert_warning(region, "bypass-edge")
+                if expected_previous:
+                    self.assert_warning("US", "bypass-previous")
+                else:
+                    with database.session() as connection:
+                        self.assertFalse(bypass_db.get_route(connection, "bypass-previous")["enabled"])
+                if not region:
+                    self.assertIsNone(bypass_config.outbound_by_tag(
+                        self.box.config(), "geoip-warning-RU" if action == "disable" else "geoip-warning-US",
+                    ))
+                self.assert_normalized_warning()
+
     def test_cascade_lifecycle(self):
         """VIREI-230: после use прежний порядок сохраняется и в config, и в таблице status."""
         self.cli("cascade", "status")
@@ -824,14 +1109,18 @@ class RoutingT6Tests(TestCase):
                 self.assert_restored(original)
                 self.assertEqual(self.box.db_rows("bypass_routes"), original_routes)
 
-    def test_bypass_foreign_marker_still_fails_after_adding_same_bypass_for_new_region(self):
-        """159-R03: прежний маркер всё ещё использует bypass, заявленный для другого региона."""
+    def test_bypass_foreign_marker_still_fails_with_imported_copy_for_another_region(self):
+        """231-R05 убирает прежний маркер US. Для 159-R03 импортируем старую копию bypass вместе с правилом."""
         self.add_bypass("US")
         self.add_bypass("RU")
         self.cli("bypass", "target", "edge", TARGET_URL)
         self.assertEqual(self.bypass_record()["regionCode"], "RU")
-        self.assert_warning("US", "bypass-edge")
         self.assert_warning("RU", "bypass-edge")
+        config = self.box.config()
+        self.assertNotIn("geoip-warning-US", bypass_config.warning_tags(config))
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.bypass_outbound(config, "bypass-edge"))
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        self.path.write_text(json.dumps(config))
         original = self.path.read_bytes()
         self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
 
@@ -845,15 +1134,17 @@ class RoutingT6Tests(TestCase):
         self.assert_restored(original)
 
     def test_bypass_foreign_marker_matching_inactive_cascade_still_uses_bypass(self):
-        """159-R04: сохранённая копия той же ссылки не меняет назначение маркера US."""
+        """231-R05 убирает прежний маркер US. Для 159-R04 импортируем старую копию каскада вместе с правилом."""
         self.add_cascade("north", VLESS_LINK)
         self.cli("cascade", "disable", processes=(1, 1), backups=1)
         self.add_bypass("US")
         self.add_bypass("RU")
         self.cli("bypass", "target", "edge", TARGET_URL)
-        self.assert_warning("US", "cascade-north")
-        self.assert_warning("US", "bypass-edge")
         config = self.box.config()
+        self.assertNotIn("geoip-warning-US", bypass_config.warning_tags(config))
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.outbound_by_tag(config, "cascade-north"))
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        self.path.write_text(json.dumps(config))
         self.assertFalse(cascade_config.current_catchall_tag(config))
         self.assertEqual(cascade_config.default_outbound(config)["tag"], "direct")
         self.assertFalse(self.box.env().get(WARNING_CODE))
@@ -868,8 +1159,8 @@ class RoutingT6Tests(TestCase):
         )
         self.assert_restored(original)
 
-    def test_standalone_foreign_warning_is_ambiguous_after_moving_its_bypass(self):
-        """159-R04: после двух add прежняя копия bypass совпадает с отключённым каскадом."""
+    def test_standalone_foreign_warning_is_ambiguous_with_imported_outbound(self):
+        """VIREI-231 восстанавливает warning US на direct. Для 159-R04 импортируем совпадающий клон."""
         self.add_cascade("north", VLESS_LINK)
         self.cli("cascade", "disable", processes=(1, 1), backups=1)
         geoip_warning.enable_region("US")
@@ -879,8 +1170,10 @@ class RoutingT6Tests(TestCase):
         self.add_bypass("RU")
         self.cli("bypass", "target", "edge", TARGET_URL)
         self.assertEqual(self.box.env()[WARNING_CODE], "US")
-        self.assert_warning("US", "bypass-edge")
-        self.assert_warning("US", "cascade-north")
+        self.assert_warning("US", "direct")
+        config = self.box.config()
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.outbound_by_tag(config, "cascade-north"))
+        self.path.write_text(json.dumps(config))
         original = self.path.read_bytes()
         self.script_bypass_split(target_region="RU", foreign_outbound="geoip-warning-US")
 
@@ -1082,7 +1375,8 @@ class RoutingT6Tests(TestCase):
                     self.assertIn(f"FAIL route FOREIGN {FOREIGN_URL} -> unexpected bypass route: {tag}; 200", result.stdout)
                 self.assert_restored(original)
 
-    def test_bypass_foreign_marker_remains_unverified_after_changing_both_region_and_link(self):
+    def test_bypass_foreign_marker_remains_unverified_with_imported_previous_link(self):
+        """231-R05 убирает прежний маркер US. Для проверки дрейфа импортируем старую копию вместе с правилом."""
         self.add_bypass("US")
         self.assert_warning("US", "bypass-edge")
         old_marker = bypass_config.outbound_by_tag(self.box.config(), "geoip-warning-US")
@@ -1091,7 +1385,10 @@ class RoutingT6Tests(TestCase):
         self.cli("bypass", "target", "edge", TARGET_URL)
         self.assert_warning("RU", "bypass-edge")
         config = self.box.config()
-        self.assertEqual(bypass_config.outbound_by_tag(config, "geoip-warning-US"), old_marker)
+        self.assertNotIn("geoip-warning-US", bypass_config.warning_tags(config))
+        bypass_config.ensure_geoip_warning_outbound(config, "US", old_marker)
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        self.path.write_text(json.dumps(config))
         with database.session() as connection:
             self.assertIsNone(bypass_db.active_route_for_region(connection, "US"))
         original = self.path.read_bytes()
@@ -2501,10 +2798,12 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(self.box.db_rows("manager_metadata", "clients", "bypass_routes"), rows)
 
     def test_repeated_warp_remove_requires_sources_independent_of_both_regional_profiles(self):
+        """После VIREI-231 bypass синхронизирует warning. Для восстановления готовим его до импорта балансера."""
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
         self.cli("warp", "enable", processes=(1, 1), backups=1)
         geoip_warning.enable_region("RU")
+        before_balancer = self.path.read_bytes()
         config = self.box.config()
         other = bypass_config.clone_outbound_with_tag(bypass_config.outbound_by_tag(config, "warp-out"), "geoip-warning-US")
         other["settings"]["secretKey"] = b64encode(bytes([5]) * 32).decode("ascii")
@@ -2524,7 +2823,13 @@ class RoutingT6Tests(TestCase):
             self.assertEqual(self.box.db_rows("manager_metadata", "bypass_routes", "clients"), rows)
 
         # За выбранным маркером DE теперь стоит подтверждённый региональный bypass.
+        self.path.write_bytes(before_balancer)
         self.add_bypass("DE")
+        with_bypass = self.box.config()
+        for tag in ("bypass-edge", "geoip-warning-DE"):
+            config["outbounds"].append(bypass_config.outbound_by_tag(with_bypass, tag))
+        bypass_config.ensure_geoip_warning_rule(config, "DE")
+        self.path.write_text(json.dumps(config))
         self.cli("warp", "remove", processes=(1, 1), backups=1)
         for region in ("RU", "US", "DE"):
             self.assert_warning(region, "bypass-edge")

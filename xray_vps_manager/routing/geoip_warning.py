@@ -2,10 +2,11 @@
 
 from xray_vps_manager.core import settings
 from xray_vps_manager.core.compensation import compensate
+from xray_vps_manager.core.errors import Cancelled, StateError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
-from xray_vps_manager.xray import bypass
+from xray_vps_manager.xray import bypass, config as xray_config
 from xray_vps_manager.xray.apply import apply_config, restore_config_backup
 from xray_vps_manager.xray.config import ensure_api_rule_first, load_config
 
@@ -19,6 +20,40 @@ _REQUIRED_ENV_KEYS = (
     "FINGERPRINT",
     "MANAGER_TIMEZONE",
 )
+
+
+def _enabled_bypass_routes(warn, *, required: bool):
+    try:
+        with database.session(database.database_path()) as connection:
+            return bypass_db.list_enabled_routes(connection)
+    except Cancelled:
+        raise
+    except Exception as error:
+        if required:
+            raise StateError(f"Cannot read enabled GeoIP bypass routes from SQLite: {error}") from error
+        if warn is not None:
+            warn(f"WARN: bypass route DB sync skipped: {error}")
+        return None
+
+
+def sync_geoip_warning_outbounds(config, warn=None, *, previous_balancer=None, removed_tag=None,
+                                 check_wireguard_source=False, check_dependencies=False,
+                                 previous_config=None) -> bool:
+    if not bypass.warning_tags(config):
+        return False
+    routes = {}
+    if previous_config is not None or any(
+        bypass.is_bypass_tag(xray_config.json_string_field(outbound, "tag"))
+        for outbound in xray_config.json_field(config, "outbounds") or ()
+    ):
+        routes = _enabled_bypass_routes(warn, required=previous_config is not None)
+    changed = bypass.sync_geoip_warning_outbounds(
+        config, enabled_routes=routes, previous_balancer=previous_balancer, removed_tag=removed_tag,
+        check_wireguard_source=check_wireguard_source, check_dependencies=check_dependencies,
+    )
+    if previous_config is not None and routes:
+        bypass.ensure_retained_bypass_routes_reachable(config, previous_config, routes.values())
+    return changed
 
 
 def configure_warning(
