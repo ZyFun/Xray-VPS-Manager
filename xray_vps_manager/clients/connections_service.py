@@ -165,7 +165,7 @@ def _prepare_edit(edit, config, db, *, preview=False):
 def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, precheck_caddy=False,
             new_inbound_port: _NewInboundPort | None = None, load_preview_db=None):
     with manager_lock(purpose=purpose), ExitStack() as guards:
-        config = service.load_working_config()
+        original, config = service.read_working_snapshot()
         if new_inbound_port is not None:
             # Первое открытие SQLite может запустить восстановление журнала или миграцию.
             new_inbound_port.check(config)
@@ -235,7 +235,7 @@ def _change(purpose, edit, *, refresh_link=False, retires_traffic=False, prechec
                     conn, db, previous, undo_resources=guards, deletions=change.deletions,
                 )
             try:
-                applied = xray_apply.apply_config(config, on_applied=remember_apply)
+                applied = xray_apply.apply_config(config, on_applied=remember_apply, expected_original=original)
             except ApplyConfigError:
                 # Механизм применения сам восстанавливает рабочий файл.
                 applied = None
@@ -409,7 +409,7 @@ def add_trojan_caddy_connection(name, domain, *, local_port, public_port, instal
 
 def update_transport(identifier, transport, **options):
     with manager_lock(purpose="connection-transport"):
-        config = service.load_working_config()
+        original, config = service.read_working_snapshot()
         # Изменения подключений, credentials и выбора каскадов проходят под
         # manager_lock. Трафик и парсер пишут в другие таблицы.
         with database.report_errors(), database.session(read_snapshot=True) as conn, database.transaction(conn):
@@ -443,7 +443,7 @@ def update_transport(identifier, transport, **options):
         try:
             with database.report_errors(), database.write_session() as conn:
                 undo = repository.write_connection_transport(conn, tag, db["connections"][tag], previous.get(tag))
-            applied = xray_apply.apply_config(config, on_applied=remember_apply)
+            applied = xray_apply.apply_config(config, on_applied=remember_apply, expected_original=original)
         except BaseException as error:
             if undo is None:
                 raise

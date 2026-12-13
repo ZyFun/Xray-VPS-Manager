@@ -221,6 +221,19 @@ def needs_acquisition(prior):
     return prior[1] is None or "handoff" in _confirmed(prior[0])
 
 
+def remember_source(prior, owned, original, *, db_path=None):
+    """Зафиксировать проверенную принадлежность до изменения списка в SQLite.
+
+    Сохраняем handoff и привязку source до фактического применения. Если
+    процесс прервётся, таймер проверит их и применит актуальный список.
+    """
+    record, _ = prior
+    data = _confirmed(record)
+    if "source" in data:
+        data["rules"] = owned
+        _write(record, data, db_path, expected_config=original)
+
+
 def owned_for_sync(prior, config, known, active):
     data = _confirmed(prior[0])
     if "source" in data:

@@ -18,13 +18,14 @@ from xray_vps_manager.core.time import utc_stamp
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_policy_recovery, client_traffic_handoff, traffic as sqlite_traffic
 from xray_vps_manager.xray.apply import apply_config, restart_installed_config, restore_config_backup
-from xray_vps_manager.xray import cascade, client_route_runtime, client_routes
+from xray_vps_manager.xray import cascade, client_route_runtime, client_routes, geoip
 from xray_vps_manager.xray.config import (
     active_client_any,
     ensure_api_rule_first,
     inbound_tag,
     load_config,
     managed_connection_inbounds,
+    read_config_snapshot,
 )
 
 
@@ -55,6 +56,7 @@ class _Mutation[T]:
     apply: bool = True
     persist: bool = True
     reactivation: _Reactivation | None = None
+    revokes_access: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,11 +72,15 @@ def validate_name(name):
         raise ValidationError("Client name must be 1-64 chars: A-Z a-z 0-9 _ . @ -")
 
 
-def load_working_config():
+def read_working_snapshot() -> tuple[bytes, dict]:
     try:
-        return load_config(paths().config)
+        return read_config_snapshot(paths().config)
     except FileNotFoundError as exc:
         raise StateError(str(exc)) from exc
+
+
+def load_working_config():
+    return read_working_snapshot()[1]
 
 
 def read_state():
@@ -187,7 +193,7 @@ def _retire_traffic(conn, before, mutation, owner):
 def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, initializes_traffic=False, before_write=None):
     parser_guard = activity_lock(purpose=purpose) if removes_client else nullcontext()
     with manager_lock(purpose=purpose), parser_guard, ExitStack() as undo_resources:
-        config = load_working_config()
+        original, config = read_working_snapshot()
         if before_write is not None:
             before_write(config)
         undo = None
@@ -227,8 +233,17 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, ini
                         if not mutation.persist:
                             return ClientChange(mutation.result, config, previous, None)
                         if mutation.apply:
-                            # Существующий конфликт имён не должен мешать отзыву доступа и проверке лимитов.
-                            routes.ensure_all_client_route_config(config, db, allow_unchanged=True)
+                            # Отзыв доступа убирает учётные данные из входов. Если прежний
+                            # выход неоднозначен, оставляем маршруты и маркеры как есть.
+                            if mutation.revokes_access and routes.has_ambiguous_geoip_route(config):
+                                if removes_client:
+                                    name = mutation.result.name
+                                    entry = repository.db_clients(previous).get(name, {})
+                                    owner = client_routes.client_balancer_tag(name, entry)
+                                    client_routes.remove_client_route_config(config, owner)
+                                    geoip.remove_client_markers(config, owner, credentials.client_emails(name, entry))
+                            else:
+                                routes.ensure_all_client_route_config(config, db, allow_unchanged=True)
                             ensure_api_rule_first(config)
                     except ValidationError:
                         raise
@@ -265,7 +280,9 @@ def _change(purpose, mutate, *, retires_traffic=False, removes_client=False, ini
                 # ExecStop получает traffic.lock и открывает собственную пишущую сессию.
                 keep_denied = reactivation is not None and reactivation.keep_denied
                 try:
-                    applied = apply_config(config, restart=not keep_denied, on_applied=remember_apply)
+                    applied = apply_config(
+                        config, restart=not keep_denied, on_applied=remember_apply, expected_original=original,
+                    )
                 except ApplyConfigError:
                     # Ошибка из apply означает, что он уже отвечал за откат файла.
                     applied = None
@@ -341,14 +358,18 @@ def remove_client(name):
 
     def mutate(config, db, _conn):
         result = crud.remove_client(config, db, name)
-        return _Mutation(result, repository.Deletions(clients=(name,)))
+        return _Mutation(result, repository.Deletions(clients=(name,)), revokes_access=True)
 
     return _change("remove", mutate, retires_traffic=True, removes_client=True)
 
 
 def disable_client(name, connection_tag=None):
     validate_name(name)
-    return _change("disable", lambda config, db, _: _Mutation(crud.disable_client(config, db, name, connection_tag)))
+
+    def mutate(config, db, _conn):
+        return _Mutation(crud.disable_client(config, db, name, connection_tag), revokes_access=True)
+
+    return _change("disable", mutate)
 
 
 def sync_traffic():
@@ -538,6 +559,7 @@ def enforce_limits(*, limit_status, sync_first=False) -> ClientChange[status.Tra
         result.expired_during_recovery = retry.expired
         return _Mutation(
             result, apply=should_apply, persist=should_apply or reactivation is not None, reactivation=reactivation,
+            revokes_access=bool(result.due_names or result.expired_during_recovery),
         )
 
     return _run_policy("enforce-limits", evaluate)
@@ -546,7 +568,7 @@ def enforce_limits(*, limit_status, sync_first=False) -> ClientChange[status.Tra
 def expire_due() -> ClientChange[status.ExpireDueResult]:
     def evaluate(config, db, _conn):
         result = status.expire_due_clients(config, db, stamp=utc_stamp())
-        return _Mutation(result, apply=result.has_changes, persist=result.has_changes)
+        return _Mutation(result, apply=result.has_changes, persist=result.has_changes, revokes_access=True)
 
     return _run_policy("expire-due", evaluate)
 
@@ -562,7 +584,7 @@ def rotate_trojan_password(name, connection_tag=None):
 
 
 def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
-    """Синхронизировать выбор и при необходимости переключить runtime без рестарта."""
+    """Менять только селекторы уже загруженных балансеров, без перезапуска Xray."""
     validate_name(name)
     if route_value is None:
         config, db = read_state()
@@ -578,11 +600,11 @@ def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
         return ClientChange(RouteSelection(tag, routes.selected_route_label(db, entry), False), config, db, None)
 
     with manager_lock(purpose="route"), ExitStack() as undo_resources:
-        config = load_working_config()
+        original, config = read_working_snapshot()
         undo = None
         applied = None
-        previous_runtime = None
-        attempted_override = False
+        previous_runtime = {}
+        attempted = set()
 
         def remember_apply(result):
             nonlocal applied
@@ -593,13 +615,19 @@ def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
                 undo.restore(conn)
 
         def remember_runtime():
-            nonlocal previous_runtime
-            previous_runtime = client_route_runtime.read_balancer(balancer)
+            snapshots = {key: client_route_runtime.read_balancer(key) for key in targets}
+            for key, (pool, marker) in markers.items():
+                inventory = client_route_runtime.read_balancer(pool).candidates
+                if (marker not in inventory or tag not in inventory
+                        or not snapshots[key].candidates or not snapshots[balancer].candidates):
+                    raise ConflictError("В работающем Xray нет подготовленных выходов GeoIP. Выбор не изменён.")
+            previous_runtime.update(snapshots)
 
-        def restore_runtime():
-            if attempted_override:
-                client_route_runtime.set_override(balancer, previous_runtime.override)
-            if client_route_runtime.read_balancer(balancer) != previous_runtime:
+        def restore_runtime(key):
+            state = previous_runtime[key]
+            if key in attempted:
+                client_route_runtime.set_override(key, state.override)
+            if client_route_runtime.read_balancer(key) != state:
                 raise StateError("Xray API вернул другое состояние балансера после восстановления")
 
         try:
@@ -629,21 +657,41 @@ def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
                 matches = client_routes.client_route_matches(config, balancer, credentials.client_emails(name, entry), tag)
                 runtime_changed = current != tag or not matches
                 mode = "auto" if auto else "manual"
-                if not normalized and not runtime_changed and entry.get("cascadeSelectionMode", "manual") == mode:
-                    return ClientChange(RouteSelection(tag, routes.selected_route_label(db, entry), False), config, db, None)
+                mode_changed = entry.get("cascadeSelectionMode", "manual") != mode
                 entry.update(cascadeSelectionMode=mode, selectedCascadeTag=tag)
+                if routes.sync_client_warnings(config, connection=conn):
+                    raise ConflictError("Маршруты GeoIP не подготовлены для переключения. Выбор не изменён.")
+                markers = geoip.select_client_markers(config, balancer, tag)
+                targets = {balancer: tag, **{key: marker for key, (_, marker) in markers.items()}}
                 if runtime_changed:
-                    routes.ensure_client_route_config(config, name, entry, tag)
+                    if markers:
+                        # При смене страны не перемещаем правила между клиентами.
+                        client_routes.upsert_balancer(config, balancer, tag)
+                        if routes.sync_client_warnings(config, connection=conn):
+                            raise ConflictError("Нельзя изменить правила GeoIP через Xray API. Выбор не изменён.")
+                    else:
+                        routes.ensure_client_route_config(config, name, entry, tag)
+                if not (normalized or runtime_changed or mode_changed):
+                    return ClientChange(RouteSelection(tag, routes.selected_route_label(db, entry), False), config, db, None)
+                if runtime_changed:
                     ensure_api_rule_first(config)
                 undo = repository.write_client_change(conn, db, previous, undo_resources=undo_resources)
             if runtime_changed:
                 try:
-                    apply_config(config, restart=False, on_applied=remember_apply, before_install=remember_runtime)
+                    apply_config(
+                        config, restart=False, on_applied=remember_apply,
+                        before_install=remember_runtime, expected_original=original,
+                    )
                 except ApplyConfigError:
                     applied = None  # Применение само отвечает за откат при отказе внутри apply.
                     raise
-                attempted_override = True
-                client_route_runtime.set_override(balancer, tag)
+                for key, target in targets.items():
+                    attempted.add(key)
+                    client_route_runtime.set_override(key, target)
+                if markers:
+                    for key, target in targets.items():
+                        if client_route_runtime.read_balancer(key).override != target:
+                            raise StateError("Xray не подтвердил переключение балансера.")
             result = RouteSelection(tag, routes.selected_route_label(db, entry), True, runtime_changed)
             return ClientChange(result, config, db, applied.backup if applied else None)
         except BaseException as error:
@@ -654,8 +702,8 @@ def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
             actions = []
             if applied and applied.backup:
                 actions.append(("Конфигурация Xray", lambda: restore_config_backup(applied, restart=False)))
-            if previous_runtime is not None:
-                actions.append(("Балансер Xray", restore_runtime))
+            for key in reversed(previous_runtime):
+                actions.append(("Балансер Xray", lambda key=key: restore_runtime(key)))
             actions.append(("Клиентские данные SQLite", restore_db))
             if isinstance(error, ApplyConfigError) and error.stage == "rollback":
                 error = CompensationError(
@@ -664,7 +712,7 @@ def set_route(name, route_value=None, *, expected_client_id=None, by_tag=False):
             compensate(error, actions)
 
 
-def apply_config_and_save_db(config: dict, db: dict, *, deletions=None):
+def apply_config_and_save_db(config: dict, db: dict, *, expected_original: bytes | None = None, deletions=None):
     """Применить конфиг, затем сохранить БД (решение VIREI-124 от 08.11.2026).
 
     Ошибку apply откатывает сам механизм. Ошибка следующей записи БД требует
@@ -674,7 +722,7 @@ def apply_config_and_save_db(config: dict, db: dict, *, deletions=None):
     with manager_lock(purpose="apply client config"):
         routes.ensure_all_client_route_config(config, db)
         ensure_api_rule_first(config)
-        applied = apply_config(config)
+        applied = apply_config(config, expected_original=expected_original)
         try:
             repository.save_db(db, deletions=deletions)
         except Exception as error:
@@ -693,9 +741,10 @@ def apply_config_and_save_db(config: dict, db: dict, *, deletions=None):
 def sync_routes():
     """Явная синхронизация правил со старым порядком применения и записи."""
     with manager_lock(purpose="sync-routes"):
-        config, db = read_state()
+        original, config = read_working_snapshot()
+        db = repository.load_db_sql()
         changed = routes.ensure_all_client_route_config(config, db)
-        backup = apply_config_and_save_db(config, db).backup if changed else None
+        backup = apply_config_and_save_db(config, db, expected_original=original).backup if changed else None
         if not changed:
             repository.save_db(db)
     return ClientChange(changed, config, db, backup)

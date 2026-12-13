@@ -4,10 +4,10 @@ from collections import Counter
 import json
 
 from xray_vps_manager.core.errors import ConfigInvariantError
-from xray_vps_manager.xray import cascade
+from xray_vps_manager.xray import cascade, geoip
 from xray_vps_manager.xray.config import (
     dns_source_tags, effective_routing_field, effective_slice_values, is_api_rule, json_field, json_string_field, json_string_list,
-    managed_connection_inbounds, probe_balancers, probe_outbounds,
+    managed_connection_inbounds, preserves_restricted_api, probe_balancers, probe_outbounds,
 )
 
 
@@ -32,18 +32,6 @@ def _tags(items: list[dict], label: str) -> set[str]:
              f"{label}: теги должны быть непустыми строками.")
     _require(len(tags) == len(set(tags)), f"{label}: теги должны быть уникальны.")
     return set(tags)
-
-
-def _preserves_restricted_api(rules: list[dict], api_tag: str, previous: dict | None) -> bool:
-    # Существующий конфиг может намеренно ограничивать доступ к API условием.
-    # Сохраняем первое правило, только если полного правила не было и не появилось.
-    old = effective_routing_field(previous or {}, "rules") or ()
-    return bool(
-        old and rules and json.dumps(rules[0]) == json.dumps(old[0])
-        and json_string_field(rules[0], "outboundTag") == api_tag
-        and json_string_list(json_field(rules[0], "inboundTag")) == (api_tag,)
-        and not any(is_api_rule(rule, api_tag) for rule in (*rules, *old))
-    )
 
 
 def _routing_sources(config: dict) -> set[str]:
@@ -89,7 +77,11 @@ def validate(config: dict, *, previous_config: dict | None = None) -> None:
     """
     _require(isinstance(config, dict), "Конфигурация должна быть объектом.")
     inbounds = _objects(config.get("inbounds", []), "inbounds")
-    outbounds = _objects(config.get("outbounds", []), "outbounds")
+    # Повторные массивы в Go наследуют слоты. Редактировать только один из
+    # них нельзя: проверенный порядок выходов может отличаться от рабочего.
+    _require(sum(key.casefold() == "outbounds" for key in config) <= 1,
+             "Обнаружены повторные массивы outbounds. Объедините их перед изменением конфигурации.")
+    outbounds = _objects(json_field(config, "outbounds", []), "outbounds")
     routing = config.get("routing", {})
     _require(isinstance(routing, dict), "routing должен быть объектом.")
     rules = _objects(effective_routing_field(config, "rules", []), "routing.rules")
@@ -114,7 +106,7 @@ def validate(config: dict, *, previous_config: dict | None = None) -> None:
     _require(isinstance(api, dict), "api должен быть объектом.")
     api_tag = api.get("tag")
     _require(isinstance(api_tag, str) and bool(api_tag.strip()), "Отсутствует тег api.")
-    _require(bool(rules) and (is_api_rule(rules[0], api_tag) or _preserves_restricted_api(rules, api_tag, previous_config)),
+    _require(bool(rules) and (is_api_rule(rules[0], api_tag) or preserves_restricted_api(rules, api_tag, previous_config)),
              "Правило api должно быть первым.")
     validate_inbound_references(config, previous_config)
     for rule in rules:
@@ -128,7 +120,8 @@ def validate(config: dict, *, previous_config: dict | None = None) -> None:
                 _require(bool(active_cascade),
                          "Клиентские маршруты разрешены только при каскадном catch-all.")
     for balancer in balancers:
-        if str(balancer.get("tag", "")).startswith("client-route-"):
+        tag = json_string_field(balancer, "tag")
+        if tag.startswith("client-route-") or geoip.client_balancer_region(tag):
             selectors = balancer.get("selector")
             _require(isinstance(selectors, list) and bool(selectors)
                      and all(isinstance(tag, str) and tag in outbound_tags for tag in selectors),
@@ -138,13 +131,14 @@ def validate(config: dict, *, previous_config: dict | None = None) -> None:
 
     # 4. Включённые запреты должны срабатывать раньше GeoIP-предупреждений.
     warning_indices = [index for index, rule in enumerate(rules)
-                       if str(rule.get("outboundTag", "")).startswith("geoip-warning-")]
+                       if json_string_field(rule, "outboundTag").startswith("geoip-warning-")
+                       or geoip.client_balancer_region(json_string_field(rule, "balancerTag"))]
     if warning_indices:
         first_warning = min(warning_indices)
         for index, rule in enumerate(rules):
-            if rule.get("outboundTag") == "blocked" and (
-                "bittorrent" in cascade.rule_values(rule, "protocol")
-                or "geoip:private" in cascade.rule_values(rule, "ip")
+            if json_string_field(rule, "outboundTag") == "blocked" and (
+                "bittorrent" in json_string_list(json_field(rule, "protocol"))
+                or "geoip:private" in json_string_list(json_field(rule, "ip"))
             ):
                 _require(index < first_warning,
                          "Правила BitTorrent/private должны находиться выше GeoIP warning.")

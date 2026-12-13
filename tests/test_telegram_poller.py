@@ -15,7 +15,7 @@ from xray_vps_manager.clients import repository
 from xray_vps_manager.commands import telegram as telegram_command
 from xray_vps_manager.db import database
 from xray_vps_manager.telegram import admin, poller, settings
-from xray_vps_manager.xray import cascade
+from xray_vps_manager.xray import bypass, cascade, geoip
 
 
 class TelegramPollerTests(unittest.TestCase):
@@ -1532,6 +1532,46 @@ class TelegramPollerTests(unittest.TestCase):
                     self.assertEqual(log.getvalue(), "")
                 for private in ("alice", "cascade-new", "private-switch-detail", "private-restore-detail"):
                     self.assertNotIn(private, text + log.getvalue())
+
+    def test_select_country_via_telegram_changes_only_own_balancers_without_restart(self):
+        with prepared_route() as (box, _, runtime, commands):
+            config = box.config()
+            common = bypass.outbound_by_tag(config, "cascade-old")
+            config["outbounds"].append({**common, "tag": "geoip-warning-RU"})
+            config["routing"]["domainStrategy"] = "IPOnDemand"
+            config["routing"]["rules"].insert(2, {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-RU"})
+            self.assertTrue(bypass.sync_client_warnings(config, enabled_routes={}))
+            box.paths.config.write_text(json.dumps(config))
+            _, read, switch, _ = commands
+            balancers = {b["tag"]: b["selector"] for b in config["routing"]["balancers"]}
+            before = geoip.client_warning_tag("RU", "cascade-old")
+            after = geoip.client_warning_tag("RU", "cascade-new")
+            regional = next(key for key in balancers if balancers[key] == [before])
+            pool = next(key for key in balancers if key.startswith("geoip-pool-"))
+            pool_targets = [item["tag"] for item in config["outbounds"]
+                            if any(item["tag"].startswith(prefix) for prefix in balancers[pool])]
+
+            def info(candidates, override=None):
+                return box.processes.ok(json.dumps({"balancer": {
+                    "override": {"target": override} if override else {},
+                    "principleTarget": {"tag": candidates},
+                }}))
+
+            box.processes.script({
+                (*read[:-1], regional): [info([before]), info([before], after)],
+                (*read[:-1], pool): info(pool_targets),
+                (*switch[:-2], regional, after): box.processes.ok(),
+            })
+            text, _ = self.select_country("cascade-new")
+            self.assertIn("Переподключи VPN", text)
+            self.assertEqual(runtime["override"], "cascade-new")
+            balancers[read[-1]] = ["cascade-new"]
+            balancers[regional] = [after]
+            installed = box.config()
+            self.assertEqual({b["tag"]: b["selector"] for b in installed["routing"]["balancers"]}, balancers)
+            self.assertEqual(installed["routing"]["rules"], config["routing"]["rules"])
+            self.assertEqual(installed["outbounds"], config["outbounds"])
+            box.assert_restarted(0)
 
     def test_selecting_new_country_mentions_vpn_reconnect(self) -> None:
         """VIREI-235: бот вызывает сценарий напрямую, проверяем и сообщение, и фактический override."""

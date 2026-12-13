@@ -10,7 +10,7 @@ from xray_vps_manager.core.locks import activity_lock, manager_lock, manager_upd
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity_blocklist as repository
-from xray_vps_manager.routing import blocklist_history, blocklist_rollback
+from xray_vps_manager.routing import blocklist_history, blocklist_rollback, geoip_warning
 from xray_vps_manager.xray import blocklist as config_rules
 from xray_vps_manager.xray.apply import apply_config as apply_xray_config
 from xray_vps_manager.xray.config import ensure_api_rule_first, read_config_snapshot
@@ -28,7 +28,7 @@ def _routing_context(config):
 
 
 def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
-                          expected_context=None, previous_active=None, receipt=None):
+                          expected_context=None, previous_active=None, receipt=None, prepare_only=False):
     with manager_lock(purpose="blocklist reconcile"):
         original, config = read_config_snapshot(paths().config)
         if expected_context is not None and _routing_context(config) != expected_context:
@@ -37,6 +37,7 @@ def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
             known = repository.list_blocks(connection)
             active = repository.active_blocks(connection, utc_stamp())
             prior = blocklist_history.read(connection, original)
+            pending = geoip_warning.pending_update(connection) if periodic else None
         written = []
         previously_active = active if previous_active is None else previous_active
         owned = blocklist_history.owned_for_sync(prior, config, [*known, *(removed_items or [])], previously_active)
@@ -45,7 +46,7 @@ def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
                                                     owned=owned, written=written)
         changed = ensure_api_rule_first(config) or changed
         acquire = blocklist_history.needs_acquisition(prior) and bool(written or prior[1])
-        if not changed and not acquire and not blocklist_history.interrupted(prior[0]):
+        if not pending and not changed and not acquire and not blocklist_history.interrupted(prior[0]):
             return None
         with ExitStack() as guard:
             try:
@@ -56,6 +57,11 @@ def reconcile_xray_config(*, removed_items=None, db_path=None, periodic=False,
                 raise
             if not blocklist_rollback.writer_installed():
                 raise ConflictError("Версия менеджера изменилась. Повторите команду.")
+            if pending:
+                changed = geoip_warning.prepare_updated_routes(config, pending, db_path) or changed
+            if prepare_only:
+                blocklist_history.remember_source(prior, owned, original, db_path=db_path)
+                return None
             if not changed and not acquire:
                 blocklist_history.settle(prior[0], db_path=db_path)
                 return None
@@ -109,9 +115,9 @@ def _change(value, *, delete=False, db_path=None, **kwargs):
                     connection.execute("ROLLBACK TO validate_old_blocklist_add")
                     connection.execute("RELEASE validate_old_blocklist_add")
             if acquire:
-                # Закрепляем принадлежность старых правил до потери исходной записи
-                # в SQLite. После аварии таймер завершит изменение по сохранённой копии.
-                reconcile_xray_config(db_path=db_path, expected_context=expected_context)
+                # До изменения записи закрепляем только проверенную копию старых правил.
+                # Единственный кандидат Xray строится по итоговому списку.
+                reconcile_xray_config(db_path=db_path, expected_context=expected_context, prepare_only=True)
                 original, config = read_config_snapshot(paths().config)
                 expected_context = _routing_context(config)
             with activity_lock(), database.write_session(db_path) as connection:

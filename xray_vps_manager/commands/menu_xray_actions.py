@@ -13,6 +13,7 @@ from xray_vps_manager.commands.presenters import apply_error_text, backup_text, 
 from xray_vps_manager.core.errors import ApplyConfigError
 from xray_vps_manager.routing import torrent as torrent_service
 from xray_vps_manager.xray import apply as xray_apply
+from xray_vps_manager.xray.torrent import TorrentPolicy
 from xray_vps_manager.caddy import random_tls
 
 CLIENT_LINK_PATH = Path("/root/xray-reality-client.txt")
@@ -25,19 +26,24 @@ def die(message: str) -> None:
     raise SystemExit(message)
 
 
-def print_torrent_status() -> None:
+def print_torrent_status() -> TorrentPolicy:
     try:
-        blocked = torrent_service.is_blocked()
+        policy = torrent_service.policy()
     except FileNotFoundError as exc:
         # Сохраняем отдельную диагностику ошибки открытия после проверки наличия.
         if exc.filename is not None:
             raise
         die(str(exc))
-    if blocked:
+    if policy is TorrentPolicy.MANAGED:
         print(f"Торренты: {green('запрещены')}")
+    elif policy is TorrentPolicy.CUSTOM:
+        print(f"Торренты: {green('запрещены пользовательским правилом')}")
+    elif policy is TorrentPolicy.PARTIAL:
+        print("Торренты: есть выборочные ограничения.")
     else:
         print(f"Торренты: {red('разрешены')}")
         print("Рекомендуемое состояние для сервера: запрещены.")
+    return policy
 
 
 def set_torrent_block(blocked: bool) -> None:
@@ -47,10 +53,12 @@ def set_torrent_block(blocked: bool) -> None:
         if exc.exit_code == 130:
             raise KeyboardInterrupt from exc
         die(apply_error_text(exc))
-    print_torrent_status()
-    if not result.changed:
+    policy = print_torrent_status()
+    if not blocked and policy in (TorrentPolicy.CUSTOM, TorrentPolicy.PARTIAL):
+        print("Пользовательские правила сохранены. Меню снимает только запрет менеджера.")
+    elif not result.changed:
         print("Изменения не требуются.")
-    else:
+    if result.changed:
         print(f"Backup: {backup_text(result.backup)}")
 
 

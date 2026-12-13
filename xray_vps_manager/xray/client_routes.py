@@ -327,7 +327,10 @@ def remove_all_client_route_config(config: dict[str, Any]) -> bool:
         for balancer in balancers
         if not is_client_balancer_tag(json_string_field(balancer, "tag"))
     ]
-    return before != repr(tuple(effective_struct_sections(config, "routing")))
+    # Вместе с основными маршрутами удаляем их региональные балансеры и копии.
+    from xray_vps_manager.xray import geoip
+    cleared = geoip.sync_client_markers(config, {}, None)
+    return cleared or before != repr(tuple(effective_struct_sections(config, "routing")))
 
 
 def remove_unavailable_client_route_config(config: dict[str, Any], *, removed_tag: str | None = None) -> bool:

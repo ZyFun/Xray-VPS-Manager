@@ -7,6 +7,7 @@ import ssl
 import stat
 import subprocess
 import sys
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -33,6 +34,7 @@ from xray_vps_manager.traffic import history as traffic_history
 from xray_vps_manager.xray import blocklist as xray_blocklist
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
+from xray_vps_manager.xray import torrent
 from xray_vps_manager.xray.config import json_field, json_string_field, xhttp_request_target
 from xray_vps_manager.caddy import model as caddy_model
 from xray_vps_manager.caddy import service as caddy_service
@@ -933,9 +935,13 @@ def check_traffic_limit_reset_state(diag):
 
 
 def check_torrent_policy(diag):
-    blocked = any("bittorrent" in rule_values(rule, "protocol") and rule.get("outboundTag") == BLOCKED_TAG for rule in routing_rules(diag.context["config"]))
-    if blocked:
+    policy = torrent.policy(diag.context["config"])
+    if policy is torrent.TorrentPolicy.MANAGED:
         return "BitTorrent traffic is blocked"
+    if policy is torrent.TorrentPolicy.CUSTOM:
+        return "BitTorrent traffic is blocked by custom routing rules"
+    if policy is torrent.TorrentPolicy.PARTIAL:
+        return "BitTorrent traffic has selective restrictions"
     return "BitTorrent traffic is allowed by current settings"
 
 
@@ -1039,6 +1045,9 @@ def check_geoip_warning_routing(diag):
     strategy = bypass_config.effective_routing_field(config, "domainStrategy", "")
     if strategy != "IPOnDemand":
         raise RuntimeError(f"GeoIP warning routing requires routing.domainStrategy=IPOnDemand, got {strategy or 'empty'}")
+    routes = _bypass_routes_snapshot(diag) if bypass_config.client_warnings_need_bypass_routes(config) else {}
+    if bypass_config.sync_client_warnings(deepcopy(config), enabled_routes=routes):
+        raise RuntimeError("GeoIP client warning markers do not match selected routes")
     if not code:
         bypass_regions = []
         for tag in sorted(outbound_tags | rule_tags):
@@ -1053,7 +1062,7 @@ def check_geoip_warning_routing(diag):
 
     extra_tags = []
     for tag in sorted(outbound_tags):
-        if tag == expected_tag:
+        if tag == expected_tag or bypass_config.client_warning_region(tag) == code:
             continue
         try:
             region = bypass_config.region_from_geoip_warning_tag(tag)
@@ -1171,13 +1180,14 @@ def check_bypass_config(diag):
 
 
 def blocked_rule_index_before_geoip(config, key, value):
-    rules = routing_rules(config)
-    geoip_indexes = [index for index, rule in enumerate(rules) if is_geoip_warning_tag(rule.get("outboundTag"))]
+    rules = bypass_config.effective_routing_field(config, "rules") or ()
+    geoip_indexes = [index for index, rule in enumerate(rules)
+                     if is_geoip_warning_tag(json_string_field(rule, "outboundTag"))]
     first_geoip = min(geoip_indexes) if geoip_indexes else len(rules)
     for index, rule in enumerate(rules):
         if index >= first_geoip:
             break
-        if rule.get("outboundTag") == BLOCKED_TAG and value in rule_values(rule, key):
+        if json_string_field(rule, "outboundTag") == BLOCKED_TAG and value in bypass_config.rule_values(rule, key):
             return index
     return None
 

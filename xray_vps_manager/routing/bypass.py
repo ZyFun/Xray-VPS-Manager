@@ -65,11 +65,15 @@ def check_config_exists() -> None:
         raise BypassError(f"Config not found: {path}")
 
 
-def load_config() -> dict:
+def _config_snapshot() -> tuple[bytes, dict]:
     try:
-        return xray_config.load_config(paths().config)
+        return xray_config.read_config_snapshot(paths().config)
     except FileNotFoundError as exc:
         raise BypassError(str(exc)) from exc
+
+
+def load_config() -> dict:
+    return _config_snapshot()[1]
 
 
 def status(*, read_only: bool = False) -> tuple[dict, dict[str, dict]]:
@@ -162,7 +166,8 @@ def _restore_records(records):
                 sqlite_bypass.upsert_route(connection, tag, record)
 
 
-def apply_route(config, record, env_values, *, conflict=None, delete=False, previous_balancer=None):
+def apply_route(config, record, env_values, *, conflict=None, delete=False, previous_balancer=None,
+                original=None, before_env=None):
     with manager_lock(purpose="apply bypass"):
         tag = record["tag"]
         enabling = not delete and record.get("enabled") is True
@@ -186,7 +191,8 @@ def apply_route(config, record, env_values, *, conflict=None, delete=False, prev
                     config, enabled_routes=enabled_routes, previous_balancer=previous_balancer, check_dependencies=True,
                     reselect_region=reselect_region,
                 )
-        original_env = settings.env_bytes()
+        if before_env is None:
+            before_env = {k: v for k, v in settings.read_env().items() if k in env_values}
         if config is not None:
             ensure_api_rule_first(config)
             routing_index = bypass_config.RoutingTargetIndex(config)
@@ -195,8 +201,7 @@ def apply_route(config, record, env_values, *, conflict=None, delete=False, prev
             retained = [route for key, route in enabled_routes.items() if key != tag]
             if retained:
                 bypass_config.ensure_retained_bypass_routes_reachable(config, load_config(), retained, index=routing_index)
-        applied = apply_config(config) if config is not None else ApplyResult(False)
-        env_started = False
+        applied = apply_config(config, expected_original=original) if config is not None else ApplyResult(False)
         try:
             with database.write_session() as connection:
                 if conflict:
@@ -205,13 +210,10 @@ def apply_route(config, record, env_values, *, conflict=None, delete=False, prev
                     sqlite_bypass.delete_route(connection, tag)
                 else:
                     sqlite_bypass.upsert_route(connection, tag, record)
-            env_started = True
-            settings.write_env(env_values)
+            settings.apply_env_delta(before_env, env_values)
         except BaseException as error:
             actions = [("Метаданные bypass", lambda: _restore_records(previous)),
                        ("Конфигурация Xray", lambda: restore_config_backup(applied))]
-            if env_started:
-                actions.append(("server.env", lambda: settings.restore_env(original_env)))
             compensate(error, actions)
         return applied
 
@@ -276,9 +278,10 @@ def add(
         target = read_target(record_test_target(sqlite_bypass.get_route(connection, tag)))
         confirmed_tag = _confirm_region_conflict(connection, tag, region, replace, confirm_replace)
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="add"):
-            config = load_config()
+            original, config = _config_snapshot()
             previous_balancer = bypass_config.effective_balancer_sources(config)
-            env_values = settings.read_env()
+            before_env = settings.read_env()
+            env_values = before_env.copy()
             existing = sqlite_bypass.get_route(connection, tag) or {}
             _detach_previous_region(config, connection, existing, region, env_values)
             bypass_config.upsert_bypass_outbound(config, outbound)
@@ -288,7 +291,8 @@ def add(
             conflict = _apply_enable(
                 connection, config, record, replace=replace, confirmed_tag=confirmed_tag, env_values=env_values,
             )
-            result = apply_route(config, record, env_values, conflict=conflict, previous_balancer=previous_balancer)
+            result = apply_route(config, record, env_values, original=original, before_env=before_env,
+                                 conflict=conflict, previous_balancer=previous_balancer)
     return RouteChange(record, result.backup, conflict)
 
 
@@ -312,17 +316,19 @@ def enable(
         confirmed_tag = _confirm_region_conflict(connection, tag, region, replace, confirm_replace)
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="enable"):
             _check_unchanged(tag, sqlite_bypass.get_route(connection, tag), current)
-            config = load_config()
+            original, config = _config_snapshot()
             previous_balancer = bypass_config.effective_balancer_sources(config)
             if not bypass_config.bypass_outbound(config, tag):
                 raise BypassError(f"Bypass outbound is not configured in Xray config: {tag}")
-            env_values = settings.read_env()
+            before_env = settings.read_env()
+            env_values = before_env.copy()
             conflict = _apply_enable(
                 connection, config, record, replace=replace, confirmed_tag=confirmed_tag, env_values=env_values,
             )
             record["enabled"] = True
             record["updated"] = clock.utc_stamp()
-            result = apply_route(config, record, env_values, conflict=conflict, previous_balancer=previous_balancer)
+            result = apply_route(config, record, env_values, original=original, before_env=before_env,
+                                 conflict=conflict, previous_balancer=previous_balancer)
     return RouteChange(record, result.backup, conflict)
 
 
@@ -340,7 +346,7 @@ def set_region(
             confirmed_tag = _confirm_region_conflict(connection, tag, region, replace, confirm_replace)
         target = read_target(record_test_target(initial)) if read_target is not None else None
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="region"):
-            config = load_config()
+            original, config = _config_snapshot()
             previous_balancer = bypass_config.effective_balancer_sources(config)
             record = sqlite_bypass.get_route(connection, tag)
             _check_unchanged(tag, record, initial)
@@ -349,7 +355,8 @@ def set_region(
                 if not outbound:
                     raise BypassError(f"GeoIP bypass route metadata and Xray outbound not found: {tag}")
                 record = _new_record(tag, bypass_config.bypass_name_from_tag(tag), region, label, outbound_address(outbound), False)
-            env_values = settings.read_env()
+            before_env = settings.read_env()
+            env_values = before_env.copy()
             conflict = None
             enabled = record.get("enabled")
             _detach_previous_region(config, connection, record, region, env_values)
@@ -362,7 +369,8 @@ def set_region(
             if target is not None:
                 set_record_test_target(record, target)
             record["updated"] = clock.utc_stamp()
-            result = apply_route(config if enabled else None, record, env_values, conflict=conflict,
+            result = apply_route(config if enabled else None, record, env_values, original=original, before_env=before_env,
+                                 conflict=conflict,
                                  previous_balancer=previous_balancer)
     return RouteChange(record, result.backup, conflict)
 
@@ -416,14 +424,16 @@ def disable(select_tag: SelectTag) -> RouteChange:
     with database.session() as connection:
         tag = select_tag(config, sqlite_bypass.list_routes(connection))
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="disable"):
-            config = load_config()
+            original, config = _config_snapshot()
             previous_balancer = bypass_config.effective_balancer_sources(config)
             record = _route_record(connection, tag)
-            env_values = settings.read_env()
+            before_env = settings.read_env()
+            env_values = before_env.copy()
             _disable_route_config(config, connection, record, env_values)
             record["enabled"] = False
             record["updated"] = clock.utc_stamp()
-            result = apply_route(config, record, env_values, previous_balancer=previous_balancer)
+            result = apply_route(config, record, env_values, original=original, before_env=before_env,
+                                 previous_balancer=previous_balancer)
     return RouteChange(record, result.backup)
 
 
@@ -435,12 +445,14 @@ def remove(select_tag: SelectTag, confirm: Callable[[str], bool]) -> RouteChange
         if not confirm(tag):
             return None
         with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="remove"):
-            config = load_config()
+            original, config = _config_snapshot()
             previous_balancer = bypass_config.effective_balancer_sources(config)
             record = _route_record(connection, tag)
-            env_values = settings.read_env()
+            before_env = settings.read_env()
+            env_values = before_env.copy()
             _disable_route_config(config, connection, record, env_values, remove_outbound=True)
-            result = apply_route(config, record, env_values, delete=True, previous_balancer=previous_balancer)
+            result = apply_route(config, record, env_values, original=original, before_env=before_env,
+                                 delete=True, previous_balancer=previous_balancer)
     return RouteChange(record, result.backup)
 
 

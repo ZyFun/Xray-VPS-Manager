@@ -18,26 +18,29 @@ from unittest import TestCase, mock
 
 from tests.support.sandbox import Sandbox
 from tests.support.route_probe import access_log, script_xray_state
+from tests.test_client_characterization import XRAY, script_processes as script_client_processes
 from tests.test_connection_menu_characterization import ACTION_END, ACTION_START, normalize_output
 from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_routing_apply_characterization import TRACE, curl
 from tests.test_routing_apply_compensation import free_lock, runtime
 from xray_vps_manager.clients import repository as clients
 from xray_vps_manager.clients import routes as client_routes
+from xray_vps_manager.clients import service as client_service
 from xray_vps_manager.commands import test as xray_test_command
-from xray_vps_manager.core import fs, settings, systemd
-from xray_vps_manager.core.errors import Cancelled, ConflictError
+from xray_vps_manager.core import fs, locks, settings, systemd
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
 from xray_vps_manager.db.repositories import cascades as cascade_db
 from xray_vps_manager.db.repositories import settings as sqlite_settings
-from xray_vps_manager.routing import cascade, geoip_warning, warp
+from xray_vps_manager.routing import blocklist, cascade, geoip_warning, torrent, warp
 from xray_vps_manager.xray import apply as xray_apply
+from xray_vps_manager.xray import client_route_runtime, geoip
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes as client_route_config
-from xray_vps_manager.xray.config import literal_port_ranges
+from xray_vps_manager.xray.config import json_field, literal_port_ranges
 from xray_vps_manager.xray.invariants import validate
 
 
@@ -83,13 +86,13 @@ class InteractiveInput(StringIO):
 
 class RoutingT6Tests(TestCase):
     @staticmethod
-    def tcp_outbound(config, domain, *, inbound="vless-reality", email="", ip="203.0.113.1", port=443):
+    def tcp_outbound(config, domain, *, inbound="vless-reality", email="", ip="203.0.113.1", port=443, network="tcp"):
         # Публичный TLS-адрес вне private/GeoIP. В этих фикстурах каждый клиентский балансер выбирает один тег.
         fields = {"inboundTag": inbound, "protocol": "tls", "ip": ip, "domain": "domain:" + domain}
         for rule in config["routing"]["rules"]:
             if any(rule.get(key) and value not in cascade_config.rule_values(rule, key) for key, value in fields.items()):
                 continue
-            if rule.get("network") and "tcp" not in rule["network"]:
+            if rule.get("network") and network not in rule["network"]:
                 continue
             target_ports = rule.get("port")
             if target_ports is not None and (target_ports == 0 or not any(
@@ -3780,7 +3783,10 @@ class RoutingT6Tests(TestCase):
         env = self.box.env()
         self.assert_routes(tags, "cascade-west")
         self.menu("4", "1", "1", processes=(1, 1), backups=1)
-        self.assert_routes((*tags, "geoip-warning-RU"), "cascade-west")
+        # 161-R02. Селектор импортированного клиента всё ещё указывает на north.
+        marker = geoip.client_warning_tag("RU", "cascade-north")
+        west = geoip.client_warning_tag("RU", "cascade-west")
+        self.assert_routes((*tags, "geoip-warning-RU", marker, west), "cascade-west")
         self.assert_warning("RU", "cascade-west")
         self.assertEqual(self.box.env()[WARNING_CODE], "RU")
         self.assertEqual(self.box.env()[PREVIOUS_STRATEGY], "IPIfNonMatch")
@@ -3792,6 +3798,471 @@ class RoutingT6Tests(TestCase):
         for key, value in env.items():
             self.assertEqual(self.box.env()[key], value)
         self.golden("geoip-menu")
+
+    def pin_warning(self):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.cli("client", "route", "alice", "north")
+        self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
+        self.menu("4", "1", "1", processes=(1, 1), backups=1)
+        return geoip.client_warning_tag("RU", "cascade-north")
+
+    def assert_marker_repair_conflict(self, owner, *args):
+        marker = self.pin_warning()
+        script_client_processes(self.box)
+        self.processes.script({
+            (XRAY, "uuid"): self.processes.ok("12345678-1234-4000-8000-000000000002\n"),
+        })
+        config = self.box.config()
+        config["outbounds"] = [item for item in config["outbounds"] if item["tag"] != marker]
+        rules = config["routing"]["rules"]
+        rules[:] = [rule for rule in rules if rule.get("outboundTag") != marker]
+        config.setdefault("log", {})["loglevel"] = "warning"
+        self.path.write_text(json.dumps(config))
+        config["log"]["loglevel"] = "error"
+        external = json.dumps(config).encode()
+        previous = clients.load_db_sql()
+        env = self.box.env()
+        apply = owner.apply_config
+
+        def change_before_apply(candidate, **kwargs):
+            self.assertIn(marker, {item["tag"] for item in candidate["outbounds"]})
+            self.path.write_bytes(external)
+            return apply(candidate, **kwargs)
+
+        with mock.patch.object(owner, "apply_config", change_before_apply), mock.patch("socket.socket"):
+            result = self.cli("client", *args, code=1)
+        self.assertIn("конфиг изменился", result.stderr)
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertEqual(clients.load_db_sql(), previous)
+        self.assertEqual(self.box.env(), env)
+
+    def test_sync_routes_rejects_changed_config_during_marker_repair(self):
+        self.assert_marker_repair_conflict(client_service, "sync-routes")
+
+    def test_add_client_rejects_changed_config_during_marker_repair(self):
+        self.assert_marker_repair_conflict(client_service, "add", "bob", "0")
+
+    def test_add_connection_rejects_changed_config_during_marker_repair(self):
+        self.assert_marker_repair_conflict(xray_apply, "add-connection", "second", "8443", "secondary.example")
+
+    def test_transport_rejects_changed_config_during_marker_repair(self):
+        self.assert_marker_repair_conflict(
+            xray_apply, "connection-transport", "vless-reality", "grpc", "--grpc-service-name", "fixture",
+        )
+
+    def assert_imported_bypass_priority(self, *, duplicate):
+        self.add_cascade("north")
+        self.add_cascade("west", VLESS_LINK)
+        self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
+        self.add_bypass()
+        config = self.box.config()
+        edge = bypass_config.outbound_by_tag(config, "bypass-edge")
+        tag = edge.pop("tag")
+        if duplicate:
+            edge["tag"] = "old-edge"
+        edge["Tag"] = tag
+        self.path.write_text(json.dumps(config))
+        with database.session() as conn:
+            rows = bypass_db.list_enabled_routes(conn)
+        self.assertIn(tag, rows)
+        with mock.patch.object(client_route_runtime, "read_balancer"), \
+             mock.patch.object(client_route_runtime, "set_override") as switch:
+            self.cli("client", "route", "alice", "north", processes=(1, 0), backups=1)
+        switch.assert_called_once()
+        config = self.box.config()
+        email = next(i for i in config["inbounds"] if i["tag"] == "vless-reality")["settings"]["clients"][0]["email"]
+        self.assertEqual(self.tcp_outbound(config, "test.example", ip="geoip:ru", email=email), "geoip-warning-RU")
+        self.assertEqual(self.tcp_outbound(config, "test.example", email=email), "cascade-north")
+        diag = SimpleNamespace(context={"config": config, "server_env": self.box.env(), "bypass_routes": rows})
+        self.assertIn("bypass marker route(s): RU", xray_test_command.check_geoip_warning_routing(diag))
+        self.assertTrue(bypass_config.sync_client_warnings(config, enabled_routes={}))
+        with self.assertRaisesRegex(RuntimeError, "client warning markers"):
+            xray_test_command.check_geoip_warning_routing(diag)
+
+    def test_imported_bypass_priority_with_uppercase_tag(self):
+        self.assert_imported_bypass_priority(duplicate=False)
+
+    def test_imported_bypass_priority_with_last_tag(self):
+        self.assert_imported_bypass_priority(duplicate=True)
+
+    def test_geoip_warning_preserves_client_route_and_yields_to_explicit_bypass(self):
+        marker = self.pin_warning()
+        config = self.box.config()
+        email = next(i for i in config["inbounds"] if i["tag"] == "vless-reality")["settings"]["clients"][0]["email"]
+        outbounds = {item["tag"]: item for item in config["outbounds"]}
+        self.assertEqual(outbounds[marker], {**outbounds["cascade-north"], "tag": marker})
+        self.assert_warning("RU", "cascade-west")
+        self.assertEqual(self.tcp_outbound(config, "test.example", ip="geoip:ru", email=email), marker)
+        self.assertEqual(self.tcp_outbound(config, "test.example", email=email), "cascade-north")
+        self.assertEqual(self.tcp_outbound(config, "test.example", ip="geoip:ru"), "geoip-warning-RU")
+        self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(config))
+        diag = SimpleNamespace(context={"config": config, "server_env": self.box.env()})
+        self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+        self.assertEqual(config, self.box.config())
+        outbounds[marker]["protocol"] = "blackhole"
+        with self.assertRaisesRegex(RuntimeError, "client warning markers"):
+            xray_test_command.check_geoip_warning_routing(diag)
+        self.add_bypass(link=CASCADE_LINK)
+        self.assert_warning("RU", "bypass-edge")
+        self.assertNotIn(marker, self.path.read_text())
+        self.assertEqual(self.tcp_outbound(self.box.config(), "test.example", ip="geoip:ru", email=email),
+                         "geoip-warning-RU")
+        self.cli("bypass", "disable", "edge", processes=(1, 1), backups=1)
+        self.assertEqual(self.tcp_outbound(self.box.config(), "test.example", ip="geoip:ru", email=email), marker)
+        self.cli("cascade", "use", "north", processes=(1, 1), backups=1)
+        self.assertEqual(self.tcp_outbound(self.box.config(), "test.example", ip="geoip:ru", email=email), marker)
+        self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
+        self.assertIn(marker, self.path.read_text())
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assertNotIn(marker, self.path.read_text())
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assertIn(marker, self.path.read_text())
+        self.menu("4", "2", processes=(1, 1), backups=1)
+        self.assertNotIn(marker, self.path.read_text())
+
+    def test_geoip_client_route_uses_regional_source_before_managed_catchall(self):
+        self.add_cascade("west")
+        self.cli("client", "route", "alice", "west")
+        config = self.box.config()
+        email = next(i for i in config["inbounds"] if i["tag"] == "vless-reality")["settings"]["clients"][0]["email"]
+        config["routing"]["rules"].insert(-1, {"type": "field", "port": "0-65535", "outboundTag": "direct"})
+        self.path.write_text(json.dumps(config))
+        self.assertEqual(self.tcp_outbound(config, "test.example", email=email, ip="geoip:ru"), "cascade-west")
+        self.menu("4", "1", "1", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "direct")
+        marker = geoip.client_warning_tag("RU", "cascade-west")
+        candidate = self.box.config()
+        self.assertEqual(self.tcp_outbound(candidate, "test.example", email=email, ip="geoip:ru"), marker)
+        self.assertEqual(self.tcp_outbound(candidate, "test.example", ip="geoip:ru"), "geoip-warning-RU")
+        outbounds = {o["tag"]: o for o in candidate["outbounds"]}
+        self.assertEqual(outbounds[marker], {**outbounds["cascade-west"], "tag": marker})
+        self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(candidate))
+        diag = SimpleNamespace(context={"config": candidate, "server_env": self.box.env()})
+        self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+        candidate["routing"]["rules"] = [
+            r for r in candidate["routing"]["rules"] if r.get("outboundTag") != marker
+        ]
+        candidate["outbounds"].remove(outbounds[marker])
+        with self.assertRaisesRegex(RuntimeError, "client warning markers"):
+            xray_test_command.check_geoip_warning_routing(diag)
+        self.add_bypass()
+        self.assertNotIn(marker, self.path.read_text())
+        self.assert_warning("RU", "bypass-edge")
+        self.cli("bypass", "disable", "edge", processes=(1, 1), backups=1)
+        self.assertEqual(self.tcp_outbound(self.box.config(), "test.example", email=email, ip="geoip:ru"), marker)
+
+    def assert_warning_priority(self, choices, probes):
+        self.add_cascade("north")
+        self.add_cascade("east")
+        self.add_cascade("west", VLESS_LINK)
+        self.cli("cascade", "use", "west", processes=(1, 1), backups=1)
+        config = self.box.config()
+        routing = config["routing"]
+        rules = routing["rules"]
+        index = next(i for i, rule in enumerate(rules) if rule.get("balancerTag"))
+        rules[:] = [rule for rule in rules if not rule.get("balancerTag")]
+        routing["balancers"] = []
+        for i, (target, user, network) in enumerate(choices):
+            tag = f"client-route-{i}"
+            routing["balancers"].append({"tag": tag, "selector": ["cascade-" + target]})
+            rule = {"type": "field", "user": [user], "balancerTag": tag}
+            if network:
+                rule["network"] = network
+            rules.insert(index + i, rule)
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+        candidate = self.box.config()
+        for user, network, expected in probes:
+            with self.subTest(user=user, network=network):
+                def route(current, ip):
+                    return self.tcp_outbound(current, "test.example", ip=ip, email=user, network=network)
+
+                source = "cascade-" + expected
+                self.assertEqual(route(config, "geoip:ru"), source)
+                self.assertEqual(route(candidate, "geoip:de"), source)
+                marker = route(candidate, "geoip:ru")
+                self.assertEqual(marker, geoip.client_warning_tag("RU", source))
+                self.assertEqual(bypass_config.outbound_by_tag(candidate, marker),
+                                 {**bypass_config.outbound_by_tag(config, source), "tag": marker})
+        self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(candidate))
+        diag = SimpleNamespace(context={"config": candidate, "server_env": self.box.env()})
+        self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+        geoip_warning.disable_region()
+        self.assertEqual(self.box.config()["routing"]["rules"], rules)
+        self.assertEqual(self.box.config()["outbounds"], config["outbounds"])
+
+    def test_geoip_priority_keeps_regexp_before_exact_and_repeated_target(self):
+        self.assert_warning_priority(
+            [("north", "regexp:^ali", ""), ("east", "alice", ""), ("east", "regexp:^bo", ""),
+             ("north", "bob", ""), ("north", "carol", "")],
+            [("alice", "tcp", "north"), ("bob", "tcp", "east"), ("carol", "udp", "north")],
+        )
+
+    def test_geoip_priority_keeps_regexp_selecting_the_common_route(self):
+        self.assert_warning_priority(
+            [("west", "regexp:^ali", ""), ("east", "alice", "")], [("alice", "tcp", "west")],
+        )
+
+    def test_geoip_priority_separates_tcp_and_udp_for_the_same_user(self):
+        self.assert_warning_priority(
+            [("north", "alice", "tcp"), ("east", "alice", "udp")],
+            [("alice", "tcp", "north"), ("alice", "udp", "east")],
+        )
+
+    def test_geoip_warning_keeps_client_network_scope_and_rejects_incompatible_filters(self):
+        marker = self.pin_warning()
+        self.menu("4", "2", processes=(1, 1), backups=1)
+        config = self.box.config()
+        client = next(rule for rule in config["routing"]["rules"] if rule.get("balancerTag") and rule.get("user"))
+        client["Network"] = "tcp"
+        self.path.write_text(json.dumps(config))
+        self.menu("4", "1", "1", processes=(1, 1), backups=1)
+        candidate = self.box.config()
+        owner = next(b["tag"] for b in candidate["routing"]["balancers"] if b["selector"] == [marker])
+        individual = next(rule for rule in candidate["routing"]["rules"] if rule.get("balancerTag") == owner)
+        self.assertEqual(individual["network"], "tcp")
+        self.assertEqual(individual["user"], client["user"])
+        self.assertEqual(self.tcp_outbound(candidate, "test.example", email=client["user"][0], ip="geoip:ru"), marker)
+        self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(candidate))
+        self.menu("4", "2", processes=(1, 1), backups=1)
+        client["ip"] = ["192.0.2.1"]
+        original = json.dumps(config).encode()
+        self.path.write_bytes(original)
+        env = self.box.env()
+        self.menu("4", "1", "1", error=True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self.box.env(), env)
+
+    def test_geoip_warning_refuses_ambiguous_client_prefix_or_fallback(self):
+        self.pin_warning()
+        self.menu("4", "2", processes=(1, 1), backups=1)
+        base = self.path.read_bytes()
+        env = self.box.env()
+        for ambiguity in ("prefix", "fallback", "strategy"):
+            with self.subTest(ambiguity=ambiguity):
+                config = json.loads(base)
+                balancer = config["routing"]["balancers"][0]
+                if ambiguity == "prefix":
+                    west = next(item for item in config["outbounds"] if item["tag"] == "cascade-west")
+                    config["outbounds"].append({**west, "tag": "cascade-north-extra"})
+                elif ambiguity == "fallback":
+                    balancer["fallbackTag"] = "direct"
+                else:
+                    balancer["strategy"] = {"type": "leastPing"}
+                original = json.dumps(config).encode()
+                self.path.write_bytes(original)
+                self.menu("4", "1", "1", error=True)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(self.box.env(), env)
+
+    def assert_reordered_marker_fields(self, key, first, last):
+        marker = self.pin_warning()
+        config = self.box.config()
+
+        def fields(current, tag):
+            outbound = bypass_config.outbound_by_tag(current, tag)
+            return outbound if key == "protocol" else outbound["settings"]["vnext"][0]
+
+        for tag in ("cascade-north", marker):
+            item = fields(config, tag)
+            item[key] = first
+            item[key.title()] = last
+        source = fields(config, "cascade-north")
+        source[key] = source.pop(key)
+        self.path.write_text(json.dumps(config))
+        diag = SimpleNamespace(context={"config": self.box.config(), "server_env": self.box.env()})
+        self.assertEqual(json_field(fields(diag.context["config"], marker), key), last)
+        with self.assertRaisesRegex(RuntimeError, "client warning markers"):
+            xray_test_command.check_geoip_warning_routing(diag)
+        self.cli("client", "sync-routes", processes=(1, 1), backups=1)
+        repaired = self.box.config()
+        self.assertEqual(json_field(fields(repaired, marker), key), first)
+        expected = {**bypass_config.outbound_by_tag(config, "cascade-north"), "tag": marker}
+        self.assertEqual(json.dumps(bypass_config.outbound_by_tag(repaired, marker)), json.dumps(expected))
+        diag.context["config"] = repaired
+        self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+        self.cli("client", "sync-routes")
+
+    def test_reordered_marker_fields_nested_port(self):
+        self.assert_reordered_marker_fields("port", 443, 8443)
+
+    def test_reordered_marker_fields_protocol(self):
+        self.assert_reordered_marker_fields("protocol", "freedom", "blackhole")
+
+    def test_reordered_marker_fields_without_repeats_do_not_restart(self):
+        self.pin_warning()
+        config = self.box.config()
+        source = bypass_config.outbound_by_tag(config, "cascade-north")
+        source["protocol"] = source.pop("protocol")
+        self.path.write_text(json.dumps(config))
+        self.cli("client", "sync-routes")
+
+    def schedule_existing_geoip(self):
+        marker = self.pin_warning()
+        config = self.box.config()
+        geoip.sync_client_markers(config, {}, None)
+        self.path.write_text(json.dumps(config))
+        with mock.patch("xray_vps_manager.commands.units.sync_units", return_value=[]):
+            self.cli("units", "sync")
+            with database.session() as conn:
+                self.assertFalse(geoip_warning.pending_update(conn))
+            with locks.manager_update_lock(purpose="--update v3.3.6"), mock.patch.object(os, "getppid", return_value=os.getpid()):
+                self.cli("units", "sync", "--check")
+                self.cli("units", "sync", "--no-systemctl")
+                with database.session() as conn:
+                    self.assertFalse(geoip_warning.pending_update(conn))
+                result = self.cli("units", "sync")
+                self.assertIn("автоматически", result.stdout)
+                self.assertIsNone(blocklist.reconcile_xray_config(periodic=True))
+                self.assertEqual(self.box.config(), config)
+        return marker
+
+    def test_update_prepares_geoip_once_after_updater_then_route_is_live(self):
+        marker = self.schedule_existing_geoip()
+        offset = len(self.processes.calls)
+        self.assertIsNotNone(blocklist.reconcile_xray_config(periodic=True))
+        self.assertIn(marker, self.path.read_text())
+        self.assertIsNone(blocklist.reconcile_xray_config(periodic=True))
+        with locks.manager_update_lock(purpose="--update v3.3.6"), mock.patch.object(os, "getppid", return_value=os.getpid()):
+            self.assertFalse(geoip_warning.schedule_updated_routes())
+        self.assert_processes(offset, 1, 1)
+        self.live_client_balancers()
+        self.cli("client", "route", "alice", "auto", processes=(1, 0), backups=1)
+
+    def test_update_rechecks_geoip_after_torrent_change_before_timer(self):
+        marker = self.schedule_existing_geoip()
+        blocked = not torrent.is_blocked()
+        self.assertTrue(torrent.set_blocked(blocked).changed)
+        offset = len(self.processes.calls)
+        self.assertIsNotNone(blocklist.reconcile_xray_config(periodic=True))
+        self.assertIn(marker, self.path.read_text())
+        self.assertEqual(torrent.is_blocked(), blocked)
+        self.assertIsNone(blocklist.reconcile_xray_config(periodic=True))
+        self.assert_processes(offset, 1, 1)
+        self.live_client_balancers()
+        self.cli("client", "route", "alice", "auto", processes=(1, 0), backups=1)
+
+    def test_update_respects_geoip_disabled_before_timer(self):
+        self.schedule_existing_geoip()
+        geoip_warning.disable_region()
+        changed = self.path.read_bytes()
+        offset = len(self.processes.calls)
+        self.assertIsNone(blocklist.reconcile_xray_config(periodic=True))
+        self.assertEqual(self.path.read_bytes(), changed)
+        self.assertFalse(bypass_config.warning_tags(self.box.config()))
+        with database.session() as conn:
+            self.assertFalse(geoip_warning.pending_update(conn))
+        self.assert_processes(offset, 0, 0)
+
+    def test_update_rejects_config_changed_during_geoip_preparation(self):
+        self.schedule_existing_geoip()
+        changed = self.path.read_bytes() + b" "
+        apply = blocklist.apply_xray_config
+
+        def edit_during_preparation(candidate, **kwargs):
+            self.path.write_bytes(changed)
+            return apply(candidate, **kwargs)
+
+        offset = len(self.processes.calls)
+        with mock.patch.object(blocklist, "apply_xray_config", edit_during_preparation):
+            with self.assertRaises(ApplyConfigError):
+                blocklist.reconcile_xray_config(periodic=True)
+        self.assertEqual(self.path.read_bytes(), changed)
+        self.assert_processes(offset, 0, 0)
+
+    def test_update_does_not_loop_restarts_after_geoip_failure(self):
+        self.schedule_existing_geoip()
+        before = self.path.read_bytes()
+        self.processes.script({self.validate_candidate: self.processes.result(1, stderr="invalid")})
+        offset = len(self.processes.calls)
+        with self.assertRaises(ApplyConfigError):
+            blocklist.reconcile_xray_config(periodic=True)
+        self.assertIsNone(blocklist.reconcile_xray_config(periodic=True))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assert_processes(offset, 1, 0)
+
+    def live_client_balancers(self):
+        config = self.box.config()
+        aliases = [item["tag"] for item in config["outbounds"]]
+        states = {
+            b["tag"]: client_route_runtime.BalancerState(
+                None, tuple(sorted(tag for tag in aliases if any(tag.startswith(s) for s in b["selector"])))
+            ) for b in config["routing"]["balancers"]
+        }
+        self.enterContext(mock.patch.object(client_route_runtime, "read_balancer", side_effect=states.__getitem__))
+
+        def change(owner, target):
+            states[owner] = client_route_runtime.BalancerState(target, states[owner].candidates)
+        switch = self.enterContext(mock.patch.object(client_route_runtime, "set_override", side_effect=change))
+        return states, switch
+
+    def test_client_route_switches_prepared_geoip_markers_without_restart(self):
+        marker = self.pin_warning()
+        original = self.box.config()
+        states, switch = self.live_client_balancers()
+        owner = next(b for b in states if b.startswith("client-route-"))
+        regional = next(b for b in states if geoip.client_balancer_region(b))
+        self.cli("client", "route", "alice", "north")
+        switch.assert_not_called()
+        for value, route in (("auto", "cascade-west"), ("north", "cascade-north")):
+            with self.subTest(value=value):
+                result = self.cli("client", "route", "alice", value, processes=(1, 0), backups=1)
+                self.assertIn("without Xray restart", result.stdout)
+                expected = geoip.client_warning_tag("RU", route)
+                self.assertEqual(states[owner].override, route)
+                self.assertEqual(states[regional].override, expected)
+                config = self.box.config()
+                self.assertEqual(config["outbounds"], original["outbounds"])
+                self.assertEqual(config["routing"]["rules"], original["routing"]["rules"])
+                self.assertEqual({b["tag"]: b["selector"] for b in config["routing"]["balancers"]
+                                  if b["tag"] in (owner, regional)}, {owner: [route], regional: [expected]})
+                self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(config))
+        self.assertEqual(switch.call_count, 4)
+        self.add_bypass()
+        self.assertNotIn(marker, self.path.read_text())
+        self.cli("client", "route", "alice", "auto", processes=(1, 0), backups=1)
+        self.assertEqual(switch.call_count, 5)
+
+    def test_client_marker_partial_api_failure_restores_both_routes_without_restart(self):
+        self.pin_warning()
+        original = self.path.read_bytes()
+        db = clients.load_db_sql()
+        states, switch = self.live_client_balancers()
+        previous = states.copy()
+        change = switch.side_effect
+
+        def fail_second(key, target):
+            change(key, target)
+            if switch.call_count == 2:
+                raise OSError("override failed after RPC")
+
+        switch.side_effect = fail_second
+        self.cli("client", "route", "alice", "auto", code=1, processes=(1, 0), backups=1)
+        self.assertEqual(switch.call_count, 4)
+        self.assertEqual(states, previous)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(clients.load_db_sql(), db)
+
+    def test_client_marker_absent_refuses_without_restart_or_selection(self):
+        marker = self.pin_warning()
+        config = self.box.config()
+        states, switch = self.live_client_balancers()
+        db = clients.load_db_sql()
+        pool = next(b for b in states if b.startswith("geoip-pool-"))
+        states[pool] = client_route_runtime.BalancerState(None, ("cascade-west",))
+        original = self.path.read_bytes()
+        self.cli("client", "route", "alice", "auto", code=1, processes=(1, 0))
+        self.assertEqual(self.path.read_bytes(), original)
+        config["outbounds"] = [item for item in config["outbounds"] if item["tag"] != marker]
+        self.path.write_text(json.dumps(config))
+        for value in ("auto", "north"):
+            self.cli("client", "route", "alice", value, code=1)
+            self.assertEqual(self.box.config(), config)
+        self.assertEqual(clients.load_db_sql(), db)
+        switch.assert_not_called()
 
     def test_geoip_menu_clones_warp_when_a_cascade_is_configured(self):
         self.add_cascade("north")
@@ -3817,6 +4288,34 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(self.box.paths.server_env.read_bytes(), env)
         self.assert_routes(DIRECT)
         self.golden("geoip-menu-env-failure")
+
+    def test_torrent_menu_and_diagnostics_share_operator_policy(self):
+        config = self.box.config()
+        rules = config["routing"]["rules"]
+        managed = rules.pop(1)
+        mixed = {**managed, "protocol": ["bittorrent", "tls"]}
+        for filters, menu_text, diagnostic in (
+            ({}, "запрещены пользовательским правилом", "blocked by custom"),
+            ({"user": ["alice"]}, "есть выборочные ограничения", "selective restrictions"),
+            ({"network": "udp"}, "есть выборочные ограничения", "selective restrictions"),
+            ({"port": 443}, "есть выборочные ограничения", "selective restrictions"),
+        ):
+            with self.subTest(filters=filters):
+                config["routing"]["rules"] = [*rules, {**mixed, **filters}]
+                self.path.write_text(json.dumps(config))
+                for action, changes in (("1", 0), ("3", 0), ("2", 1), ("3", 1)):
+                    self.menu("3", action, processes=(changes, changes), backups=changes)
+                    status = xray_test_command.check_torrent_policy(SimpleNamespace(context={"config": self.box.config()}))
+                    if action == "2":
+                        self.assertIn("Торренты: запрещены", self.transcript[-1])
+                        self.assertEqual(status, "BitTorrent traffic is blocked")
+                    else:
+                        self.assertEqual(self.box.config(), config)
+                        self.assertIn(menu_text, self.transcript[-1])
+                        self.assertIn(diagnostic, status)
+                        if action == "3":
+                            self.assertIn("Пользовательские правила сохранены", self.transcript[-1])
+                            self.assertNotIn("Изменения не требуются", self.transcript[-1])
 
     def test_torrent_menu_status_allow_block_and_noop(self):
         self.add_cascade("north")
