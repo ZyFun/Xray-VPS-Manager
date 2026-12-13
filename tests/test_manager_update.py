@@ -24,9 +24,25 @@ from xray_vps_manager.commands import manager_update
 from xray_vps_manager.core import errors as core_errors
 from xray_vps_manager.core import locks as core_locks
 from xray_vps_manager.core import paths as core_paths
+from xray_vps_manager.routing import geoip_warning
+from xray_vps_manager.xray import geoip
 
 
 class ManagerUpdateTests(unittest.TestCase):
+    def test_client_marker_probe_uses_actual_package_including_old_directory(self):
+        marker = geoip.client_warning_tag("RU", "cascade-north")
+        config = {"routing": {"rules": [{"outboundTag": marker}]}}
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "xray_vps_manager.old"
+        shutil.copytree(Path(xray_vps_manager.__file__).parent, target, ignore=shutil.ignore_patterns("__pycache__"))
+
+        geoip_warning.require_compatible_markers(target, config)
+        (target / "xray" / "bypass.py").write_text(
+            "def warning_tags(config):\n    return sorted(item['tag'] for item in config['outbounds'])\n"
+        )
+        with self.assertRaisesRegex(core_errors.ConflictError, "GeoIP"):
+            geoip_warning.require_compatible_markers(target, config)
+
+
     def test_cold_manager_update_loads_its_config_validator_before_switch(self):
         code = (
             "import sys, inspect; sys.path.insert(0, sys.argv[1]); "
@@ -410,6 +426,52 @@ class ManagerUpdateUnitsRollbackTests(unittest.TestCase):
             archive.add(release, arcname="release")
         self.server.http.script({manager_update.release_archive_url(tag): data.getvalue()})
         return self.server.run_cli("manager-update", "--update", tag, *options)
+
+    def install_client_marker(self):
+        config = self.server.config()
+        marker = geoip.client_warning_tag("RU", "cascade-north")
+        for tag in ("geoip-warning-RU", marker):
+            config["outbounds"].append({"tag": tag, "protocol": "freedom"})
+            rule = {"type": "field", "outboundTag": tag, "ip": ["geoip:ru"]}
+            if tag == marker:
+                rule.update(user=["alice"], ruleTag="manager-" + marker)
+            config["routing"]["rules"].insert(2, rule)
+        config["routing"]["domainStrategy"] = "IPOnDemand"
+        self.server.paths.config.write_text(json.dumps(config))
+        return config
+
+    def test_ordinary_geoip_marker_allows_335_rollback(self):
+        backup = manager_update.create_backup("v3.3.6")
+        config = self.install_client_marker()
+        config["outbounds"].pop()
+        config["routing"]["rules"].pop(2)
+        self.server.paths.config.write_text(json.dumps(config))
+        result = self.server.run_cli("manager-update", "--rollback", backup.name, "--no-test")
+        self.assertEqual(result.exit_code, 0, result.stdout + result.stderr)
+        self.assertEqual(self.server.config(), config)
+
+    def test_incompatible_335_rollback_refuses_client_marker_before_copy(self):
+        backup = manager_update.create_backup("v3.3.6")
+        self.install_client_marker()
+        original = self.server.paths.config.read_bytes()
+        with mock.patch.object(manager_update, "restore_files_from") as restore:
+            result = self.server.run_cli("manager-update", "--rollback", backup.name, "--no-test")
+        self.assertEqual(result.exit_code, 1, result.stdout + result.stderr)
+        self.assertIn("GeoIP", result.stderr)
+        restore.assert_not_called()
+        self.assertEqual(self.server.paths.config.read_bytes(), original)
+        self.assertEqual(self.restarted_versions, [])
+
+    def test_incompatible_335_forced_install_refuses_client_marker_before_copy(self):
+        self.install_client_marker()
+        original = self.server.paths.config.read_bytes()
+        with mock.patch.object(manager_update, "install_release_source") as install:
+            result = self.run_update("v3.3.5", "--force", "--no-test")
+        self.assertEqual(result.exit_code, 1, result.stdout + result.stderr)
+        self.assertIn("GeoIP", result.stderr)
+        install.assert_not_called()
+        self.assertEqual(self.server.paths.config.read_bytes(), original)
+        self.assertEqual(self.restarted_versions, [])
 
     def test_failed_diagnostics_on_next_release_restore_the_original_package_and_bundle(self):
         def reject(command, **kwargs):

@@ -1,5 +1,6 @@
 """Синхронизация клиентских маршрутов и применение runtime override."""
 
+from contextlib import closing
 from typing import Any
 
 from xray_vps_manager.clients import credentials as client_credentials
@@ -7,7 +8,9 @@ from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.core.time import utc_stamp
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray import client_routes
+from xray_vps_manager.xray import bypass, client_routes
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import bypass as bypass_db
 
 
 def sync_routes_from_config(config: dict[str, Any], db: dict[str, Any]) -> bool:
@@ -118,12 +121,39 @@ def selected_route_label(db: dict[str, Any], entry: dict[str, Any] | None) -> st
     return label if client_routes.manual_route_tag(entry) else f"Авто ({label})"
 
 
+def has_ambiguous_geoip_route(config: dict) -> bool:
+    """Проверить уже действующие селекторы до перестройки клиентских маршрутов."""
+    if not client_routes.client_routes_allowed(config) or not bypass.warning_tags(config):
+        return False
+    index = bypass.RoutingTargetIndex(config)
+    for rule in bypass.effective_routing_field(config, "rules") or ():
+        if cascade_config.is_xray_catchall_rule(rule):
+            break
+        owner = client_routes.rule_balancer_tag(rule)
+        if client_routes.is_client_balancer_tag(owner) and len(index.balancer_candidates(owner)) > 1:
+            return True
+    return False
+
+
+def sync_client_warnings(config, *, connection=None):
+    """Пересчитать маркеры по итоговым селекторам и фактическим владельцам регионов."""
+    routes = {}
+    if bypass.client_warnings_need_bypass_routes(config):
+        if connection is not None:
+            routes = bypass_db.list_enabled_routes(connection)
+        else:
+            with database.report_errors(), closing(database.connect(read_only=True)) as conn:
+                routes = bypass_db.list_enabled_routes(conn)
+    return bypass.sync_client_warnings(config, enabled_routes=routes)
+
+
 def ensure_all_client_route_config(
     config: dict[str, Any], db: dict[str, Any], *, after_cascade_removal: bool = False, allow_unchanged: bool = False,
 ) -> bool:
     changed = sync_routes_from_config(config, db)
     if not client_routes.client_routes_allowed(config):
-        return client_routes.remove_all_client_route_config(config) or changed
+        changed = client_routes.remove_all_client_route_config(config) or changed
+        return sync_client_warnings(config) or changed
     targets = {
         client_routes.client_balancer_tag(name, entry): client_routes.selected_route_tag(entry)
         for name, entry in client_repository.db_clients(db).items()
@@ -140,7 +170,7 @@ def ensure_all_client_route_config(
                 ) or changed
             else:
                 changed = ensure_client_route_config(config, name, entry) or changed
-    return changed
+    return sync_client_warnings(config) or changed
 
 
 def resolve_route_tag(config, db, value):

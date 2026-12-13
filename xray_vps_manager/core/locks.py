@@ -173,3 +173,17 @@ def manager_update_lock(timeout: float = 0.0, *, purpose: str = "") -> Iterator[
     paths.MANAGER_UPDATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with hold_file_lock(paths.MANAGER_UPDATE_LOCK_PATH, timeout, purpose, MANAGER_UPDATE_LOCK_MESSAGE):
         yield
+
+
+def launched_by_manager_update() -> bool:
+    """Штатный обновлятор вызывает units sync в дочернем процессе под своей блокировкой."""
+    try:
+        with paths.MANAGER_UPDATE_LOCK_PATH.open("rb") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                holder = read_lock_holder(stream.fileno())
+                return holder.startswith(f"pid={os.getppid()} cmd=") and " --update " in holder
+    except FileNotFoundError:
+        pass
+    return False

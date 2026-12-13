@@ -1,31 +1,61 @@
 """Чистые правила блокировки BitTorrent в конфигурации Xray."""
 
 
-def ensure_blocked_outbound(config: dict) -> bool:
-    outbounds = config.setdefault("outbounds", [])
-    if not any(outbound.get("tag") == "blocked" for outbound in outbounds):
-        outbounds.append({"tag": "blocked", "protocol": "blackhole"})
-        return True
-    return False
+from enum import Enum, auto
+
+from xray_vps_manager.xray import bypass, cascade
+from xray_vps_manager.xray.config import (
+    effective_routing_field, is_api_rule, json_field, json_string_field, json_string_list, preserves_restricted_api,
+)
 
 
-def routing_rules(config: dict) -> list[dict]:
-    routing = config.setdefault("routing", {})
-    routing.setdefault("domainStrategy", "IPIfNonMatch")
-    return routing.setdefault("rules", [])
+class TorrentPolicy(Enum):
+    ALLOWED = auto()
+    MANAGED = auto()
+    CUSTOM = auto()
+    PARTIAL = auto()
 
 
-def rule_values(rule: dict, key: str) -> list:
-    value = rule.get(key, [])
-    return [value] if isinstance(value, str) else value if isinstance(value, list) else []
-
-
-def is_api_rule(rule: dict) -> bool:
-    return rule.get("outboundTag") == "api" or "api" in rule_values(rule, "inboundTag")
+def policy(config: dict) -> TorrentPolicy:
+    """Оценить запреты BitTorrent в порядке маршрутизации, не присваивая правила оператора."""
+    pending = {"tcp", "udp"}
+    blocked = set()
+    selective = False
+    exceptions = set()
+    api = json_string_field(config.get("api"), "tag", "api")
+    for rule in effective_routing_field(config, "rules") or ():
+        protocols = json_string_list(json_field(rule, "protocol"))
+        if protocols and "bittorrent" not in protocols:
+            continue
+        if json_string_list(json_field(rule, "inboundTag")) == (api,):
+            continue
+        networks, full = bypass.protocol_rule_networks(rule)
+        active = pending.intersection(networks)
+        if not active:
+            continue
+        if json_string_field(rule, "outboundTag") == cascade.BLOCKED_TAG:
+            # Обычные ограничения по адресу (например, geoip:private) сами
+            # по себе не являются настройкой доступа к BitTorrent.
+            if full:
+                blocked.update(active)
+                if blocked == {"tcp", "udp"} and not exceptions:
+                    return TorrentPolicy.MANAGED if is_bittorrent_rule(rule) else TorrentPolicy.CUSTOM
+            elif protocols:
+                selective = True
+        else:
+            exceptions.update(active)
+        if full:
+            pending.difference_update(active)
+            if not pending:
+                break
+    return TorrentPolicy.PARTIAL if blocked or selective else TorrentPolicy.ALLOWED
 
 
 def is_bittorrent_rule(rule: dict) -> bool:
-    return "bittorrent" in rule_values(rule, "protocol")
+    """Только глобальный запрет менеджера, без условий и меток оператора."""
+    return (set(rule) <= {"type", "protocol", "outboundTag"}
+            and rule.get("type", "field") == "field" and rule.get("outboundTag") == "blocked"
+            and rule.get("protocol") in ("bittorrent", ["bittorrent"]))
 
 
 def torrent_block_rule() -> dict:
@@ -33,25 +63,25 @@ def torrent_block_rule() -> dict:
 
 
 def torrent_block_enabled(config: dict) -> bool:
-    return any(rule.get("outboundTag") == "blocked" and is_bittorrent_rule(rule)
-               for rule in routing_rules(config))
-
-
-def insert_torrent_rule(rules: list[dict]) -> None:
-    index = 0
-    while index < len(rules) and is_api_rule(rules[index]):
-        index += 1
-    rules.insert(index, torrent_block_rule())
+    """Наличие именно того правила, которым управляет переключатель."""
+    return any(is_bittorrent_rule(rule) for rule in effective_routing_field(config, "rules") or ())
 
 
 def set_blocked(config: dict, blocked: bool) -> bool:
-    changed = ensure_blocked_outbound(config)
-    rules = routing_rules(config)
+    rules = cascade.routing_rules(config)
     updated = [rule for rule in rules if not is_bittorrent_rule(rule)]
     if blocked:
-        insert_torrent_rule(updated)
-    if updated != rules:
-        changed = True
-    if changed:
-        config["routing"]["rules"] = updated
-    return changed
+        api = json_string_field(config.get("api"), "tag", "api")
+        index = 0
+        while index < len(updated) and is_api_rule(updated[index], api):
+            index += 1
+        if not index and preserves_restricted_api(updated, api, config):
+            index = 1
+        updated.insert(index, torrent_block_rule())
+    outbounds = config.setdefault("outbounds", [])
+    size = len(outbounds)
+    cascade.ensure_blocked_outbound(config)
+    if updated == rules and len(outbounds) == size:
+        return False
+    rules[:] = updated
+    return True

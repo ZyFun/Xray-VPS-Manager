@@ -33,6 +33,16 @@ def json_string_field(value: object, name: str, default: str = "") -> str:
     return default
 
 
+def ordered_diagnostic_json(value):
+    if isinstance(value, list):
+        return [ordered_diagnostic_json(item) for item in value]
+    if isinstance(value, dict):
+        # Имена прикладных ключей буквальны. Порядок повторов типизированного поля значим.
+        keys = value if len({key.casefold() for key in value}) < len(value) else sorted(value)
+        return {key: ordered_diagnostic_json(value[key]) for key in keys}
+    return value
+
+
 def json_string_list(value: object) -> tuple[str, ...]:
     """Прочитать StringList. Пустая строка задаёт один пустой элемент."""
     if isinstance(value, str):
@@ -196,6 +206,18 @@ def is_api_rule(rule: object, tag: str) -> bool:
     return (
         json_string_list(json_field(rule, "inboundTag")) == (tag,)
         and is_xray_catchall_rule(rule, tag, inbound_tag=tag)
+    )
+
+
+def preserves_restricted_api(rules: list[dict], api_tag: str, previous: dict | None) -> bool:
+    # Существующий конфиг может намеренно ограничивать доступ к API условием.
+    # Сохраняем первое правило, только если полного правила не было и не появилось.
+    old = effective_routing_field(previous or {}, "rules") or ()
+    return bool(
+        old and rules and json.dumps(rules[0]) == json.dumps(old[0])
+        and json_string_field(rules[0], "outboundTag") == api_tag
+        and json_string_list(json_field(rules[0], "inboundTag")) == (api_tag,)
+        and not any(is_api_rule(rule, api_tag) for rule in (*rules, *old))
     )
 
 

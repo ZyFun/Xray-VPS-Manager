@@ -16,13 +16,16 @@ from uuid import UUID, uuid5
 
 from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray import cascade as cascade_config
-from xray_vps_manager.xray import client_routes, warp
+from xray_vps_manager.xray import client_routes, geoip, warp
+from xray_vps_manager.xray.geoip import (
+    WARNING_PREFIX as GEOIP_WARNING_OUTBOUND_PREFIX, client_warning_region, clone_outbound_with_tag,
+)
 from xray_vps_manager.xray.config import (
-    effective_routing_field, json_field, json_string_field, probe_balancers, routing_member, routing_rule_list,
+    effective_routing_field, json_field, json_string_field, ordered_diagnostic_json, probe_balancers,
+    routing_member, routing_rule_list,
 )
 
 BYPASS_TAG_PREFIX = "bypass-"
-GEOIP_WARNING_OUTBOUND_PREFIX = "geoip-warning-"
 GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV = "ACTIVITY_XRAY_GEOIP_PREVIOUS_DOMAIN_STRATEGY"
 _IP_NETWORKS = frozenset({"tcp", "udp"})
 _BLACKHOLE_PROTOCOLS = {"block", "blackhole"}
@@ -79,7 +82,7 @@ def region_from_geoip_warning_tag(tag: str | None) -> str:
     text = str(tag or "")
     if not is_geoip_warning_tag(text):
         return ""
-    return normalize_region_code(text[len(GEOIP_WARNING_OUTBOUND_PREFIX):])
+    return client_warning_region(text) or normalize_region_code(text[len(GEOIP_WARNING_OUTBOUND_PREFIX):])
 
 
 def routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -93,6 +96,15 @@ def outbound_by_tag(config: dict[str, Any], tag: str) -> dict[str, Any] | None:
         if outbound.get("tag") == tag:
             return outbound
     return None
+
+
+def client_warnings_need_bypass_routes(config: dict[str, Any]) -> bool:
+    """Для выбора маршрута учитываем также импортированные выходы без права их редактировать."""
+    return bool(
+        client_routes.client_routes_allowed(config) and client_routes.client_route_rule_count(config)
+        and warning_tags(config)
+        and any(is_bypass_tag(json_string_field(item, "tag")) for item in json_field(config, "outbounds") or ())
+    )
 
 
 def bypass_outbounds(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -230,7 +242,7 @@ class _RuleScope:
         return all(other.conditions.get(field) == value for field, value in self.conditions.items())
 
 
-def _rule_scope(rule: dict, *, within_ip: bool = False) -> _RuleScope:
+def _rule_scope(rule: dict, *, within_ip: bool = False, within_protocol: bool = False) -> _RuleScope:
     filters = cascade_config.routing_rule_filters(rule)
     known = {key.casefold() for key in filters} | {"type", "outboundtag", "balancertag", "ruletag", "webhook"}
     if filters.get("sourceIP") is not None:
@@ -238,6 +250,8 @@ def _rule_scope(rule: dict, *, within_ip: bool = False) -> _RuleScope:
     comparable = all(key.casefold() in known for key in rule)
     if within_ip:
         filters.pop("ip", None)
+    if within_protocol:
+        filters.pop("protocol", None)
     user_filter = filters.pop("user", None)
     users = frozenset()
     if not cascade_config.is_empty_rule_filter("user", user_filter):
@@ -246,7 +260,7 @@ def _rule_scope(rule: dict, *, within_ip: bool = False) -> _RuleScope:
         else:
             comparable = False
     ports = _ALL_PORTS
-    has_condition = within_ip
+    has_condition = within_ip or within_protocol
     if "port" in filters:
         filters.pop("port")
         ranges = cascade_config.rule_port_ranges(rule, "port")
@@ -285,6 +299,12 @@ def _rule_scope(rule: dict, *, within_ip: bool = False) -> _RuleScope:
     }):
         conditions = extra
     return _RuleScope(networks, ports, users, conditions)
+
+
+def protocol_rule_networks(rule: dict) -> tuple[frozenset[str], bool]:
+    """Сети правила и полнота охвата после совпадения протокола."""
+    scope = _rule_scope(rule, within_protocol=True)
+    return scope.networks, scope.unrestricted and not _remaining_ports(_ALL_PORTS, scope.ports)
 
 
 def _covers_all_traffic(rule: dict, *, within_ip: bool = False) -> bool:
@@ -636,14 +656,6 @@ def outbounds_equivalent(left: dict[str, Any] | None, right: dict[str, Any] | No
     return json.dumps(outbound_without_tag(left), sort_keys=True) == json.dumps(outbound_without_tag(right), sort_keys=True)
 
 
-def clone_outbound_with_tag(outbound: dict[str, Any], tag: str) -> dict[str, Any]:
-    result = copy.deepcopy({
-        key: value for key, value in outbound.items() if key == "tag" or key.casefold() != "tag"
-    })
-    result["tag"] = tag
-    return result
-
-
 def ensure_geoip_warning_outbound(config: dict[str, Any], region_code: str, source_outbound: dict[str, Any]) -> None:
     tag = geoip_warning_tag(region_code)
     outbounds = json_field(config, "outbounds")
@@ -702,7 +714,28 @@ def warning_tags(config: dict[str, Any]) -> list[str]:
         tag for rule in effective_routing_field(config, "rules") or ()
         if is_geoip_warning_tag(tag := json_string_field(rule, "outboundTag"))
     )
-    return sorted(tags)
+    return sorted(tag for tag in tags if not client_warning_region(tag))
+
+
+def sync_client_warnings(config: dict, *, enabled_routes=None) -> bool:
+    ordinary = {}
+    has_clients = client_routes.client_routes_allowed(config) and client_routes.client_route_rule_count(config)
+    for tag in warning_tags(config) if has_clients else ():
+        region = region_from_geoip_warning_tag(tag)
+        if enabled_route_for_region(enabled_routes, region):
+            continue
+        warning = diagnostic_outbound_by_tag(config, tag)
+        if enabled_routes is None and matching_bypass_outbound_for_warning(config, warning):
+            continue
+        if warning:
+            for index, rule in enumerate(effective_routing_field(config, "rules") or ()):
+                if is_geoip_warning_rule_for_region(rule, region):
+                    # Общее правило GeoIP может сработать раньше управляемого
+                    # catch-all, например при port="0-65535". Берём тот же источник.
+                    source = ordinary_warning_outbound(config, region, reuse_marker=False)
+                    ordinary[index] = (region, json_string_field(source, "tag"))
+                    break
+    return geoip.sync_client_markers(config, ordinary, RoutingTargetIndex(config).balancer_candidates)
 
 
 def _references_any_outbound(config: dict, outbound: dict, targets: set[str]) -> bool:
@@ -1028,7 +1061,7 @@ def sync_geoip_warning_outbounds(
             else:
                 outbounds[outbounds.index(existing)] = replacement
             changed = True
-    return changed
+    return sync_client_warnings(config, enabled_routes=enabled_routes) or changed
 
 
 def apply_bypass_route(
@@ -1099,6 +1132,7 @@ def disable_bypass_route(
         if remove_outbound:
             _remove_unused_bypass_outbound(config, tag)
         return
+    had_geoip_rules = has_geoip_dependent_rules(config)
     keep_warning = (env_values or {}).get("ACTIVITY_XRAY_GEOIP_WARNING_CODE", "").strip().upper() == region
     if not keep_warning:
         remove_geoip_warning_route(config, region)
@@ -1111,13 +1145,13 @@ def disable_bypass_route(
         ensure_geoip_warning_rule(config, region)
         ensure_geoip_domain_strategy(config, env_values)
     else:
-        restore_geoip_domain_strategy_if_unused(config, env_values)
+        restore_geoip_domain_strategy_if_unused(config, env_values, had_geoip_rules=had_geoip_rules)
 
 
 def has_geoip_dependent_rules(config: dict[str, Any]) -> bool:
-    for rule in routing_rules(config):
+    for rule in effective_routing_field(config, "rules") or ():
         tag = json_string_field(rule, "outboundTag")
-        if is_geoip_warning_tag(tag):
+        if is_geoip_warning_tag(tag) and not client_warning_region(tag):
             return True
         if is_bypass_tag(tag) and any(value.startswith("geoip:") for value in rule_values(rule, "ip")):
             return True
@@ -1133,13 +1167,19 @@ def _remove_unused_bypass_outbound(config: dict, tag: str) -> None:
 def ensure_geoip_domain_strategy(config: dict[str, Any], env_values: dict[str, str] | None = None) -> None:
     routing, key = routing_member(config, "domainStrategy")
     previous = str(routing.get(key) or "AsIs")
-    if env_values is not None and not env_values.get(GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV) and previous != "IPOnDemand":
+    # В старой установке с действующими правилами и без сохранённого
+    # значения IPOnDemand уже мог выставить менеджер.
+    if (env_values is not None and not env_values.get(GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV)
+            and (previous != "IPOnDemand" or not has_geoip_dependent_rules(config))):
         env_values[GEOIP_PREVIOUS_DOMAIN_STRATEGY_ENV] = previous
     routing[key] = "IPOnDemand"
 
 
-def restore_geoip_domain_strategy_if_unused(config: dict[str, Any], env_values: dict[str, str] | None = None) -> bool:
-    if has_geoip_dependent_rules(config):
+def restore_geoip_domain_strategy_if_unused(
+    config: dict[str, Any], env_values: dict[str, str] | None = None, *, had_geoip_rules: bool,
+) -> bool:
+    """Восстанавливать стратегию только при снятии последнего правила GeoIP."""
+    if not had_geoip_rules or has_geoip_dependent_rules(config):
         return False
     routing, key = routing_member(config, "domainStrategy")
     previous = ""
@@ -1174,7 +1214,7 @@ def bypass_event_risk(
     config: dict[str, Any], outbound_tag: str,
     *, enabled_routes: Iterable[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    if not is_geoip_warning_tag(outbound_tag):
+    if not is_geoip_warning_tag(outbound_tag) or client_warning_region(outbound_tag):
         return ""
     region = region_from_geoip_warning_tag(outbound_tag)
     if configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
@@ -1340,16 +1380,6 @@ def _diagnostic_vless_peer(settings: object) -> tuple[dict, bool]:
     return facts, "address" in facts and "port" in facts
 
 
-def _ordered_diagnostic_json(value):
-    if isinstance(value, list):
-        return [_ordered_diagnostic_json(item) for item in value]
-    if isinstance(value, dict):
-        # Имена прикладных ключей буквальны. Порядок повторов типизированного поля значим.
-        keys = value if len({key.casefold() for key in value}) < len(value) else sorted(value)
-        return {key: _ordered_diagnostic_json(value[key]) for key in keys}
-    return value
-
-
 def _diagnostic_outbound(outbound: dict) -> tuple[str, dict, str | None]:
     protocol = json_string_field(outbound, "protocol").lower()
     settings = json_field(outbound, "settings")
@@ -1372,7 +1402,7 @@ def _diagnostic_outbound(outbound: dict) -> tuple[str, dict, str | None]:
             if name in fields:
                 return protocol, facts, None
             fields[name] = value
-    return protocol, facts, json.dumps([complete, _ordered_diagnostic_json(fields)])
+    return protocol, facts, json.dumps([complete, ordered_diagnostic_json(fields)])
 
 
 def _compare_diagnostic_outbounds(left: dict | None, right: dict | None, *, retagged_copy: bool = False) -> bool | None:

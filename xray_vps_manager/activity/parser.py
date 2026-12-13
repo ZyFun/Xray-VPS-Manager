@@ -11,10 +11,10 @@ from xray_vps_manager.activity.constants import (
     ROUTE_RE,
     SMTP_PORTS,
     TARGET_RE,
-    XRAY_GEOIP_OUTBOUND_PREFIX,
 )
 from xray_vps_manager.activity.time import access_time_to_iso
 from xray_vps_manager.clients import credentials as client_credentials
+from xray_vps_manager.xray.geoip import event_region
 
 _GEOIP_CODES_CACHE: list[str] | None = None
 
@@ -164,10 +164,8 @@ def event_risks(event: dict) -> list[str]:
         risks.append("blocked")
     if "bittorrent" in target or "torrent" in outbound:
         risks.append("torrent")
-    if outbound.startswith(XRAY_GEOIP_OUTBOUND_PREFIX):
-        code = outbound[len(XRAY_GEOIP_OUTBOUND_PREFIX):].upper()
-        if code:
-            risks.append(f"xray-geoip:{code}")
+    if code := event_region(outbound):
+        risks.append(f"xray-geoip:{code}")
     return risks
 
 

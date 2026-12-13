@@ -666,6 +666,51 @@ class BlocklistRollbackTests(TestCase):
             self.assertEqual(activity.active_block_items(), [])
             self.assertNotIn(DOMAIN, box.config()["routing"]["rules"])
 
+    def test_first_change_applies_only_the_final_rules_and_keeps_the_legacy_proof(self):
+        for version in ("3.3.3", "3.3.4"):
+            with self.subTest(version=version), Sandbox() as box, runtime(box):
+                item = activity.add_block("blocked.example")
+                config = box.config()
+                config["routing"]["rules"].append(DOMAIN)
+                original = json.dumps(config).encode()
+                box.paths.config.write_bytes(original)
+                certify(box, version)
+                with mock.patch.object(current_rules, "apply_xray_config", wraps=current_rules.apply_xray_config) as apply:
+                    _, backup = current_rules.delete_block(item["id"])
+                    self.assertEqual(backup.read_bytes(), original)
+                    self.assertNotIn(DOMAIN, apply.call_args.args[0]["routing"]["rules"])
+                    self.assertEqual(current_owned(box), [])
+                    apply.assert_called_once()
+                    box.assert_restarted(1)
+                    again, _ = current_rules.add_block("blocked.example")
+                    current_rules.delete_block(again["id"])
+                    self.assertIsNone(current_rules.reconcile_xray_config())
+                    self.assertEqual(apply.call_count, 3)
+                    box.assert_restarted(3)
+
+    def test_interrupted_first_delete_can_be_completed_from_verified_source(self):
+        for version in ("3.3.3", "3.3.4"):
+            with self.subTest(version=version), Sandbox() as box, runtime(box):
+                item = activity.add_block("blocked.example")
+                config = box.config()
+                config["routing"]["rules"].append(DOMAIN)
+                box.paths.config.write_text(json.dumps(config))
+                certify(box, version)
+                reconcile = current_rules.reconcile_xray_config
+
+                def stop_after_commit(**kwargs):
+                    return reconcile(**kwargs) if kwargs.get("prepare_only") else None
+
+                with mock.patch.object(current_rules, "reconcile_xray_config", side_effect=stop_after_commit):
+                    current_rules.delete_block(item["id"])
+                self.assertEqual(current_owned(box), [DOMAIN])
+                self.assertEqual(activity.active_block_items(), [])
+                box.assert_restarted(0)
+                reconcile(periodic=True)
+                self.assertNotIn(DOMAIN, box.config()["routing"]["rules"])
+                self.assertEqual(current_owned(box), [])
+                box.assert_restarted(1)
+
     def test_operator_write_after_block_precheck_keeps_his_config_and_compensates_database(self):
         with Sandbox() as box, runtime(box):
             original_add = activity.add_block

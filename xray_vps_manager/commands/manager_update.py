@@ -27,13 +27,15 @@ from xray_vps_manager.core import interpreter as manager_interpreter
 from xray_vps_manager.core import transition_window
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.core.fs import recover_directory_swap, replace_directory, tree_digest
-from xray_vps_manager.core.locks import manager_update_lock
+from xray_vps_manager.core.locks import manager_lock, manager_update_lock
 from xray_vps_manager.core.paths import SERVER_ENV_PATH, paths
 from xray_vps_manager.core.terminal import green, print_table, red, yellow
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.routing.blocklist_rollback import (
     compatible_rollback, complete_downgrade, pending_return, recover_interrupted_writer, require_reinstall_without_handoff,
 )
 from xray_vps_manager.system import manager_update as system_manager_update
+from xray_vps_manager.xray.config import load_config
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
 
@@ -713,6 +715,7 @@ def restore_backup(backup: Path, *, protected_handoff=None, attempted_version=No
                     raise ManagerUpdateError("Не подтверждено установленное поколение пакета.")
                 open_downgrade_window(retry_stack, retry_version, run_xray_test)
             recover_interrupted_writer(interrupted_target, partial(restore_files_from, stage), backup_id=backup_id,
+                                       package=stage / "package" / "xray_vps_manager",
                                        live_version=live_version, protected_handoff=protected_handoff,
                                        previous_writer=previous_writer, attempted_version=attempted_version,
                                        retry_version=retry_version)
@@ -774,11 +777,14 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
                 or package_version(SOURCE_DIR / "xray_vps_manager") != version):
             raise ManagerUpdateError("После прерванной замены не подтверждён единый комплект пакета и бандла. "
                                      "Выполните --rollback с именем исходной резервной копии из проверенного бандла.")
+        recovery.enter_context(manager_lock(purpose="проверка маршрутов прерванной установки"))
+        geoip_warning.require_compatible_markers(old, load_config(paths().config))
         if version == "3.3.5":
             require_reinstall_without_handoff()
 
     try:
-        recover_directory_swap(MANAGER_PACKAGE_DIR, validate_old=check_previous)
+        with ExitStack() as recovery:
+            recover_directory_swap(MANAGER_PACKAGE_DIR, validate_old=check_previous)
     except OSError as error:
         raise ManagerUpdateError(f"Не удалось завершить прерванную замену пакета: {error}. Повторите команду.") from error
     if not force and current_tuple and target_tuple and target_tuple <= current_tuple:

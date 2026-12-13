@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from xray_vps_manager.core.paths import paths
-from xray_vps_manager.core.errors import ValidationError
+from xray_vps_manager.core.errors import ConflictError, ValidationError
 
 UPDATE_LOCK_TIMEOUT = 60.0
 
@@ -129,12 +129,16 @@ def read_env(
     сохраняет отдельный прежний RuntimeError для отсутствующего файла.
     """
     path = paths().server_env if path is None else path
-    values: dict[str, str] = {}
     if not path.exists():
         if require_exists:
             raise RuntimeError(f"not found: {path}")
-        return values
-    for line in path.read_text().splitlines():
+        return {}
+    return _parse_env(path.read_text(), strict=strict)
+
+
+def _parse_env(text: str, *, strict: bool = False) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -181,15 +185,23 @@ def write_env(
     values: Mapping[str, str],
     path: Path | None = None,
     ordered_keys: list[str] | None = None,
+    *,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     path = paths().server_env if path is None else path
     text = env_text(values, ordered_keys)
 
     tmp = path.with_suffix(".env.tmp")
-    tmp.write_text(text)
-    chown_server_env(tmp)
-    os.chmod(tmp, 0o640)
-    tmp.replace(path)
+    try:
+        tmp.write_text(text)
+        chown_server_env(tmp)
+        os.chmod(tmp, 0o640)
+        if before_replace is not None:
+            before_replace()
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def env_value(key: str, default: str = "", path: Path | None = None) -> str:
@@ -197,26 +209,35 @@ def env_value(key: str, default: str = "", path: Path | None = None) -> str:
     return read_env(path).get(_env_key(key)) or os.environ.get(key, default)
 
 
-def env_bytes() -> bytes | None:
+def env_bytes(path: Path | None = None) -> bytes | None:
     """Исходные байты для компенсации сценария под manager.lock."""
     try:
-        return paths().server_env.read_bytes()
+        return (paths().server_env if path is None else path).read_bytes()
     except FileNotFoundError:
         return None
 
 
-def restore_env(data: bytes | None) -> None:
+def _require_snapshot(current: bytes | None, expected: bytes | None) -> None:
+    if current != expected:
+        raise ConflictError("Файл server.env изменился перед записью. Повторите операцию.")
+
+
+def restore_env(data: bytes | None, *, before_replace: Callable[[], None] | None = None) -> None:
     """Атомарно вернуть server.env после поздней ошибки сценария."""
     from xray_vps_manager.core.fs import replace_file
 
     path = paths().server_env
     if data is None:
+        if before_replace is not None:
+            before_replace()
         path.unlink(missing_ok=True)
         return
 
     def prepare(candidate):
         chown_server_env(candidate)
         candidate.chmod(0o640)
+        if before_replace is not None:
+            before_replace()
 
     replace_file(path, data, prepare=prepare)
 
@@ -229,6 +250,7 @@ def update_env(
     path: Path | None = None,
     timeout: float = UPDATE_LOCK_TIMEOUT,
     ordered_keys: list[str] | None = None,
+    before_replace: Callable[[bytes | None, dict[str, str]], None] | None = None,
 ) -> dict[str, str]:
     """Точечная запись под manager_lock: defaults → remove → changes.
 
@@ -243,11 +265,62 @@ def update_env(
     changes = _normalized_values(changes)
     defaults = _normalized_values(defaults or {})
     with manager_lock(timeout, purpose="server.env"):
-        values = read_env(path)
+        original = env_bytes(path)
+        values = _parse_env((original or b"").decode())
         for key, value in (defaults or {}).items():
             values.setdefault(key, value)
         for key in remove:
             values.pop(_env_key(key), None)
         values.update(changes)
-        write_env(values, path=path, ordered_keys=ordered_keys)
+
+        def verify():
+            _require_snapshot(env_bytes(path), original)
+            if before_replace is not None:
+                before_replace(original, values)
+
+        write_env(values, path=path, ordered_keys=ordered_keys, before_replace=verify)
     return values
+
+
+def apply_env_delta(
+    before: Mapping[str, str], after: Mapping[str, str], *, defaults: Mapping[str, str] | None = None,
+) -> None:
+    """Применить только дельту сценария под manager.lock с компенсацией позднего отказа."""
+    from xray_vps_manager.core.compensation import compensate
+    from xray_vps_manager.core.locks import manager_lock
+
+    changes = {key: value for key, value in after.items() if before.get(key) != value}
+    remove = before.keys() - after.keys()
+    with manager_lock(purpose="server.env"):
+        prepared = None
+
+        def remember(original, desired):
+            nonlocal prepared
+            prepared = original, desired
+
+        def rollback():
+            # До проверки снимка установка не начиналась. Даже совпадающее
+            # со значением сценария поле мог записать внешний редактор.
+            if prepared is None:
+                return
+            original, desired = prepared
+            current = env_bytes()
+            if current == original:
+                return
+            if current == env_text(desired).encode():
+                restore_env(original, before_replace=lambda: _require_snapshot(env_bytes(), current))
+                return
+            previous = _parse_env((original or b"").decode())
+            actual = _parse_env((current or b"").decode())
+            owned = {key for key in desired.keys() | previous.keys()
+                     if previous.get(key) != desired.get(key) and actual.get(key) == desired.get(key)}
+            if owned:
+                update_env(
+                    {key: previous[key] for key in owned if key in previous}, remove=owned - previous.keys(),
+                    before_replace=lambda snapshot, _: _require_snapshot(snapshot, current),
+                )
+
+        try:
+            update_env(changes, defaults=defaults, remove=remove, before_replace=remember)
+        except BaseException as error:
+            compensate(error, [("server.env", rollback)])

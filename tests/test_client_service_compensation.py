@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from tests.support.sandbox import Sandbox
 from tests.test_apply_characterization import running_xray
 from tests.test_client_characterization import ALICE_KEY, TABLES, add_reality, script_processes, write_config
+from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_traffic_sync_history import statsquery_output
 from tests.test_client_manager_lock import XRAY_STOP_TIMEOUT_QUERY, lock_is_free
 from xray_vps_manager.clients import connections_service, credentials, repository, service
@@ -27,6 +28,7 @@ from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import client_policy_recovery, client_traffic_handoff
 from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
+from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.telegram import settings as telegram_settings
 from xray_vps_manager.telegram import subscriptions
 from xray_vps_manager.traffic import limits as traffic_limits, sync as traffic_sync
@@ -456,6 +458,81 @@ class ClientServiceCompensationTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.stderr)
         self.assertEqual(self.query("SELECT enabled,disabled_reason FROM clients"), [(0, "expired")])
         self.assertFalse(activity.active_block_items())
+
+    def assert_geoip_conflict_allows_revocation(self, command, *, manual=False):
+        for tag, link in (("de", CASCADE_LINK), ("west", VLESS_LINK)):
+            added = self.box.run_cli("cascade", "add", tag, stdin=link + "\n")
+            self.assertEqual(added.exit_code, 0, added.stderr)
+        if manual:
+            self.cli("route", "alice", "de")
+            selected = self.box.run_cli("cascade", "use", "west")
+            self.assertEqual(selected.exit_code, 0, selected.stderr)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        self.assertEqual(sum(o["tag"].startswith("geoip-warning-RU@") for o in config["outbounds"]), 2)
+        west = next(o for o in config["outbounds"] if o["tag"] == "cascade-west")
+        config["outbounds"].append({**west, "tag": "cascade-de2"})
+        write_config(self.box, config)
+        if command != "disable":
+            self.seed_active_traffic()
+            self.prepare_policy(command)
+        original = self.box.paths.config.read_bytes()
+        for args in (("route", "alice", "de"), ("sync-routes",)):
+            refused = self.box.run_cli("client", *args)
+            self.assertEqual(refused.exit_code, 1)
+            self.assertIn("cascade-de2", refused.stderr)
+            self.assertEqual(self.box.paths.config.read_bytes(), original)
+        offset = len(self.processes.calls)
+        self.cli(command, *(["alice"] if command == "disable" else []))
+        self.assertEqual(self.query("SELECT enabled FROM clients WHERE name='alice'"), [(0,)])
+        self.assertEqual(self.query("SELECT enabled FROM client_credentials WHERE client_name='alice'"), [(0,)])
+        applied = self.box.config()
+        self.assertEqual(applied["routing"], config["routing"])
+        self.assertEqual(applied["outbounds"], config["outbounds"])
+        inbound = next(i for i in applied["inbounds"] if i["tag"] == "vless-reality")
+        self.assertEqual(inbound["settings"]["clients"], [])
+        calls = self.processes.calls[offset:]
+        self.assertEqual(calls.count(self.candidate_test), 1)
+        self.assertEqual(calls.count(("systemctl", "restart", "xray")), 1)
+
+    def test_remove_does_not_rebuild_another_ambiguous_geoip_route(self):
+        self.processes.script({
+            ("/usr/local/bin/xray", "uuid"): self.processes.ok(SECONDARY_CREDENTIAL + "\n"),
+        })
+        self.cli("add", "bob", "0")
+        for tag, link in (("de", CASCADE_LINK), ("west", VLESS_LINK)):
+            added = self.box.run_cli("cascade", "add", tag, stdin=link + "\n")
+            self.assertEqual(added.exit_code, 0, added.stderr)
+        for name in ("alice", "bob"):
+            self.cli("route", name, "de")
+        self.assertEqual(self.box.run_cli("cascade", "use", "west").exit_code, 0)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        west = next(o for o in config["outbounds"] if o["tag"] == "cascade-west")
+        config["outbounds"].append({**west, "tag": "cascade-de2"})
+        write_config(self.box, config)
+        original = config["routing"]
+        bob = next(rule for rule in original["rules"] if rule.get("balancerTag")
+                   and any(user.startswith("bob") for user in rule.get("user", [])))
+        owner = next(b for b in original["balancers"] if b["tag"] == bob["balancerTag"])
+        self.cli("remove", "alice")
+        self.assertEqual(self.query("SELECT name,enabled FROM clients"), [("bob", 1)])
+        self.assertEqual(self.query("SELECT client_name FROM client_credentials"), [("bob",)])
+        routing = self.box.config()["routing"]
+        self.assertIn(bob, routing["rules"])
+        self.assertIn(owner, routing["balancers"])
+        self.assertFalse(any(user.startswith("alice") for rule in routing["rules"] for user in rule.get("user", [])))
+        self.assertTrue(any(rule.get("ip") == ["geoip:ru"] and any(user.startswith("bob") for user in rule.get("user", []))
+                            for rule in routing["rules"]))
+
+    def test_disable_keeps_ambiguous_pinned_geoip_route(self):
+        self.assert_geoip_conflict_allows_revocation("disable", manual=True)
+
+    def test_expiry_keeps_ambiguous_geoip_route(self):
+        self.assert_geoip_conflict_allows_revocation("expire-due")
+
+    def test_limit_keeps_ambiguous_geoip_route(self):
+        self.assert_geoip_conflict_allows_revocation("enforce-limits")
 
     def test_policy_execstop_persists_traffic_after_client_commit(self):
         email = self.seed_active_traffic()

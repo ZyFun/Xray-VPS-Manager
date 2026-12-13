@@ -124,7 +124,7 @@ def _restore_route_records(before, desired, deletions):
     repository.save_db(undo, deletions=repository.Deletions(routes=tuple(removed_new_routes)))
 
 
-def _apply_route_with_history(config, db, history, tags, deletions):
+def _apply_route_with_history(config, db, history, tags, deletions, original):
     cancellation = (
         process.cancellation_signals(signals=(signal.SIGTERM, signal.SIGHUP))
         if threading.current_thread() is threading.main_thread() else nullcontext()
@@ -147,7 +147,8 @@ def _apply_route_with_history(config, db, history, tags, deletions):
 
         try:
             try:
-                applied = apply_config(config, on_applied=remember_apply, before_install=history.prepare, durable=True)
+                applied = apply_config(config, on_applied=remember_apply, before_install=history.prepare,
+                                       durable=True, expected_original=original)
             except ApplyConfigError as error:
                 # Ошибку при применении конфигурации компенсирует сам apply_config.
                 applied = None
@@ -174,17 +175,17 @@ def _apply_route_with_history(config, db, history, tags, deletions):
             compensate(error, actions)
 
 
-def apply_route_config(config, db=None, *, deletions=None, apply=None, history=None):
+def apply_route_config(config, db=None, *, deletions=None, apply=None, history=None, original=None):
     """Временный порядок config → БД по решению VIREI-125 от 08.11.2026."""
     with manager_lock(purpose="apply route"):
         ensure_api_rule_first(config)
         if history is not None:
             tags = cascade_config.applied_cascade_history(config, history.recent)
             if history.original is not None or tags != history.recent:
-                return _apply_route_with_history(config, db, history, tags, deletions)
+                return _apply_route_with_history(config, db, history, tags, deletions, original)
         previous = deepcopy(db.original) if db is not None else None
         desired = deepcopy(dict(db)) if db is not None else None
-        applied = (apply_config if apply is None else apply)(config)
+        applied = apply_config(config, expected_original=original) if apply is None else apply(config)
         try:
             if db is not None:
                 repository.save_db(db, deletions=deletions)
@@ -323,7 +324,7 @@ def add(name: str, country: str, uri: str, *, warn: Report) -> CascadeAdded:
     except ValueError as error:
         raise ValidationError(str(error)) from None
     with manager_lock(purpose="add"):
-        config = load_config()
+        original, config = xray_config.read_config_snapshot(paths().config)
         db = load_route_db()
         history = load_cascade_history(config)
         if db is not None:
@@ -332,7 +333,7 @@ def add(name: str, country: str, uri: str, *, warn: Report) -> CascadeAdded:
         if db is not None:
             client_route_service.upsert_route_country(db, tag, country, label=name)
             client_route_service.ensure_all_client_route_config(config, db)
-        applied = apply_route_config(config, db, history=history)
+        applied = apply_route_config(config, db, history=history, original=original)
     return CascadeAdded(
         backup=applied.backup,
         route=current_route_label(config),
@@ -343,7 +344,7 @@ def add(name: str, country: str, uri: str, *, warn: Report) -> CascadeAdded:
 
 def use(tag: str, *, warn: Report) -> CascadeChange:
     with manager_lock(purpose="use"):
-        config = load_config()
+        original, config = xray_config.read_config_snapshot(paths().config)
         db = load_route_db()
         history = load_cascade_history(config)
         if db is not None:
@@ -354,7 +355,7 @@ def use(tag: str, *, warn: Report) -> CascadeChange:
             raise ValidationError(str(error)) from None
         if db is not None:
             client_route_service.ensure_all_client_route_config(config, db)
-        applied = apply_route_config(config, db, history=history)
+        applied = apply_route_config(config, db, history=history, original=original)
     return CascadeChange(applied.backup, current_route_label(config))
 
 
@@ -378,7 +379,7 @@ def set_country(name: str, value: str) -> tuple[str, str]:
 
 def remove(tag: str, *, warn: Report) -> CascadeChange:
     with manager_lock(purpose="remove"):
-        config = load_config()
+        original, config = xray_config.read_config_snapshot(paths().config)
         before = deepcopy(config)
         db = load_route_db()
         history = load_cascade_history(config)
@@ -390,16 +391,16 @@ def remove(tag: str, *, warn: Report) -> CascadeChange:
             client_route_service.sync_route_metadata_from_config(before, db)
             repository.db_cascade_routes(db).pop(tag, None)
             client_route_service.ensure_all_client_route_config(config, db, after_cascade_removal=True)
-        applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)), history=history)
+        applied = apply_route_config(config, db, deletions=repository.Deletions(routes=(tag,)), history=history, original=original)
     return CascadeChange(applied.backup, current_route_label(config))
 
 
 def disable(*, warn: Report) -> CascadeChange:
     with manager_lock(purpose="disable"):
-        config = load_config()
+        original, config = xray_config.read_config_snapshot(paths().config)
         history = load_cascade_history(config) if cascade_config.effective_cascade_tag(config) else None
         disable_cascade(config, warn=warn)
-        applied = apply_route_config(config, history=history)
+        applied = apply_route_config(config, history=history, original=original)
     return CascadeChange(applied.backup, current_route_label(config))
 
 

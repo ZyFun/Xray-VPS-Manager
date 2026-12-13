@@ -14,7 +14,7 @@ from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity_blocklist as repository
-from xray_vps_manager.routing import blocklist_history
+from xray_vps_manager.routing import blocklist_history, geoip_warning
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.apply import apply_config, restore_config_backup, test_config_file
 from xray_vps_manager.xray.config import config_bytes, parse_config, read_config_snapshot
@@ -88,6 +88,7 @@ def _restore_owned(original, config, owned, record, known, active):
 
 def _prepare(package, version="3.3.3", *, before_restart=None, backup_id=None):
     original, config = read_config_snapshot(paths().config)
+    geoip_warning.require_compatible_markers(package, config)
     known, active, prior = _entries(original)
     owned = []
     previous = blocklist_history.owned_for_rollback(prior, original, config, known, active, version)
@@ -158,13 +159,15 @@ def complete_downgrade(handoff):
         blocklist_history.complete_downgrade(handoff[1])
 
 
-def recover_interrupted_writer(interrupted_target, restore_files, *, backup_id, live_version=None, protected_handoff=None,
+def recover_interrupted_writer(interrupted_target, restore_files, *, backup_id, package=None, live_version=None,
+                               protected_handoff=None,
                                previous_writer=False, attempted_version=None, retry_version=None):
     """Проверить итоговый маршрут до копирования и удерживать блокировку до его применения."""
     with manager_lock(purpose="восстановление подтверждённых правил 3.3.5"):
         if not paths().manager_db.is_file():
             raise ConflictError("Для проверки правил перед восстановлением нужна исходная manager.db.")
         original, config = read_config_snapshot(paths().config)
+        geoip_warning.require_compatible_markers(package, config)
         known, active, prior = _entries(original, allow_return=True)
         data = json.loads(prior[0][0]) if prior[0] else {}
         attempt = data.get("return335")
@@ -249,6 +252,12 @@ def compatible_rollback(package, installed, version, *, before_restart=None, cap
                         unbound = blocklist_history.remove_backup_binding(bound)
                         _undo((applied, owned, previous, unbound))
                     raise ConflictError("Конфигурация изменилась до установки прежнего пакета.")
+        elif paths().config.exists():
+            switch.enter_context(manager_lock(purpose="проверка маршрутов перед заменой менеджера"))
+            original, config = read_config_snapshot(paths().config)
+            geoip_warning.require_compatible_markers(package, config)
+            if paths().config.read_bytes() != original:
+                raise ConflictError("Конфигурация изменилась перед заменой менеджера.")
         try:
             yield switch.close
         except BaseException as error:
