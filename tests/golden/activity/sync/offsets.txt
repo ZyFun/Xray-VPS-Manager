@@ -1,0 +1,14 @@
+[
+  [
+    "activity-access-log",
+    "<ROOT>/var/log/xray/access.log",
+    881,
+    "2026-10-06T12:00:00Z"
+  ],
+  [
+    "xray-error-log",
+    "<ROOT>/var/log/xray/error.log",
+    67,
+    "2026-10-06T12:00:00Z"
+  ]
+]

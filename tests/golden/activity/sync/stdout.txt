@@ -1,0 +1,2 @@
+Xray error log sync saved: 1 events, 0 skipped.
+Activity sync saved: 5 parsed, 5 detailed, 5 counter updates, 4 alerts, 0 skipped, 0 detailed pruned, 0 alerts pruned, 0 errors pruned.
