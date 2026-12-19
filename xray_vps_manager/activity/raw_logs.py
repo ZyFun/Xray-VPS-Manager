@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import os
 import re
 import shutil
 import subprocess
@@ -34,6 +35,18 @@ XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
 )
 RAW_LOG_TIME_RE = re.compile(r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def read_access_tail(path: Path, state: dict) -> tuple[int, int, bytes]:
+    """Вернуть inode, начальное смещение и завершённые строки того же открытого файла."""
+    with path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        offset = int(state.get("offset") or 0)
+        if state.get("inode") != stat.st_ino or not 0 <= offset <= stat.st_size:
+            offset = 0
+        handle.seek(offset)
+        data = handle.read()
+    return stat.st_ino, offset, data[:data.rfind(b"\n") + 1]
 
 
 def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[str]:
@@ -154,7 +167,7 @@ def parse_xray_error_line(line: str) -> dict | None:
     }
 
 
-def sync_error_log(log: Callable[[str], None] | None = None) -> int:
+def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None) -> int:
     emit = log or (lambda _message: None)
     if not ERROR_LOG_PATH.exists():
         emit(f"Xray error log not found: {ERROR_LOG_PATH}")
@@ -170,7 +183,8 @@ def sync_error_log(log: Callable[[str], None] | None = None) -> int:
         return 1
 
     try:
-        with database.session(database.database_path()) as connection:
+        session = nullcontext(connection) if connection is not None else database.session(database.database_path())
+        with session as connection:
             state = _load_error_offset(connection)
             previous_inode = state.get("inode")
             previous_offset = int(state.get("offset") or 0)

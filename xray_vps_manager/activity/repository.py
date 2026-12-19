@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
@@ -108,9 +109,11 @@ def detail_capture_status_for_read(
     *,
     legacy_enabled: bool | None = None,
     db_path: str | Path | None = None,
+    connection=None,
 ) -> dict:
     try:
-        with database.session(database.database_path(db_path)) as connection:
+        session = nullcontext(connection) if connection is not None else database.session(database.database_path(db_path))
+        with session as connection:
             return sqlite_activity.detail_capture_status(connection, legacy_enabled=legacy_enabled)
     except SQLiteReadUnavailable:
         raise
@@ -165,13 +168,14 @@ def prune_activity(
     force: bool = False,
     *,
     db_path: str | Path | None = None,
+    connection=None,
 ) -> int:
     last_prune = parse_time(db.get("lastPrune", ""))
     if not force and last_prune and now - last_prune < timedelta(hours=20):
         return 0
     cutoff_date = today - timedelta(days=retention_days - 1)
     cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-    removed = prune_sqlite_activity_for_write(cutoff_dt, db_path=db_path, strict=True)
+    removed = prune_sqlite_activity_for_write(cutoff_dt, db_path=db_path, strict=True, connection=connection)
     db["lastPrune"] = utc_stamp()
     return removed
 
@@ -417,57 +421,83 @@ def record_pipeline_event_for_write(
     risk_limits: dict | None = None,
     display_tz=None,
 ) -> dict:
-    """Записывает одно событие конвейера: счётчики, detailed-событие, alert-строки, blocklist hit.
-
-    ``window_state``, ``risk_limits`` и ``display_tz`` передаёт прогон sync, прочитав их один раз
-    (VIREI-246): состояние окон тогда меняется в памяти и не пишется на каждое событие.
-    Без них — прежнее поведение: часовой пояс и лимиты читаются здесь, окна — в ``manager_metadata``.
-    """
+    """Отдельная запись с проверкой клиента и собственной транзакцией."""
     try:
         with database.write_session(database.database_path(db_path)) as connection:
             client_name = str(event.get("client") or event.get("client_name") or "").strip()
             if not sqlite_clients.client_exists(connection, client_name):
                 return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
-            if display_tz is None:
-                display_tz, _label = manager_timezone()
-            detail_event_id = None
-            sqlite_activity.upsert_client_counters(connection, event, display_tz)
-            if should_store_detail_event(event, detail_mode, selected_clients):
-                detail_event_id = sqlite_activity.add_event(connection, event)
-            alert_ids = []
-            if alerts_enabled:
-                alert_ids.extend(
-                    sqlite_activity.add_alerts_for_event(
-                        connection,
-                        event,
-                        raw_ref_event_id=detail_event_id,
-                    )
-                )
-                if risk_limits is None:
-                    from xray_vps_manager.activity import settings as activity_settings
-
-                    risk_limits = activity_settings.risk_limits()
-                alert_ids.extend(
-                    sqlite_activity.add_window_alerts_for_event(
-                        connection,
-                        event,
-                        risk_limits,
-                        display_tz,
-                        state=window_state,
-                    )
-                )
-            from xray_vps_manager.activity import blocklist as activity_blocklist
-
-            activity_blocklist.record_blocked_event_hit(connection, event)
-            return {
-                "storedDetail": detail_event_id is not None,
-                "storedAlerts": len(alert_ids),
-                "storedCounters": True,
-            }
+            return record_pipeline_event(
+                connection, event, detail_mode=detail_mode, selected_clients=selected_clients,
+                alerts_enabled=alerts_enabled, window_state=window_state,
+                risk_limits=risk_limits, display_tz=display_tz,
+            )
     except Exception:
         if strict:
             raise
         return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
+
+
+def record_pipeline_event(
+    connection,
+    event: dict,
+    *,
+    detail_mode: str,
+    selected_clients: Iterable[str],
+    alerts_enabled: bool,
+    window_state: dict | sqlite_activity.AlertWindows | None,
+    risk_limits: dict | None,
+    display_tz,
+) -> dict:
+    """Все записи события выполняются в транзакции вызывающего. Ошибка прерывает батч."""
+    if display_tz is None:
+        display_tz, _label = manager_timezone()
+    detail_event_id = None
+    if not sqlite_activity.upsert_cached_client_counters(connection, event, display_tz):
+        return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
+    if should_store_detail_event(event, detail_mode, selected_clients):
+        detail_event_id = sqlite_activity.add_event(connection, event)
+    alert_ids = []
+    if alerts_enabled:
+        alert_ids.extend(
+            sqlite_activity.add_alerts_for_event(
+                connection,
+                event,
+                raw_ref_event_id=detail_event_id,
+            )
+        )
+        if risk_limits is None:
+            from xray_vps_manager.activity import settings as activity_settings
+
+            risk_limits = activity_settings.risk_limits()
+        alert_ids.extend(
+            sqlite_activity.add_window_alerts_for_event(
+                connection,
+                event,
+                risk_limits,
+                display_tz,
+                state=window_state,
+            )
+        )
+    from xray_vps_manager.activity import blocklist as activity_blocklist
+
+    activity_blocklist.record_blocked_event_hit(connection, event)
+    return {
+        "storedDetail": detail_event_id is not None,
+        "storedAlerts": len(alert_ids),
+        "storedCounters": True,
+    }
+
+
+def load_alert_windows(connection) -> sqlite_activity.AlertWindows:
+    state = sqlite_activity.get_metadata_json(connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY)
+    return sqlite_activity.AlertWindows(state)
+
+
+def save_batch_progress(connection, windows: sqlite_activity.AlertWindows, state: dict) -> None:
+    if windows.flush():
+        sqlite_activity.set_metadata_json(connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY, windows.state)
+    sqlite_activity.upsert_access_log_state(connection, state)
 
 
 def write_event_to_sqlite_for_write(
@@ -494,6 +524,19 @@ def write_event_to_sqlite_for_write(
         return False
 
 
+def save_source_metadata(connection, db: dict) -> None:
+    metadata = {
+        "version": db.get("version", 1),
+        "enabled": db.get("enabled"),
+        "retentionDays": db.get("retentionDays"),
+        "lastSync": db.get("lastSync"),
+        "lastPrune": db.get("lastPrune"),
+    }
+    # Накопленную сводку удаляем здесь же: после первого сохранения это пустая операция.
+    sqlite_activity.delete_summary(connection)
+    sqlite_activity.set_source_metadata(connection, metadata)
+
+
 def write_activity_db_to_sqlite_for_write(
     db: dict,
     *,
@@ -502,17 +545,8 @@ def write_activity_db_to_sqlite_for_write(
 ) -> bool:
     try:
         with database.write_session(database.database_path(db_path)) as connection:
-            metadata = {
-                "version": db.get("version", 1),
-                "enabled": db.get("enabled"),
-                "retentionDays": db.get("retentionDays"),
-                "lastSync": db.get("lastSync"),
-                "lastPrune": db.get("lastPrune"),
-            }
+            save_source_metadata(connection, db)
             alert_windows = db.get("alertWindows")
-            # Накопленную сводку удаляем здесь же: после первого сохранения это пустая операция.
-            sqlite_activity.delete_summary(connection)
-            sqlite_activity.set_source_metadata(connection, metadata)
             sqlite_activity.upsert_access_log_state(connection, db.get("accessLog"))
             if isinstance(alert_windows, dict):
                 # В одной транзакции с offset: окна сохранены ровно тогда, когда offset продвинут.
@@ -526,14 +560,23 @@ def write_activity_db_to_sqlite_for_write(
         return False
 
 
+def _maintenance_transaction(connection, db_path):
+    if connection is None:
+        return database.write_session(database.database_path(db_path))
+    if connection.in_transaction:
+        return nullcontext(connection)
+    return database.write_transaction(connection)
+
+
 def prune_sqlite_activity_for_write(
     cutoff_dt: datetime,
     *,
     db_path: str | Path | None = None,
     strict: bool = False,
+    connection=None,
 ) -> int:
     try:
-        with database.write_session(database.database_path(db_path)) as connection:
+        with _maintenance_transaction(connection, db_path) as connection:
             cutoff = cutoff_dt.isoformat().replace("+00:00", "Z")
             return sqlite_activity.delete_events_before(connection, cutoff)
     except Exception:
@@ -547,9 +590,10 @@ def prune_alerts_for_write(
     *,
     db_path: str | Path | None = None,
     strict: bool = False,
+    connection=None,
 ) -> int:
     try:
-        with database.write_session(database.database_path(db_path)) as connection:
+        with _maintenance_transaction(connection, db_path) as connection:
             return sqlite_activity.delete_alert_events_before(connection, cutoff_dt.isoformat().replace("+00:00", "Z"))
     except Exception:
         if strict:
@@ -562,9 +606,10 @@ def prune_xray_errors_for_write(
     *,
     db_path: str | Path | None = None,
     strict: bool = False,
+    connection=None,
 ) -> int:
     try:
-        with database.write_session(database.database_path(db_path)) as connection:
+        with _maintenance_transaction(connection, db_path) as connection:
             return sqlite_activity.delete_xray_error_events_before(connection, cutoff_dt.isoformat().replace("+00:00", "Z"))
     except Exception:
         if strict:

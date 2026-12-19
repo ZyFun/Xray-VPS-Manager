@@ -29,8 +29,11 @@ def load_config() -> dict[str, Any]:
         return {}
 
 
-def load_enabled_routes() -> dict[str, dict[str, Any]]:
+def load_enabled_routes(connection=None) -> dict[str, dict[str, Any]]:
     try:
+        if connection is not None:
+            with sqlite_database.report_errors():
+                return sqlite_bypass.list_enabled_routes(connection)
         with sqlite_database.report_errors(), closing(
             sqlite_database.connect(sqlite_database.database_path(), read_only=True)
         ) as connection:
