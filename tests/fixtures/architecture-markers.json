@@ -84,13 +84,6 @@
     "count": 1
   },
   {
-    "module": "activity.sync",
-    "scope": "sync_activity",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='ACCESS_LOG_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='rb')], keywords=[])",
-    "count": 1
-  },
-  {
     "module": "commands.activity",
     "scope": "main",
     "category": "open",

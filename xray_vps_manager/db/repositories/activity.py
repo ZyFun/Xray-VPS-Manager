@@ -7,7 +7,9 @@ import sqlite3
 from datetime import timedelta
 from typing import Any, Callable, Iterable
 
+from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories.base import decode_json, encode_json
 
 DETAIL_MODE_OFF = "off"
@@ -367,13 +369,49 @@ def _utc_stamp(value) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _state_times_after(values: Iterable[str], cutoff) -> list[str]:
-    kept = []
-    for value in values:
-        parsed = _parse_event_time(str(value or ""))
-        if parsed is not None and parsed >= cutoff:
-            kept.append(_utc_stamp(parsed))
-    return kept
+class _ClientWindow:
+    def __init__(self, saved: dict):
+        self.saved = saved
+        self.last_alerts = saved.setdefault("lastAlerts", {})
+        self.times = [
+            moment for value in saved.get("eventTimes", [])
+            if (moment := _parse_event_time(str(value or ""))) is not None
+        ]
+        self.day = saved.get("uniqueDay")
+        self.hosts = {str(value) for value in saved.get("hosts", []) if value}
+        self.ports = {str(value) for value in saved.get("ports", []) if value}
+
+    def save(self):
+        self.saved.update(
+            eventTimes=[_utc_stamp(t) for t in self.times],
+            uniqueDay=self.day,
+            hosts=sorted(self.hosts),
+            ports=sorted(self.ports),
+        )
+
+
+class AlertWindows:
+    """Разбираем времена и хеши один раз на клиента, формат JSON сохраняем при записи батча."""
+
+    def __init__(self, state: dict):
+        self.state = state
+        self._windows: dict[str, _ClientWindow] = {}
+        self._changed: set[str] = set()
+
+    def edit(self, name: str) -> _ClientWindow:
+        if name not in self._windows:
+            saved = self.state.setdefault("clients", {}).setdefault(name, {})
+            self._windows[name] = _ClientWindow(saved)
+        self._changed.add(name)
+        return self._windows[name]
+
+    def flush(self) -> bool:
+        if not self._changed:
+            return False
+        for name in self._changed:
+            self._windows[name].save()
+        self._changed.clear()
+        return True
 
 
 def add_window_alerts_for_event(
@@ -382,13 +420,12 @@ def add_window_alerts_for_event(
     limits: dict[str, Any],
     display_tz,
     *,
-    state: dict[str, Any] | None = None,
+    state: dict[str, Any] | AlertWindows | None = None,
 ) -> list[int]:
     """Обновляет окна burst/unique-hosts/unique-ports клиента и пишет сработавшие alert-строки.
 
-    Без ``state`` состояние окон читается из ``manager_metadata`` и записывается обратно
-    на каждое событие. С ``state`` (VIREI-246) вызывающий держит состояние в памяти на весь
-    прогон: оно меняется на месте, а сохраняет его вызывающий один раз в конце прогона.
+    Без state запись немедленная. Словарь обновляется на месте, а для AlertWindows
+    вызывающий сохраняет изменения вместе с offset в конце батча.
     """
     moment = _parse_event_time(_event_time(event))
     client_name = _event_client(event)
@@ -406,17 +443,17 @@ def add_window_alerts_for_event(
     persist_state = state is None
     if state is None:
         state = get_metadata_json(connection, ACTIVITY_ALERT_WINDOW_STATE_KEY)
-    clients = state.setdefault("clients", {})
-    client_state = clients.setdefault(client_name, {})
-    last_alerts = client_state.setdefault("lastAlerts", {})
+    batched = isinstance(state, AlertWindows)
+    windows = state if batched else AlertWindows(state)
+    window = windows.edit(client_name)
+    last_alerts = window.last_alerts
     ids: list[int] = []
 
-    event_count = _event_count(event)
     window_start = moment - timedelta(minutes=burst_window_minutes)
-    event_times = _state_times_after(client_state.get("eventTimes", []), window_start)
-    event_times.extend([_utc_stamp(moment)] * event_count)
-    event_times = event_times[-max(burst_events * 2, 1000):]
-    client_state["eventTimes"] = event_times
+    # В логе встречаются строки не по порядку, поэтому фильтруем всё окно.
+    event_times = [t for t in window.times if t >= window_start]
+    event_times.extend([moment] * _event_count(event))
+    window.times = event_times = event_times[-max(burst_events * 2, 1000):]
 
     local = moment.astimezone(display_tz)
     hour_bucket = local.replace(minute=0, second=0, microsecond=0).isoformat()
@@ -433,24 +470,21 @@ def add_window_alerts_for_event(
         last_alerts["burst"] = hour_bucket
 
     day_bucket = local.date().isoformat()
-    if client_state.get("uniqueDay") != day_bucket:
-        client_state["uniqueDay"] = day_bucket
-        client_state["hosts"] = []
-        client_state["ports"] = []
+    if window.day != day_bucket:
+        window.day = day_bucket
+        window.hosts.clear()
+        window.ports.clear()
         for key in ("unique-hosts", "unique-ports"):
             if str(last_alerts.get(key) or "") < day_bucket:
                 last_alerts.pop(key, None)
 
-    hosts = set(str(value) for value in client_state.get("hosts", []) if str(value or ""))
-    ports = set(str(value) for value in client_state.get("ports", []) if str(value or ""))
+    hosts, ports = window.hosts, window.ports
     host_value = str(event.get("host") or "").strip()
     port_value = str(event.get("port") or "").strip()
     if host_value:
         hosts.add(_counter_unique_hash("host", host_value))
     if port_value:
         ports.add(_counter_unique_hash("port", port_value))
-    client_state["hosts"] = sorted(hosts)
-    client_state["ports"] = sorted(ports)
 
     if len(hosts) >= unique_hosts_limit and last_alerts.get("unique-hosts") != day_bucket:
         ids.append(
@@ -475,6 +509,8 @@ def add_window_alerts_for_event(
         )
         last_alerts["unique-ports"] = day_bucket
 
+    if not batched:
+        windows.flush()
     if persist_state:
         set_metadata_json(connection, ACTIVITY_ALERT_WINDOW_STATE_KEY, state)
     return ids
@@ -739,6 +775,18 @@ def upsert_client_counters(connection: sqlite3.Connection, event: dict[str, Any]
             bucket_type=bucket_type,
             bucket_start=_counter_bucket_key(event, bucket_type, display_tz),
         )
+
+
+def upsert_cached_client_counters(connection: sqlite3.Connection, event: dict[str, Any], display_tz) -> bool:
+    """Проверяем кэш через внешний ключ первой записи. Удаление возможно между батчами."""
+    try:
+        upsert_client_counters(connection, event, display_tz)
+    except sqlite3.IntegrityError as exc:
+        if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY
+                and not sqlite_clients.client_exists(connection, _event_client(event))):
+            return False
+        raise
+    return True
 
 
 def list_client_counters(
@@ -1212,12 +1260,14 @@ def get_access_log_state(connection: sqlite3.Connection) -> dict[str, Any]:
     ).fetchone()
     if row is None:
         return {}
-    state: dict[str, Any] = {
-        "path": row["path"] or "",
-        "offset": int(row["offset"] or 0),
-    }
-    if row["inode"] is not None:
-        state["inode"] = int(row["inode"])
+    state: dict[str, Any] = {"path": row["path"] or ""}
+    for column in ("offset", "inode"):
+        value = row[column]
+        if column == "inode" and value is None:
+            continue
+        if not isinstance(value, int) or value < 0:
+            raise StateError(f"SQLite activity state cannot be read: invalid access log {column} in file_offsets")
+        state[column] = value
     if row["updated_at"]:
         state["updated"] = row["updated_at"]
     return state

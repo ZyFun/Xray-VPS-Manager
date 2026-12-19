@@ -94,7 +94,9 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.sql(bursts), [("2026-10-06T11:01:00Z", 3)])
 
     def test_third_write_fails_then_same_five_lines_are_read_again(self):
-        """Текущее поведение, баг XR-REV-006. Первые две записи учитываются повторно."""
+        """R7.1 исправляет XR-REV-006. Раньше первые две записи оставались и дублировались.
+        Теперь откат батча оставляет прежний offset, повтор учитывает каждую строку один раз.
+        """
         prefix = b"already skipped\n"
         self.sync(prefix)
         self.check_offset(len(prefix))
@@ -119,25 +121,23 @@ class ActivityT7Tests(unittest.TestCase):
                      WHERE bucket_type='day' GROUP BY unique_kind ORDER BY unique_kind"""
         alerts = "SELECT risk, event_count, raw_ref_event_id FROM activity_alert_events ORDER BY id"
         first = [("one.example",), ("203.0.113.7",)]
-        self.assertEqual(self.sql(events), first)
-        self.assertEqual(self.sql(counters), [(2, 2, 2, 1)])
-        self.assertEqual(self.sql(uniques), [("host", 2), ("port", 1)])
-        self.assertEqual(self.sql(alerts), [("xray-geoip:RU", 1, 1), ("xray-geoip:RU", 1, 2)])
+        for query in (events, counters, uniques, alerts):
+            self.assertEqual(self.sql(query), [])
 
         self.sql("DROP TRIGGER fail_third")
         self.assertIn("5 parsed, 5 detailed, 5 counter updates, 4 alerts", self.cli("sync"))
         self.check_offset(len(prefix + ACCESS))
-        self.assertEqual(self.sql(events), first * 2 + [("dns.example",), ("other.example",), ("one.example",)])
-        self.assertEqual(self.sql(counters), [(7, 5, 4, 3)])
+        self.assertEqual(self.sql(events), first + [("dns.example",), ("other.example",), ("one.example",)])
+        self.assertEqual(self.sql(counters), [(5, 3, 4, 3)])
         self.assertEqual(self.sql(uniques), [("host", 4), ("port", 3)])
         self.assertEqual(self.sql(alerts), [
-            ("xray-geoip:RU", 2, 1), ("xray-geoip:RU", 2, 2), ("xray-geoip:DE", 1, 6), ("burst", 3, None),
+            ("xray-geoip:RU", 1, 1), ("xray-geoip:RU", 1, 2), ("xray-geoip:DE", 1, 4), ("burst", 3, None),
         ])
         (state,) = self.sql("SELECT value FROM manager_metadata WHERE key='activity.alertWindows'")
         self.assertEqual(json.loads(state[0])["clients"]["alice"]["eventTimes"], [
             "2026-10-06T10:58:00Z", "2026-10-06T10:59:00Z", "2026-10-06T11:01:00Z", "2026-10-06T11:02:00Z",
         ])
-        self.assertIn("Total events: 7", self.cli("client", "alice", "1"))
+        self.assertIn("Total events: 5", self.cli("client", "alice", "1"))
         before = self.box.db_rows(*PIPELINE)
         self.assertIn("0 parsed", self.cli("sync"))
         self.assertEqual(self.box.db_rows(*PIPELINE), before)
@@ -175,7 +175,8 @@ class ActivityT7Tests(unittest.TestCase):
         self.sync(data)
         self.assertEqual(self.sql("SELECT source, host FROM activity_events ORDER BY id"),
                          [("", "one.example"), ("", "2001:db8::53")])
-        self.check_offset(len(data))
+        # R7.1 оставляет незавершённый хвост до следующего sync. Ожидание XR-REV-005 прежнее.
+        self.check_offset(data.rindex(b"\n") + 1)
 
     def test_ipv6_brackets_hide_geoip_and_blocked(self):
         """Текущее поведение, баг XR-REV-066. Первая пара скобок IPv6 принимается за маршрут."""
