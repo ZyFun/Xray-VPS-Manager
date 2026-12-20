@@ -284,7 +284,9 @@ def add(
             env_values = before_env.copy()
             existing = sqlite_bypass.get_route(connection, tag) or {}
             _detach_previous_region(config, connection, existing, region, env_values)
-            bypass_config.upsert_bypass_outbound(config, outbound)
+            bypass_config.upsert_bypass_outbound(
+                config, outbound, restored_strategy=bypass_config.geoip_restored_strategy(config, env_values),
+            )
             record = _new_record(tag, name, region, label, upstream, True)
             record["created"] = existing.get("created") or record["created"]
             set_record_test_target(record, target)
@@ -482,6 +484,7 @@ def _apply_enable(
     bypass_config.ensure_geoip_domain_strategy(config, env_values)
     bypass_config.apply_bypass_route(
         config, tag, region, replaced_tag=(conflict or {}).get("tag", ""), check_reachability=False,
+        restored_strategy=bypass_config.geoip_restored_strategy(config, env_values),
     )
     return conflict
 

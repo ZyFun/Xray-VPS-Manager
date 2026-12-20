@@ -95,6 +95,30 @@ def effective_slice_values(
     return slots[:size]
 
 
+def reverse_tags(config: dict, field: str) -> set[str]:
+    sections = effective_struct_sections(config, "reverse")
+    tags = effective_slice_values(sections, field, "", lambda item, previous: json_string_field(item, "tag", previous))
+    return set(tags) - {""}
+
+
+def _observer_selector(item: object, previous: str) -> str:
+    if item is None:
+        return previous
+    if isinstance(item, str):
+        return item
+    raise ValidationError("Expected a string in observatory subjectSelector.")
+
+
+def observatory_selectors(config: dict) -> tuple[str, ...]:
+    """Прочитать эффективные префиксы выходов обоих видов наблюдения."""
+    return tuple(
+        selector for name in ("observatory", "burstObservatory")
+        for selector in effective_slice_values(
+            effective_struct_sections(config, name), "subjectSelector", "", _observer_selector,
+        )
+    )
+
+
 def _dns_server_tag(server: object, previous: str | None) -> str | None:
     if server is None:
         return None

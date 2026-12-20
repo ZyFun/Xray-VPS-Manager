@@ -45,6 +45,95 @@ def script_direct_trace(box):
 
 
 class SplitRoutingProbeTests(TestCase):
+    def test_warp_upsert_and_remove_use_the_effective_tag(self):
+        managed = {**warp_outbound(), "tag": "imported", "Tag": "warp-out"}
+        foreign = {"tag": "warp-out", "Tag": "operator-egress", "protocol": "freedom"}
+        config = {"outbounds": [{"tag": "direct", "protocol": "freedom"}, foreign, managed]}
+        duplicate = {"outbounds": [*config["outbounds"], warp_outbound()]}
+        for change in (warp_config.remove_warp_outbound, lambda candidate: warp_config.upsert_warp_outbound(
+            candidate, warp_outbound(), keep_order=True,
+        )):
+            with self.subTest(change=change), self.assertRaisesRegex(ConflictError, "unique outbound"):
+                change(duplicate)
+        self.assertEqual(len(duplicate["outbounds"]), 4)
+
+        warp_config.upsert_warp_outbound(config, warp_outbound(), keep_order=True)
+        self.assertEqual(config["outbounds"][1:], [foreign, warp_outbound()])
+        config["outbounds"][2] = managed
+        self.assertTrue(warp_config.remove_warp_outbound(config))
+        self.assertEqual(config["outbounds"][1:], [foreign])
+
+    def test_warp_remove_refuses_effective_proxy_socket_and_xhttp_links(self):
+        for fields in (
+            {"proxySettings": {"tag": "warp-out"}, "ProxySettings": {"TransportLayer": True}},
+            {"streamSettings": {"sockopt": {"dialerProxy": "warp-out"}}, "StreamSettings": {"Sockopt": {}}},
+            {"streamSettings": {"network": "xhttp", "xhttpSettings": {
+                "downloadSettings": {"sockopt": {"dialerProxy": "warp-out"}}}},
+             "StreamSettings": {"XhttpSettings": {"DownloadSettings": {"Sockopt": {}}}}},
+        ):
+            with self.subTest(fields=fields):
+                config = {
+                    "outbounds": [{"tag": "direct", "protocol": "freedom"}, warp_outbound(),
+                                  {"tag": "office", "protocol": "freedom", **fields}],
+                    "routing": {"rules": [route("office", domain=["office.example"])]},
+                }
+                with self.assertRaisesRegex(ValidationError, "custom outbound or routing rule"):
+                    warp.remove_warp(config, None)
+
+    def test_endpoint_probe_preserves_dns_through_the_single_tested_peer(self):
+        for imported in (False, True):
+            with self.subTest(imported=imported):
+                installed = warp_outbound()
+                if imported:
+                    settings = installed.pop("settings")
+                    peers = settings.pop("peers")
+                    settings["Peers"] = [
+                        {("Endpoint" if key == "endpoint" else key): value for key, value in peer.items()}
+                        for peer in peers
+                    ]
+                    installed["Settings"] = settings
+                original = {
+                    "dns": {"tag": "fixture-dns", "servers": ["192.0.2.53"]},
+                    "outbounds": [{"tag": "direct", "protocol": "freedom"}, installed],
+                    "routing": {
+                        "rules": [route("warp-out", inboundTag=["fixture-dns"]), route("warp-out", network="tcp,udp")],
+                    },
+                }
+                before = deepcopy(original)
+                candidate = warp_config.endpoint_probe_config(original, warp_outbound(), ["192.0.2.9:2408"], [18081])
+                target = candidate["outbounds"][-1]["tag"]
+                warp_config.isolate_wireguard_probe(candidate, target)
+                self.assertEqual(list(warp_config.routed_wireguard_outbounds(candidate, set())),
+                                 [candidate["outbounds"][-1]])
+                self.assertEqual(candidate["outbounds"][1], {
+                    "tag": "warp-out", "protocol": "freedom", "proxySettings": {"tag": target},
+                })
+                self.assertEqual(original, before)
+
+    def test_endpoint_probe_leaves_unconfirmed_peer_visible_to_duplicate_guard(self):
+        for repeated_fields in (False, True):
+            with self.subTest(repeated_fields=repeated_fields):
+                installed = warp_outbound()
+                if repeated_fields:
+                    installed["settings"]["Peers"] = [{"Endpoint": "imported.example:2408"}]
+                else:
+                    installed["settings"]["peers"][0].pop("endpoint")
+                config = {
+                    "outbounds": [{"tag": "direct", "protocol": "freedom"}, installed],
+                    "dns": {"tag": "fixture-dns", "servers": ["192.0.2.53"]},
+                    "routing": {"rules": [route("warp-out", inboundTag=["fixture-dns"])]},
+                }
+                probe = warp_config.endpoint_probe_config(config, warp_outbound(), ["192.0.2.9:2408"], [18081])
+                target = probe["outbounds"][-1]["tag"]
+                warp_config.isolate_wireguard_probe(probe, target)
+                self.assertEqual(probe["outbounds"][1], installed)
+                with Sandbox() as box, mock.patch.object(process, "tcp_port_in_use", return_value=False):
+                    script_probe(box)
+                    with self.assertRaisesRegex(ValidationError, "multiple outbounds using the same WireGuard peer"):
+                        with route_test.probe_config(probe, [f"{target}-socks"], require_unique_wireguard=True):
+                            self.fail("An unconfirmed duplicate peer reached the probe.")
+                    self.assertEqual(box.processes.probes, [])
+
     def test_probe_guard_reads_effective_outbound_slots_from_repeated_lists(self):
         direct = {"tag": "direct", "protocol": "freedom"}
         settings = {"secretKey": "synthetic-secret", "peers": [{"publicKey": "synthetic-peer"}]}

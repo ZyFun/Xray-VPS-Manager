@@ -467,7 +467,7 @@ def choose_geoip_region() -> str:
 
 def set_xray_geoip_routing_region() -> None:
     print("Эта настройка добавит Xray routing rule вида geoip:CODE -> отдельный outbound tag.")
-    print("Маршрут трафика не меняется: outbound дублирует текущий активный cascade-*, WARP или direct, но access log получит отдельную метку.")
+    print("Обычное предупреждение следует общему маршруту. При WARP маркер ссылается на общий warp-out. В access log остаётся метка региона.")
     print("Для доменных целей routing будет временно переключён в IPOnDemand, иначе catch-all может сработать до GeoIP-проверки.")
     code = choose_geoip_region()
     if not code:

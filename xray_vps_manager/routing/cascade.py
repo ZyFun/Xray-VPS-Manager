@@ -20,7 +20,7 @@ from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import cascades as sqlite_cascades
 from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.routing import route_test
-from xray_vps_manager.routing.geoip_warning import sync_geoip_warning_outbounds
+from xray_vps_manager.routing.geoip_warning import preserve_legacy_warp_default, sync_geoip_warning_outbounds
 from xray_vps_manager.xray import bypass as bypass_config, cascade as cascade_config
 from xray_vps_manager.xray import client_routes, config as xray_config, outbound_links, socks
 from xray_vps_manager.xray.apply import apply_config, restore_config_backup
@@ -218,6 +218,7 @@ def configure_cascade(config, outbound, *, warn: Report | None = None):
     tag = outbound["tag"]
     previous_balancer = bypass_config.effective_balancer_sources(config)
     had_cascades_before = bool(cascade_config.cascade_tags(config))
+    preserve_legacy_warp_default(config)
     cascade_config.ensure_base_outbounds(config)
     previous_index = next(
         (
@@ -255,6 +256,7 @@ def set_active_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Repo
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
     previous_balancer = bypass_config.effective_balancer_sources(config)
+    preserve_legacy_warp_default(config)
     cascade_config.ensure_direct_first(config)
     cascade_config.activate_cascade_route(config, tag)
     cascade_config.sync_telegram_cascade_rules(config, cascade_config.selected_cascade_tag(config, history))
@@ -263,6 +265,7 @@ def set_active_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Repo
 
 def disable_cascade(config, *, warn: Report | None = None):
     previous_balancer = bypass_config.effective_balancer_sources(config)
+    preserve_legacy_warp_default(config)
     rules = cascade_config.routing_rules(config)
     rules[:] = [
         rule
@@ -277,8 +280,9 @@ def disable_cascade(config, *, warn: Report | None = None):
 def remove_cascade(config, tag, *, history: tuple[str, ...] = (), warn: Report | None = None):
     if not cascade_config.cascade_outbound(config, tag):
         raise NotFoundError(f"Cascade outbound is not configured: {tag}")
-    active_rule = cascade_config.effective_catchall_rule(config)
     previous_balancer = bypass_config.effective_balancer_sources(config)
+    preserve_legacy_warp_default(config)
+    active_rule = cascade_config.effective_catchall_rule(config)
     bypass_config.remove_tagged_outbounds(config, tag)
     cascade_config.ensure_direct_first(config)
     client_routes.remove_unavailable_client_route_config(config, removed_tag=tag)

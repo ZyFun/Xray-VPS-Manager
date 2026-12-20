@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.xray.config import (
     effective_routing_field, json_field, json_string_field, literal_port_ranges, probe_outbounds, routing_member,
     routing_rule_list,
@@ -311,14 +312,22 @@ def remove_managed_catchall_routes(config: dict[str, Any]) -> bool:
     return changed
 
 
-def append_catchall_route(config: dict[str, Any], tag: str) -> None:
-    routing_rules(config).append(
+def append_catchall_route(config: dict[str, Any], tag: str, *, preserve_strategy: bool = False) -> None:
+    rules = routing_rule_list(config) if preserve_strategy else routing_rules(config)
+    rules.append(
         {
             "type": "field",
             "network": "tcp,udp",
             "outboundTag": tag,
         }
     )
+
+
+def ensure_legacy_catchall_safe(config: dict, *, restored_strategy: str = "") -> None:
+    strategy = str(effective_routing_field(config, "domainStrategy") or "")
+    if ("ipifnonmatch" in (strategy.lower(), restored_strategy.lower())
+            and any(json_field(rule, "ip") for rule in effective_routing_field(config, "rules") or ())):
+        raise ValidationError("Cannot add catch-all: IPIfNonMatch must retain IP routing rules.")
 
 
 def activate_cascade_route(config: dict[str, Any], tag: str) -> None:

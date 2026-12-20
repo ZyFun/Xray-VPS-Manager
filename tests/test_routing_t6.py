@@ -1,7 +1,7 @@
 """VIREI-90 (T6). Контракты CLI, меню и уведомлений перед переносом маршрутизации."""
 
 from configparser import ConfigParser
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from contextlib import closing, contextmanager
 import hashlib
 from io import StringIO
@@ -28,7 +28,7 @@ from xray_vps_manager.clients import routes as client_routes
 from xray_vps_manager.clients import service as client_service
 from xray_vps_manager.commands import test as xray_test_command
 from xray_vps_manager.core import fs, locks, settings, systemd
-from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError
+from xray_vps_manager.core.errors import ApplyConfigError, Cancelled, ConflictError, ValidationError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import bypass as bypass_db
 from xray_vps_manager.db.repositories import cascades as cascade_db
@@ -211,7 +211,11 @@ class RoutingT6Tests(TestCase):
         config = self.box.config()
         tag = f"geoip-warning-{region}"
         outbounds = {outbound["tag"]: outbound for outbound in config["outbounds"]}
-        self.assertEqual(outbounds[tag], {**outbounds[source], "tag": tag})
+        expected = (
+            {"tag": tag, "protocol": "freedom", "proxySettings": {"tag": "warp-out"}}
+            if source == "warp-out" else {**outbounds[source], "tag": tag}
+        )
+        self.assertEqual(outbounds[tag], expected)
         self.assertEqual(
             [rule for rule in config["routing"]["rules"] if rule.get("outboundTag") == tag],
             [{"type": "field", "ip": [f"geoip:{region.lower()}"], "outboundTag": tag}],
@@ -366,14 +370,17 @@ class RoutingT6Tests(TestCase):
         self.assertIsNone(self.bypass_record())
         self.assertEqual(self.box.paths.server_env.read_bytes(), env)
 
-    def insert_early_ru_rule_via_blocked_cn(self):
+    def insert_early_ru_rule_via_blocked_cn(self, network=""):
         config = self.box.config()
         blocked = bypass_config.outbound_by_tag(config, "blocked")
         bypass_config.ensure_geoip_warning_outbound(config, "CN", blocked)
         bypass_config.ensure_geoip_warning_rule(config, "CN")
         rules = config["routing"]["rules"]
         marker_index = next(i for i, rule in enumerate(rules) if rule.get("outboundTag") == "geoip-warning-RU")
-        rules.insert(marker_index, {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-CN"})
+        rule = {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-CN"}
+        if network:
+            rule["network"] = network
+        rules.insert(marker_index, rule)
         self.path.write_text(json.dumps(config))
         self.assertIsNone(bypass_config.shadowing_region_rule(config, "RU"))
         return config
@@ -2706,6 +2713,947 @@ class RoutingT6Tests(TestCase):
                 self.assertEqual(applied.get("Routing"), config.get("Routing"))
                 self.assert_warning("RU", "warp-out")
 
+    def test_warp_sync_migrates_multiple_legacy_markers_without_rewriting_user_outbounds(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        source = bypass_config.outbound_by_tag(config, "warp-out")
+        bypass_config.remove_tagged_outbounds(config, "geoip-warning-RU")
+        for region in ("RU", "US"):
+            tag = bypass_config.geoip_warning_tag(region)
+            config["outbounds"].append(bypass_config.clone_outbound_with_tag(source, tag))
+            bypass_config.ensure_geoip_warning_rule(config, region)
+        foreign = bypass_config.clone_outbound_with_tag(source, "operator-peer")
+        relay = {"tag": "operator-relay", "protocol": "freedom", "proxySettings": {"tag": "operator-peer"}}
+        config["outbounds"].extend([foreign, relay])
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        self.cli("warp", "status")
+        self.assert_restored(original)
+
+        for action in ("warp enable", "geoip enable"):
+            with self.subTest(action=action):
+                self.path.write_bytes(original)
+                if action == "warp enable":
+                    self.cli("warp", "enable", processes=(1, 1), backups=1)
+                else:
+                    geoip_warning.enable_region("RU")
+                applied = self.box.config()
+                for region in ("RU", "US"):
+                    self.assert_warning(region, "warp-out")
+                    self.assertEqual(geoip.event_region(bypass_config.geoip_warning_tag(region)), region)
+                for outbound in (foreign, relay):
+                    self.assertEqual(bypass_config.outbound_by_tag(applied, outbound["tag"]), outbound)
+                self.assertFalse(geoip_warning.sync_geoip_warning_outbounds(applied))
+                self.assertEqual(applied, self.box.config())
+                diag = SimpleNamespace(context={"config": applied, "server_env": self.box.env()})
+                self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+
+    def test_geoip_uses_warp_as_legacy_default_and_retargets_on_disable(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["outbounds"].insert(0, warp.read_profile_outbound())
+        self.path.write_text(json.dumps(config))
+
+        geoip_warning.enable_region("RU")
+        self.assert_warning("RU", "warp-out")
+        self.assertEqual(cascade_config.effective_catchall_tag(self.box.config()), "warp-out")
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "direct")
+
+    def use_implicit_warp_route(self):
+        config = self.box.config()
+        source = bypass_config.outbound_by_tag(config, "warp-out")
+        config["outbounds"].remove(source)
+        config["outbounds"].insert(0, source)
+        rule = cascade_config.effective_catchall_rule(config)
+        config["routing"]["rules"].remove(rule)
+        self.path.write_text(json.dumps(config))
+        return self.path.read_bytes()
+
+    def test_legacy_warp_keeps_its_previous_cascade_on_enable_disable_and_remove(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        original = self.use_implicit_warp_route()
+
+        for action in ("enable", "disable", "remove"):
+            with self.subTest(action=action):
+                self.path.write_bytes(original)
+                with database.write_session() as connection:
+                    sqlite_settings.set_metadata(connection, warp.PREVIOUS_CATCHALL_KEY, '"cascade-north"')
+                self.cli("warp", action, processes=(1, 1), backups=1)
+                if action == "enable":
+                    self.assertEqual(self.warp_history(), '"cascade-north"')
+                    self.assert_warning("RU", "warp-out")
+                else:
+                    self.assertEqual(cascade_config.effective_catchall_tag(self.box.config()), "cascade-north")
+                    self.assert_warning("RU", "cascade-north")
+
+    def test_cascade_edits_preserve_implicit_warp_and_its_warning(self):
+        self.add_cascade("north")
+        self.add_cascade("south")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        original = self.use_implicit_warp_route()
+
+        for action in ("add", "--disable", "remove"):
+            with self.subTest(action=action):
+                self.path.write_bytes(original)
+                if action == "add":
+                    self.add_cascade("west", VLESS_LINK)
+                else:
+                    args = ["south"] if action == "remove" else []
+                    self.cli("cascade", action, *args, processes=(1, 1), backups=1)
+                self.assertEqual(cascade_config.effective_catchall_tag(self.box.config()), "warp-out")
+                self.assert_warning("RU", "warp-out")
+
+    def test_geoip_does_not_move_legacy_warp_when_a_balancer_uses_the_default(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["outbounds"].insert(0, warp.read_profile_outbound())
+        config["routing"]["balancers"] = [{"tag": "office", "selector": ["absent"]}]
+        config["routing"]["rules"].append({"network": "tcp,udp", "balancerTag": "office"})
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "balancer office can use it"):
+            geoip_warning.enable_region("RU")
+        self.assert_restored(original)
+
+    def test_warp_remove_protects_custom_balancer_with_only_warp_candidate(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        config = self.box.config()
+        balancer = {"tag": "office", "selector": ["warp-out"]}
+        config["routing"]["balancers"] = [balancer]
+        config["routing"]["rules"].insert(-1, {"domain": ["office.example"], "balancerTag": "office"})
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+
+        failed = self.cli("warp", "remove", code=1)
+        self.assertIn("balancer office would lose its route", failed.stderr)
+        self.assert_restored(original)
+
+        balancer["fallbackTag"] = "direct"
+        self.path.write_text(json.dumps(config))
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.assertEqual(self.box.config()["routing"]["balancers"], [balancer])
+
+    def test_diagnostics_refuses_direct_warning_while_warp_is_the_common_exit(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        bypass_config.outbound_by_tag(config, "geoip-warning-RU").pop("proxySettings")
+        before = json.dumps(config)
+        diag = SimpleNamespace(context={"config": config, "server_env": self.box.env()})
+
+        with self.assertRaisesRegex(RuntimeError, "Cannot confirm the shared warp-out route"):
+            xray_test_command.check_geoip_warning_routing(diag)
+        self.assertEqual(json.dumps(config), before)
+
+    def test_geoip_refuses_missing_duplicate_or_cyclic_warp_without_writes(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        original = self.path.read_bytes()
+        for problem in ("missing", "duplicate", "wrong protocol", "cycle", "ambiguous balancer"):
+            with self.subTest(problem=problem):
+                config = json.loads(original)
+                source = bypass_config.outbound_by_tag(config, "warp-out")
+                if problem == "missing":
+                    config["outbounds"].remove(source)
+                elif problem == "duplicate":
+                    config["outbounds"].append({**source, "tag": "operator-peer", "Tag": "warp-out"})
+                elif problem == "wrong protocol":
+                    source["protocol"] = "freedom"
+                elif problem == "cycle":
+                    source["proxySettings"] = {"tag": "geoip-warning-RU"}
+                else:
+                    config["routing"]["balancers"] = [{"tag": "office", "selector": ["direct", "warp-out"]}]
+                    config["routing"]["rules"][-1] = {"network": "tcp,udp", "balancerTag": "office"}
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+                env = self.box.paths.server_env.read_bytes()
+                diag = SimpleNamespace(context={"config": config, "server_env": self.box.env()})
+                with self.assertRaisesRegex(RuntimeError, "Cannot confirm the shared warp-out route"):
+                    xray_test_command.check_geoip_warning_routing(diag)
+                with self.assertRaises(ValidationError):
+                    geoip_warning.enable_region("RU")
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_warp_fallback_probes_each_endpoint_with_one_wireguard_profile(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        source = bypass_config.outbound_by_tag(config, "warp-out")
+        warning = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        warning.update(protocol="wireguard", settings=source["settings"])
+        warning.pop("proxySettings")
+        self.path.write_text(json.dumps(config))
+        start = len(self.processes.probes)
+
+        with (
+            mock.patch.object(warp, "ipv4_endpoint_candidates", return_value=["192.0.2.9:2408"]),
+            mock.patch.object(warp, "_trace", side_effect=[("off", ""), ("off", ""), ("on", "warp=on")]),
+            mock.patch.object(warp.time, "sleep"),
+        ):
+            self.cli("warp", "enable", processes=(1, 1), backups=1)
+
+        probed = []
+        for probe in self.processes.probes[start:]:
+            candidates = [item for item in probe["outbounds"] if item["protocol"] == "wireguard"]
+            self.assertEqual(len(candidates), 1)
+            probed.append(candidates[0]["settings"]["peers"][0]["endpoint"])
+        self.assertEqual(probed, ["profile.example:2408", "192.0.2.9:2408"])
+        self.assert_warning("RU", "warp-out")
+        self.assertEqual(warp.status().config_endpoint, "192.0.2.9:2408")
+
+    def test_verify_disabled_refuses_duplicate_profiles_reachable_by_observatory(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        source = bypass_config.outbound_by_tag(config, "warp-out")
+        bypass_config.remove_tagged_outbounds(config, "geoip-warning-RU")
+        config["outbounds"].append(bypass_config.clone_outbound_with_tag(source, "geoip-warning-RU"))
+        config["observatory"] = {"subjectSelector": ["warp-out", "geoip-warning-RU"]}
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        probes = len(self.processes.probes)
+
+        failed = self.cli("warp", "verify-disabled", code=1)
+
+        self.assertIn("multiple outbounds using the same WireGuard peer", failed.stderr)
+        self.assertEqual(len(self.processes.probes), probes)
+        self.assert_restored(before)
+
+    def test_warp_rotation_refuses_two_reachable_old_peers_even_with_a_new_key(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        installed = bypass_config.outbound_by_tag(config, "warp-out")
+        bypass_config.remove_tagged_outbounds(config, "geoip-warning-RU")
+        config["outbounds"].append(bypass_config.clone_outbound_with_tag(installed, "geoip-warning-RU"))
+        config["observatory"] = {"subjectSelector": ["warp-out", "geoip-warning-RU"]}
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        profile = self.profile.read_bytes()
+        probes = len(self.processes.probes)
+        replacement = warp.read_profile_outbound()
+        replacement["settings"]["secretKey"] = b64encode(bytes([7]) * 32).decode("ascii")
+        configure, publish = mock.Mock(), mock.Mock()
+
+        with self.assertRaisesRegex(ValidationError, "multiple outbounds using the same WireGuard peer"):
+            warp.apply_endpoint_route(config, replacement, configure, required=False, progress=mock.Mock(),
+                                      before_install=publish, expected_original=original)
+
+        self.assertEqual(len(self.processes.probes), probes)
+        configure.assert_not_called()
+        publish.assert_not_called()
+        self.assert_restored(original)
+        self.assertEqual(self.profile.read_bytes(), profile)
+
+    def test_warp_create_does_not_replace_a_routed_profile_after_failed_probes(self):
+        self.script_wgcf_download()
+        self.cli("warp", "create", processes=(1, 1), backups=1)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        installed = bypass_config.outbound_by_tag(config, "warp-out")
+        installed["settings"]["peers"][0]["endpoint"] = "192.0.2.9:2408"
+        self.path.write_text(json.dumps(config))
+        original = self.path.read_bytes()
+        profile = self.profile.read_bytes()
+
+        with (
+            mock.patch.object(warp, "ipv4_endpoint_candidates", return_value=[]),
+            mock.patch.object(warp, "_trace", return_value=("off", "")),
+            mock.patch.object(warp.time, "sleep"),
+        ):
+            failed = self.cli("warp", "create", code=1)
+        self.assertIn("Current WARP configuration was kept", failed.stderr)
+        self.assert_restored(original)
+        self.assertEqual(self.profile.read_bytes(), profile)
+
+    def test_warp_warning_follows_relay_settings_and_replaces_both_legacy_formats(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        original = self.path.read_bytes()
+        relay = {"tag": "relay", "protocol": "freedom", "settings": {"userLevel": 2},
+                 "proxySettings": {"tag": "warp-out"}}
+        for via_balancer in (False, True):
+            for legacy in ("direct", "warp-out"):
+                with self.subTest(via_balancer=via_balancer, legacy=legacy):
+                    config = json.loads(original)
+                    config["outbounds"].append(relay)
+                    marker = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+                    marker.clear()
+                    marker.update(bypass_config.clone_outbound_with_tag(
+                        bypass_config.outbound_by_tag(config, legacy), "geoip-warning-RU",
+                    ))
+                    if via_balancer:
+                        config["routing"]["balancers"] = [{"tag": "office", "selector": ["relay"]}]
+                        config["routing"]["rules"][-1] = {"network": "tcp,udp", "balancerTag": "office"}
+                    else:
+                        config["routing"]["rules"][-1]["outboundTag"] = "relay"
+                    self.path.write_text(json.dumps(config))
+                    diag = SimpleNamespace(context={"config": config, "server_env": self.box.env()})
+                    with self.assertRaisesRegex(RuntimeError, "Cannot confirm the shared warp-out route"):
+                        xray_test_command.check_geoip_warning_routing(diag)
+
+                    self.cli("warp", "enable", processes=(1, 1), backups=1)
+                    self.assert_warning("RU", "relay")
+                    geoip_warning.enable_region("RU")
+                    self.assert_warning("RU", "relay")
+                    diag.context["config"] = self.box.config()
+                    self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+
+    def test_warp_rejects_reachable_operator_peer_and_keeps_unreachable_copy(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        config = self.box.config()
+        installed = bypass_config.outbound_by_tag(config, "warp-out")
+        peer = bypass_config.clone_outbound_with_tag(installed, "office-peer")
+        relay = {"tag": "office-relay", "protocol": "freedom", "proxySettings": {"tag": "office-peer"}}
+        config["outbounds"].extend([peer, relay])
+        rule = {"type": "field", "domain": ["office.example"], "outboundTag": "office-relay"}
+        config["routing"]["rules"].insert(-1, rule)
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+
+        failure = self.cli("warp", "enable", code=1)
+        self.assertIn("working configuration would reach multiple outbounds", failure.stderr)
+        self.assert_restored(before)
+
+        config["routing"]["rules"].remove(rule)
+        config["routing"]["rules"].append(rule)
+        self.path.write_text(json.dumps(config))
+        resumed = self.box.run_cli("warp", "enable")
+        self.assertEqual(resumed.exit_code, 0, resumed.stderr)
+        self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "office-peer"), peer)
+        self.assertEqual(bypass_config.outbound_by_tag(self.box.config(), "office-relay"), relay)
+
+    def test_warp_enable_rejects_duplicate_peer_reached_by_effective_reverse_bridge(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        original = self.path.read_bytes()
+        for representation in ("canonical", "hex", "unpadded", "wrapped", "wrapped-padded-64", "wrapped-raw-64"):
+            with self.subTest(representation=representation):
+                config = json.loads(original)
+                installed = bypass_config.outbound_by_tag(config, "warp-out")
+                operator = bypass_config.clone_outbound_with_tag(installed, "office-peer")
+                if representation != "canonical":
+                    operator["protocol"] = "WireGuard"
+                    settings = operator["settings"]
+                    peer = settings["peers"][0]
+                    if representation == "hex":
+                        settings["secretKey"] = b64decode(settings["secretKey"]).hex()
+                        peer["publicKey"] = b64decode(peer["publicKey"]).hex()
+                    elif representation == "unpadded":
+                        settings["secretKey"] = settings["secretKey"].removesuffix("=")
+                        peer["publicKey"] = peer["publicKey"].removesuffix("=")
+                    else:
+                        key = peer["publicKey"]
+                        if representation != "wrapped-padded-64":
+                            key = key.removesuffix("=")
+                        count = 2 if representation == "wrapped" else 64 - len(key)
+                        line_breaks = ("\r\n" * count)[:count]
+                        peer["publicKey"] = key[:20] + line_breaks + key[20:]
+                config["outbounds"].append(operator)
+                config["reverse"] = {"bridges": [{"tag": "office-bridge"}]}
+                config["Reverse"] = {"Bridges": [{"Domain": "office.example"}]}
+                config["routing"]["rules"].insert(-1, {
+                    "type": "field", "inboundTag": ["office-bridge"], "outboundTag": "office-peer",
+                })
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                failure = self.cli("warp", "enable", code=1)
+
+                self.assertIn("working configuration would reach multiple outbounds", failure.stderr)
+                self.assert_restored(before)
+
+    def test_warp_create_cannot_activate_new_balancer_candidate_with_or_without_trace(self):
+        self.script_wgcf_download()
+        geoip_warning.enable_region("RU")
+        original = self.path.read_bytes()
+        for reverse_bridge in (False, True):
+            config = json.loads(original)
+            balancer = {"tag": "office", "selector": ["warp-out"]}
+            config["routing"]["balancers"] = [balancer]
+            rule = {"network": "tcp,udp", "balancerTag": "office"}
+            if reverse_bridge:
+                config["reverse"] = {"bridges": [{"tag": "office-bridge", "domain": "office.example"}]}
+                rule["inboundTag"] = ["office-bridge"]
+                balancer["fallbackTag"] = "direct"
+            config["routing"]["rules"].append(rule)
+            self.path.write_text(json.dumps(config))
+            before = self.path.read_bytes()
+            for state in ("on", "off"):
+                with (
+                    self.subTest(reverse_bridge=reverse_bridge, trace=state),
+                    mock.patch.object(warp, "_trace", return_value=(state, f"warp={state}")) as trace,
+                    mock.patch.object(warp.time, "sleep"),
+                ):
+                    failed = self.cli("warp", "create", code=1)
+                    self.assertIn("would activate warp-out", failed.stderr)
+                    self.assert_restored(before)
+                    self.assertTrue(trace.called)
+
+    def test_geoip_rejects_new_markers_selected_by_custom_balancers(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        original = self.path.read_bytes()
+        for common in (False, True):
+            with self.subTest(common=common):
+                config = json.loads(original)
+                if common:
+                    balancer = {"tag": "office", "selector": ["warp-out", "geoip-"]}
+                    config["routing"]["rules"][-1] = {"network": "tcp,udp", "balancerTag": "office"}
+                else:
+                    balancer = {"tag": "office", "selector": ["geoip-warning-"], "fallbackTag": "blocked"}
+                    config["routing"]["rules"].insert(-1, {"domain": ["office.example"], "balancerTag": "office"})
+                config["routing"]["balancers"] = [balancer]
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+                env = self.box.paths.server_env.read_bytes()
+                with self.assertRaisesRegex(ValidationError, "change the candidates of balancer office"):
+                    geoip_warning.enable_region("RU")
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_geoip_region_change_preserves_previously_reachable_bypass(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        env = self.box.paths.server_env.read_bytes()
+        records = self.box.db_rows("bypass_routes")
+        original = self.path.read_bytes()
+        for network in ("", "tcp", "udp"):
+            with self.subTest(network=network):
+                self.path.write_bytes(original)
+                self.insert_early_ru_rule_via_blocked_cn(network)
+                before = self.path.read_bytes()
+                message = "Cannot keep bypass-edge reachable for RU"
+                if network:
+                    message += f".*all {network.upper()} traffic"
+                with self.assertRaisesRegex(ValidationError, message):
+                    geoip_warning.enable_region("US")
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes"), records)
+
+    def test_geoip_region_change_accepts_previously_shadowed_protocol(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+        marker = bypass_config.outbound_by_tag(config, "geoip-warning-CN")
+        marker["protocol"] = "freedom"
+        self.path.write_text(json.dumps(config))
+
+        geoip_warning.enable_region("US")
+
+        self.assert_warning("RU", "bypass-edge")
+        self.assert_warning("US", "warp-out")
+
+    def test_geoip_region_change_does_not_open_previously_blocked_tcp_port(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        for other_tcp_goes_direct, scoped in ((False, False), (True, False), (False, True)):
+            with self.subTest(other_tcp_goes_direct=other_tcp_goes_direct, scoped=scoped):
+                self.path.write_bytes(original)
+                config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+                rules = config["routing"]["rules"]
+                early = next(rule for rule in rules if rule.get("ip") == ["geoip:ru"]
+                             and rule.get("outboundTag") == "geoip-warning-CN")
+                early["port"] = "443"
+                if scoped:
+                    early["inboundTag"] = [config["inbounds"][-1]["tag"]]
+                if other_tcp_goes_direct:
+                    rules.insert(rules.index(early) + 1, {
+                        "type": "field", "ip": ["geoip:ru"], "network": "tcp", "outboundTag": "direct",
+                    })
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                with self.assertRaisesRegex(ValidationError, "previously blocked TCP traffic"):
+                    geoip_warning.enable_region("US")
+
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_geoip_region_change_preserves_block_for_destination_ip_filter(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        routes = self.box.db_rows("bypass_routes")
+        for network, addresses in (("tcp", ["geoip:!private"]), ("udp", ["203.0.113.0/24"])):
+            with self.subTest(network=network, addresses=addresses):
+                self.path.write_bytes(original)
+                config = self.insert_early_ru_rule_via_blocked_cn(network)
+                rules = config["routing"]["rules"]
+                early = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-CN")
+                early.update(ip=addresses, port="443")
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                with self.assertRaisesRegex(ValidationError, f"previously blocked {network.upper()} traffic"):
+                    geoip_warning.enable_region("US")
+
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes"), routes)
+
+    def test_geoip_region_change_accepts_ip_rule_already_covered_by_earlier_block(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        for covering, covered in (
+            (["geoip:!private"], ["geoip:!private"]),
+            (["203.0.113.0/24"], ["203.0.113.0/25"]),
+            (["2001:db8::/48"], ["2001:db8:0:1::1", "2001:db8:0:2::/64"]),
+            (["203.0.113.0/25", "203.0.113.128/25", "2001:db8::/32"], ["2001:0db8::abcd", "203.0.113.0/24"]),
+            (["203.0.113.33/24"], ["203.0.113.128/25"]),
+            (["192.0.2.17"], ["::ffff:192.0.2.17"]),
+            ([" 203.0.113.33 /24"], ["203.0.113.128/25"]),
+            (["[2001:db8::]/48"], ["[ 2001:db8:0:1::1 ]"]),
+            (["[::ffff:203.0.113.33]/24"], ["203.0.113.128/25"]),
+            (["192.0.2.17/"], ["192.0.2.17"]),
+        ):
+            with self.subTest(covering=covering, covered=covered):
+                self.path.write_bytes(original)
+                self.box.paths.server_env.write_bytes(env)
+                config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+                rules = config["routing"]["rules"]
+                early = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-CN")
+                early.update(ip=covered, port="443")
+                block = {**early, "ip": covering, "outboundTag": "blocked"}
+                rules.insert(rules.index(early), block)
+                self.path.write_text(json.dumps(config))
+
+                geoip_warning.enable_region("US")
+
+                after = self.box.config()["routing"]["rules"]
+                self.assertLess(after.index(block), after.index(early))
+                self.assert_warning("RU", "bypass-edge")
+                self.assert_warning("US", "warp-out")
+
+    def test_geoip_region_change_rejects_when_earlier_ip_rule_only_partly_covers_block(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        original = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        routes = self.box.db_rows("bypass_routes")
+        for covering, covered, extra in (
+            (["203.0.113.0/25"], ["203.0.113.0/24"], {}),
+            (["203.0.113.0/24", "2001:db8::/64"], ["203.0.113.1", "2001:db8:0:1::/64"], {}),
+            (["203.0.113.0/24"], ["203.0.113.0/25", "geoip:!private"], {}),
+            (["geoip:private", "203.0.113.0/24"], ["203.0.113.0/25"], {}),
+            (["::/0"], ["::ffff:203.0.113.5"], {}),
+            (["203.0.113.0/24"], ["203.0.113.0/25"], {"port": "443"}),
+            (["203.0.113.0/24"], ["203.0.113.0/25"], {"inboundTag": ["office"]}),
+        ):
+            with self.subTest(covering=covering, covered=covered, extra=extra):
+                self.path.write_bytes(original)
+                config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+                rules = config["routing"]["rules"]
+                early = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-CN")
+                early.update(ip=covered, port="443-444")
+                block = {**early, **extra, "ip": covering, "outboundTag": "blocked"}
+                rules.insert(rules.index(early), block)
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                with self.assertRaisesRegex(ValidationError, "previously blocked TCP traffic"):
+                    geoip_warning.enable_region("US")
+
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("bypass_routes"), routes)
+
+    def test_geoip_region_change_checks_ip_rule_after_conditional_bypass_marker(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+        rules = config["routing"]["rules"]
+        early = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-CN")
+        early.update(ip=["geoip:!private"], port="443")
+        earlier_bypass = {**early, "port": "80", "outboundTag": "geoip-warning-RU"}
+        rules.insert(rules.index(early), earlier_bypass)
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "previously blocked TCP traffic"):
+            geoip_warning.enable_region("US")
+
+        self.assert_restored(before)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+        earlier_bypass["port"] = "443"
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("US")
+        applied = self.box.config()
+        after = applied["routing"]["rules"]
+        self.assertLess(after.index(earlier_bypass), after.index(early))
+        self.assertEqual(bypass_config.outbound_by_tag(applied, "geoip-warning-RU"),
+                         {**bypass_config.outbound_by_tag(applied, "bypass-edge"), "tag": "geoip-warning-RU"})
+
+    def test_geoip_region_change_preserves_block_through_balancer_without_effective_fallback(self):
+        self.script_wgcf_download()
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.add_bypass("RU")
+        config = self.insert_early_ru_rule_via_blocked_cn("tcp")
+        rules = config["routing"]["rules"]
+        early = next(rule for rule in rules if rule.get("outboundTag") == "geoip-warning-CN")
+        early.pop("outboundTag")
+        early.update(ip=["geoip:!private"], port="443", balancerTag="office-policy")
+        config["observatory"] = {"subjectSelector": ["direct"]}
+        policy = {"tag": "office-policy", "selector": ["geoip-warning-CN"], "fallbackTag": "direct"}
+        config["routing"]["balancers"] = [policy]
+        env = self.box.paths.server_env.read_bytes()
+        for strategy in ("random", "roundRobin"):
+            with self.subTest(strategy=strategy):
+                policy["strategy"] = {"type": strategy}
+                self.path.write_text(json.dumps(config))
+                before = self.path.read_bytes()
+
+                with self.assertRaisesRegex(ValidationError, "previously blocked TCP traffic"):
+                    geoip_warning.enable_region("US")
+
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+        policy["selector"] = ["no-matching-outbound"]
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("US")
+        self.assert_warning("RU", "bypass-edge")
+        self.assert_warning("US", "warp-out")
+
+    def test_warp_probe_requires_wireguard_and_positive_cloudflare_trace(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        config = self.box.config()
+        config["outbounds"].append({"tag": "warp-out", "protocol": "freedom"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        start = len(self.processes.probes)
+        failed = self.cli("warp", "test", code=1)
+        self.assertIn("requires a WireGuard peer", failed.stderr)
+        self.assertEqual(len(self.processes.probes), start)
+        self.assert_restored(before)
+
+        self.cli("warp", "remove", processes=(1, 1), backups=1)
+        self.processes.script({curl(10809, TRACE): self.processes.ok("ip=192.0.2.10\nwarp=off\n")})
+        before = self.path.read_bytes()
+        failed = self.cli("warp", "test", code=1)
+        self.assertIn("Cloudflare trace did not confirm WARP", failed.stderr)
+        self.assert_restored(before)
+
+    def test_warp_test_and_enable_accept_imported_wireguard_peers_field(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        config = self.box.config()
+        installed = bypass_config.outbound_by_tag(config, "warp-out")
+        installed["settings"]["Peers"] = installed["settings"].pop("peers")
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+
+        self.cli("warp", "test")
+        self.assert_restored(before)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assertIn("peers", bypass_config.outbound_by_tag(self.box.config(), "warp-out")["settings"])
+
+    def test_multiple_regions_survive_warp_changes_and_disable_in_one_operation(self):
+        self.add_cascade("north")
+        self.add_bypass("DE")
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.outbound_by_tag(config, "cascade-north"))
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        self.path.write_text(json.dumps(config))
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        for action, source in (("enable", "warp-out"), ("disable", "cascade-north"), ("remove", "cascade-north")):
+            with self.subTest(action=action):
+                self.cli("warp", action, processes=(1, 1), backups=1)
+                for region in ("RU", "US"):
+                    self.assert_warning(region, source)
+                diag = SimpleNamespace(context={"config": self.box.config(), "server_env": self.box.env()})
+                self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+                diag.context["server_env"] = {**self.box.env(), WARNING_CODE: ""}
+                self.assertIn("enabled for RU, US", xray_test_command.check_geoip_warning_routing(diag))
+        self.cli("cascade", "--disable", processes=(1, 1), backups=1)
+        diag.context["config"] = self.box.config()
+        self.assert_warning("US", "direct")
+        self.assertIn("enabled for RU", xray_test_command.check_geoip_warning_routing(diag))
+
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.disable_region()
+        self.assertEqual(bypass_config.warning_tags(self.box.config()), ["geoip-warning-DE"])
+        self.assert_warning("DE", "bypass-edge")
+        self.assertEqual(self.box.env()[WARNING_CODE], "")
+        geoip_warning.require_compatible_markers(None, self.box.config())
+        self.cli("bypass", "disable", "edge", processes=(1, 1), backups=1)
+        self.assertEqual(self.box.config()["routing"]["domainStrategy"], "AsIs")
+
+    def test_geoip_disable_refuses_effective_operator_link_to_second_region(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        bypass_config.ensure_geoip_warning_outbound(config, "US", bypass_config.outbound_by_tag(config, "direct"))
+        bypass_config.ensure_geoip_warning_rule(config, "US")
+        config["outbounds"].append({
+            "tag": "office-relay", "protocol": "freedom",
+            "proxySettings": {"tag": "geoip-warning-US"}, "ProxySettings": {},
+        })
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "Cannot remove geoip-warning-US"):
+            geoip_warning.disable_region()
+        self.assert_restored(before)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_geoip_disable_removes_selected_orphan_and_preserves_bypass(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != "geoip-warning-RU"
+        ]
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        config["outbounds"].append({
+            "tag": "office-relay", "protocol": "freedom",
+            "proxySettings": {"tag": "geoip-warning-RU"}, "ProxySettings": {},
+        })
+        self.path.write_text(json.dumps(config))
+        conflicted = self.path.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "Cannot remove geoip-warning-RU"):
+            geoip_warning.disable_region()
+        self.assert_restored(conflicted)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+        self.path.write_bytes(before)
+        self.add_bypass("DE")
+        geoip_warning.disable_region()
+        self.assertEqual(bypass_config.warning_tags(self.box.config()), ["geoip-warning-DE"])
+        self.assert_warning("DE", "bypass-edge")
+        self.assertEqual(self.box.env()[WARNING_CODE], "")
+
+    def test_geoip_disable_restores_strategy_after_removing_last_selected_orphan(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != "geoip-warning-RU"
+        ]
+        self.path.write_text(json.dumps(config))
+
+        geoip_warning.disable_region()
+
+        self.assertEqual(bypass_config.warning_tags(self.box.config()), [])
+        self.assertEqual(self.box.config()["routing"]["domainStrategy"], "AsIs")
+        self.assertEqual(self.box.env()[WARNING_CODE], "")
+
+    def test_geoip_disable_preserves_orphan_used_by_effective_observer_prefix(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        tag = "geoip-warning-RU"
+        config["routing"]["rules"] = [rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != tag]
+        env = self.box.paths.server_env.read_bytes()
+        for name, alias, settings in (
+            ("observatory", "Observatory", {}),
+            ("burstObservatory", "BurstObservatory", {"pingConfig": {"interval": "1m"}}),
+        ):
+            for first, last in (([tag], {}), (["geoip-warning-"], {"SubjectSelector": [None]}), ([""], {})):
+                with self.subTest(observer=name, first=first, last=last):
+                    candidate = {**config, name: {**settings, "subjectSelector": first}, alias: last}
+                    self.path.write_text(json.dumps(candidate))
+                    before = self.path.read_bytes()
+
+                    with self.assertRaisesRegex(ValidationError, f"Cannot remove {tag}.*subjectSelector"):
+                        geoip_warning.disable_region()
+
+                    self.assert_restored(before)
+                    self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_geoip_disable_removes_orphan_when_effective_observer_prefix_uses_other_outbound(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != "geoip-warning-RU"
+        ]
+        observers = {
+            "burstObservatory": {"subjectSelector": ["geoip-warning-"], "pingConfig": {"interval": "1m"}},
+            "BurstObservatory": {"SubjectSelector": ["direct"]},
+        }
+        self.path.write_text(json.dumps({**config, **observers}))
+
+        geoip_warning.disable_region()
+
+        after = self.box.config()
+        self.assertEqual({key: after[key] for key in observers}, observers)
+        self.assertEqual(bypass_config.warning_tags(after), [])
+        self.assertEqual(self.box.env()[WARNING_CODE], "")
+
+    def test_geoip_disable_refuses_selected_orphan_with_ambiguous_outbound_array(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != "geoip-warning-RU"
+        ]
+        config["Outbounds"] = [None] * len(config["outbounds"])
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "Cannot confirm ownership of GeoIP outbound geoip-warning-RU"):
+            geoip_warning.disable_region()
+        self.assert_restored(before)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_geoip_disable_does_not_claim_custom_orphan_by_region_alone(self):
+        geoip_warning.enable_region("RU")
+        config = self.box.config()
+        config["routing"]["rules"] = [
+            rule for rule in config["routing"]["rules"] if rule.get("outboundTag") != "geoip-warning-RU"
+        ]
+        bypass_config.outbound_by_tag(config, "geoip-warning-RU")["settings"] = {
+            "redirect": "192.0.2.5:8443",
+        }
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+
+        with self.assertRaisesRegex(ValidationError, "Cannot confirm ownership of GeoIP outbound geoip-warning-RU"):
+            geoip_warning.disable_region()
+
+        self.assert_restored(before)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_legacy_warp_restoration_refuses_unsafe_catchall_and_preserves_implicit_asis(self):
+        self.add_cascade("north")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        config = json.loads(self.use_implicit_warp_route())
+        config["routing"]["domainStrategy"] = "IPIfNonMatch"
+        config["routing"]["rules"].append({"type": "field", "ip": ["203.0.113.7"], "outboundTag": "blocked"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        for action in ("disable", "remove"):
+            with self.subTest(action=action):
+                failed = self.cli("warp", action, code=1)
+                self.assertIn("IPIfNonMatch must retain IP routing rules", failed.stderr)
+                self.assert_restored(before)
+                self.assertEqual(self.warp_history(), '"cascade-north"')
+
+        config["routing"].pop("domainStrategy")
+        implicit = json.dumps(config)
+        self.path.write_text(implicit)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assertNotIn("domainStrategy", self.box.config()["routing"])
+        self.path.write_text(implicit)
+        self.cli("warp", "disable", processes=(1, 1), backups=1)
+        self.assertNotIn("domainStrategy", self.box.config()["routing"])
+        self.assertEqual(cascade_config.effective_catchall_tag(self.box.config()), "cascade-north")
+
+    def test_geoip_preserves_legacy_default_strategy_and_refuses_unsafe_catchall(self):
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        original = self.use_implicit_warp_route()
+        config = json.loads(original)
+        config["routing"].pop("domainStrategy")
+        self.path.write_text(json.dumps(config))
+        geoip_warning.enable_region("RU")
+        self.assertEqual(self.box.env()[PREVIOUS_STRATEGY], "AsIs")
+        geoip_warning.disable_region()
+        self.assertEqual(self.box.config()["routing"]["domainStrategy"], "AsIs")
+
+        config = json.loads(original)
+        config["routing"]["domainStrategy"] = "IPIfNonMatch"
+        config["routing"]["rules"].append({"type": "field", "ip": ["10.0.0.7"], "outboundTag": "blocked"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        env = self.box.paths.server_env.read_bytes()
+        with self.assertRaisesRegex(ValidationError, "IPIfNonMatch must retain IP routing rules"):
+            geoip_warning.enable_region("RU")
+        self.assert_restored(before)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+
+    def test_legacy_route_writes_check_strategy_saved_before_active_geoip(self):
+        self.add_cascade("north")
+        self.add_cascade("south")
+        self.add_bypass("DE")
+        self.profile.parent.mkdir(exist_ok=True)
+        self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        geoip_warning.enable_region("RU")
+        config = json.loads(self.use_implicit_warp_route())
+        config["routing"]["rules"].insert(1, {"type": "field", "ip": ["203.0.113.7"], "outboundTag": "blocked"})
+        self.path.write_text(json.dumps(config))
+        before = self.path.read_bytes()
+        values = self.box.env()
+        values[PREVIOUS_STRATEGY] = "IPIfNonMatch"
+        settings.write_env(values)
+        env = self.box.paths.server_env.read_bytes()
+        records = self.box.db_rows("manager_metadata", "cascade_routes", "bypass_routes")
+
+        for family, args in (
+            ("warp", ("enable",)), ("warp", ("disable",)), ("warp", ("remove",)),
+            ("cascade", ("use", "north")), ("cascade", ("remove", "south")), ("cascade", ("--disable",)),
+            ("bypass", ("disable", "edge")),
+        ):
+            with self.subTest(family=family, args=args):
+                failed = self.cli(family, *args, code=1)
+                self.assertIn("IPIfNonMatch must retain IP routing rules", failed.stderr)
+                self.assert_restored(before)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), env)
+                self.assertEqual(self.box.db_rows("manager_metadata", "cascade_routes", "bypass_routes"), records)
+
+        values[PREVIOUS_STRATEGY] = "AsIs"
+        settings.write_env(values)
+        self.cli("warp", "enable", processes=(1, 1), backups=1)
+        self.assert_warning("RU", "warp-out")
+
     def legacy_warp_warning_config(self):
         self.add_bypass("DE")
         self.profile.parent.mkdir(exist_ok=True)
@@ -2714,7 +3662,10 @@ class RoutingT6Tests(TestCase):
         geoip_warning.enable_region("RU")
         self.assert_warning("RU", "warp-out")
         config = self.box.config()
-        stale = bypass_config.outbound_by_tag(config, "geoip-warning-RU")
+        stale = bypass_config.clone_outbound_with_tag(
+            bypass_config.outbound_by_tag(config, "warp-out"), "geoip-warning-RU",
+        )
+        config["outbounds"][-1] = stale
         stale["settings"]["peers"][0]["endpoint"] = "previous.example:2408"
         custom = {**bypass_config.outbound_by_tag(config, "direct"), "sendThrough": "0.0.0.0"}
         bypass_config.ensure_geoip_warning_outbound(config, "US", custom)
@@ -4264,7 +5215,7 @@ class RoutingT6Tests(TestCase):
         self.assertEqual(clients.load_db_sql(), db)
         switch.assert_not_called()
 
-    def test_geoip_menu_clones_warp_when_a_cascade_is_configured(self):
+    def test_geoip_menu_uses_shared_warp_when_a_cascade_is_configured(self):
         self.add_cascade("north")
         self.profile.parent.mkdir(exist_ok=True)
         self.profile.write_bytes((FIXTURES / "wgcf-profile.conf").read_bytes())

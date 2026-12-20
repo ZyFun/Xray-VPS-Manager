@@ -1,11 +1,12 @@
 """Настройка GeoIP-предупреждений с компенсацией server.env."""
 
+from copy import deepcopy
 import hashlib
 import sys
 
 from xray_vps_manager.core import process, settings
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import Cancelled, ConflictError, StateError
+from xray_vps_manager.core.errors import Cancelled, ConflictError, StateError, ValidationError
 from xray_vps_manager.core.locks import launched_by_manager_update, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -47,12 +48,24 @@ if (Path(bypass.__file__).resolve() != (root / "xray/bypass.py").resolve()
         or not callable(bypass.sync_client_warnings)
         or not callable(geoip.select_client_markers)):
     sys.exit(1)
+if sys.argv[2] == "shared-warp":
+    from xray_vps_manager.xray import warp
+    outbound = warp.warp_outbound_from_profile({
+        "secretKey": "synthetic-private-key", "peers": [{"publicKey": "synthetic-public-key"}],
+    })
+    config = {"outbounds": [outbound]}
+    bypass.ensure_geoip_warning_outbound(config, "RU", outbound)
+    expected = {"tag": ordinary, "protocol": "freedom", "proxySettings": {"tag": "warp-out"}}
+    if config["outbounds"][-1] != expected or not bypass.warning_matches_active_ordinary_outbound(config, expected):
+        sys.exit(1)
 """
 
 
 def require_compatible_markers(package, config):
     """Под manager.lock исключить потерю поддержки клиентских маршрутов при смене пакета."""
-    if not (
+    shared_warp = any(bypass.is_shared_warp_marker(item)
+                      for item in xray_config.probe_outbounds(config))
+    if not shared_warp and not (
         any(bypass.client_warning_region(xray_config.json_string_field(item, "tag"))
             for item in xray_config.json_field(config, "outbounds") or ())
         or any(bypass.client_warning_region(xray_config.json_string_field(rule, "outboundTag"))
@@ -61,11 +74,12 @@ def require_compatible_markers(package, config):
     ):
         return
     if package is not None and (package / "xray" / "geoip.py").is_file():
-        result = process.run([sys.executable, "-I", "-B", "-c", _CHECK_MARKERS, str(package)], timeout=20)
+        mode = "shared-warp" if shared_warp else "client"
+        result = process.run([sys.executable, "-I", "-B", "-c", _CHECK_MARKERS, str(package), mode], timeout=20)
         if not result.returncode:
             return
     raise ConflictError(
-        "Целевой пакет не подтвердил поддержку клиентских маркеров GeoIP. "
+        "Целевой пакет не подтвердил поддержку действующих маркеров GeoIP. "
         "Выберите совместимую копию или выключите самостоятельные предупреждения GeoIP "
         "в текущем менеджере и повторите операцию."
     )
@@ -146,35 +160,63 @@ def sync_geoip_warning_outbounds(config, warn=None, *, previous_balancer=None, r
     return changed
 
 
+def restored_domain_strategy(config: dict) -> str:
+    return bypass.geoip_restored_strategy(config, settings.read_env())
+
+
+def preserve_legacy_warp_default(config: dict) -> None:
+    if bypass.warp_is_default_outbound(config):
+        bypass.preserve_legacy_warp_default(config, restored_strategy=restored_domain_strategy(config))
+
+
 def configure_warning(
     config: dict, code: str, values: dict[str, str], *, enabled_routes: dict[str, dict] | None = None,
 ) -> None:
     """Обновить маршрут предупреждения и соответствующие значения server.env."""
+    before = deepcopy(config) if enabled_routes else None
+    bypass.preserve_legacy_warp_default(config, restored_strategy=bypass.geoip_restored_strategy(config, values))
+    uses_warp = bypass.ordinary_warning_uses_warp(config)
     previous = values.get("ACTIVITY_XRAY_GEOIP_WARNING_CODE", "")
     had_geoip_rules = bypass.has_geoip_dependent_rules(config)
     if code:
         code = bypass.normalize_region_code(code)
         # До удаления прежнего правила отличаем старую установку без истории.
         bypass.ensure_geoip_domain_strategy(config, values)
-    if previous and previous.upper() != code.upper() and not bypass.configured_bypass_for_warning(
-        config, previous, enabled_routes=enabled_routes,
-    ):
-        bypass.remove_geoip_warning_route(config, previous)
+    rules = xray_config.effective_routing_field(config, "rules") or ()
+    tags = set(bypass.warning_tags(config))
+    if not code and previous:
+        selected_tag = f"{bypass.GEOIP_WARNING_OUTBOUND_PREFIX}{previous.upper()}"
+        for outbound in xray_config.probe_outbounds(config):
+            if xray_config.json_string_field(outbound, "tag") == selected_tag:
+                tags.add(selected_tag)
+                break
+    for tag in sorted(tags):
+        try:
+            region = bypass.region_from_geoip_warning_tag(tag)
+        except ValueError:
+            continue
+        if code and (region != previous.upper() or region == code):
+            continue
+        selected = not code and region == previous.upper() and tag == bypass.geoip_warning_tag(region)
+        has_rule = any(bypass.is_geoip_warning_rule_for_region(rule, region) for rule in rules)
+        if ((selected or has_rule)
+                and not bypass.enabled_route_for_region(enabled_routes, region)
+                and not bypass.configured_bypass_for_warning(config, region, enabled_routes=enabled_routes)):
+            if not has_rule and not bypass.matches_managed_orphan_warning(config, tag):
+                raise ValidationError(f"Cannot confirm ownership of GeoIP outbound {tag}.")
+            had_geoip_rules = bypass.remove_geoip_warning_route(config, region) or had_geoip_rules
     if code:
         source = bypass.warning_source_outbound(config, code, enabled_routes=enabled_routes)
         bypass.ensure_geoip_warning_outbound(config, code, source)
         bypass.ensure_geoip_warning_rule(config, code)
     else:
-        if not previous:
-            for tag in bypass.warning_tags(config):
-                try:
-                    region = bypass.region_from_geoip_warning_tag(tag)
-                except ValueError:
-                    continue
-                if not bypass.configured_bypass_for_warning(config, region, enabled_routes=enabled_routes):
-                    bypass.remove_geoip_warning_route(config, region)
         bypass.restore_geoip_domain_strategy_if_unused(config, values, had_geoip_rules=had_geoip_rules)
-    bypass.sync_client_warnings(config, enabled_routes=enabled_routes)
+    if (uses_warp or bypass.ordinary_warning_uses_warp(config)) and bypass.warning_tags(config):
+        bypass.sync_geoip_warning_outbounds(config, enabled_routes=enabled_routes, check_dependencies=True)
+    else:
+        bypass.sync_client_warnings(config, enabled_routes=enabled_routes)
+    if before is not None:
+        bypass.ensure_retained_bypass_routes_reachable(config, before, enabled_routes.values())
     values["ACTIVITY_XRAY_GEOIP_WARNING_CODE"] = code
 
 
