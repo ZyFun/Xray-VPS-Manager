@@ -1,4 +1,4 @@
-"""Raw Xray log rotation managed by Xray VPS Manager."""
+"""Файлы журналов Xray и синхронизация error.log."""
 
 from __future__ import annotations
 
@@ -6,30 +6,20 @@ import gzip
 import os
 import re
 import shutil
-import subprocess
 from contextlib import nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from xray_vps_manager.activity import repository
-from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, ERROR_LOG_PATH
-from xray_vps_manager.core import systemd
-from xray_vps_manager.core.access_log_files import (
-    compact_traffic_archives, next_traffic_archive_stamp, prepare_traffic_archive_removal, retain_traffic_archive,
-    seal_traffic_archives,
-)
-from xray_vps_manager.core.errors import LockTimeout
-from xray_vps_manager.core.locks import activity_lock, manager_lock, traffic_lock
-from xray_vps_manager.core.time import manager_timezone
+from xray_vps_manager.core.access_log_files import prepare_traffic_archive_removal, retain_traffic_archive
+from xray_vps_manager.core.locks import traffic_lock
 from xray_vps_manager.core.paths import paths
+from xray_vps_manager.core.time import manager_timezone
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 
-RAW_LOG_ROTATION_STATE_KEY = "xrayRawLogRotation.state"
-MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES = 64 * 1024 * 1024
 ERROR_LOG_OFFSET_NAME = "xray-error-log"
 XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
@@ -57,52 +47,6 @@ def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[s
             return handle.read().decode("utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return []
-
-
-def _rotate_time_parts(value: str) -> tuple[int, int]:
-    hour, minute = value.split(":", 1)
-    return int(hour), int(minute)
-
-
-def raw_log_on_calendar(env: dict[str, str] | None = None, *,
-                        on_warning: Callable[[str], None] | None = None) -> str:
-    values = env or settings.server_env_values()
-    suffix = systemd.calendar_timezone_suffix(values, on_warning)
-    return rotation_calendar(values, suffix)
-
-
-def rotation_calendar(env: dict[str, str], timezone_suffix: str) -> str:
-    return f"*-*-* {settings.raw_log_rotate_time(env)}:00{timezone_suffix}"
-
-
-def next_rotation_label(now: datetime | None = None) -> str:
-    tzinfo, timezone_label = manager_timezone()
-    current = now or datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    local = current.astimezone(tzinfo)
-    rotate_hour, rotate_minute = _rotate_time_parts(settings.raw_log_rotate_time())
-    next_run = local.replace(hour=rotate_hour, minute=rotate_minute, second=0, microsecond=0)
-    if local >= next_run:
-        next_run = next_run + timedelta(days=1)
-    return f"{next_run.strftime('%Y-%m-%d %H:%M:%S')} {timezone_label}"
-
-
-def _load_state() -> dict:
-    if not database.database_file_exists():
-        return {}
-    try:
-        with database.session(database.database_path()) as connection:
-            return sqlite_activity.get_metadata_json(connection, RAW_LOG_ROTATION_STATE_KEY)
-    except Exception:
-        return {}
-
-
-def _save_state(state: dict) -> None:
-    if not database.database_file_exists():
-        return
-    with database.write_session(database.database_path()) as connection:
-        sqlite_activity.set_metadata_json(connection, RAW_LOG_ROTATION_STATE_KEY, state)
 
 
 def _load_error_offset(connection) -> dict:
@@ -217,21 +161,6 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
     except OSError as exc:
         emit(f"Cannot read Xray error log: {exc}")
         return 1
-
-
-def rotation_due(now: datetime | None = None, state: dict | None = None) -> tuple[bool, str, str]:
-    tzinfo, timezone_label = manager_timezone()
-    current = now or datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    local = current.astimezone(tzinfo)
-    rotate_hour, rotate_minute = _rotate_time_parts(settings.raw_log_rotate_time())
-    rotate_at = local.replace(hour=rotate_hour, minute=rotate_minute, second=0, microsecond=0)
-    local_date = local.date().isoformat()
-    state = state if state is not None else _load_state()
-    if state.get("lastRunDate") == local_date:
-        return False, local_date, timezone_label
-    return local >= rotate_at, local_date, timezone_label
 
 
 def _ensure_log_file(path: Path) -> None:
@@ -359,153 +288,7 @@ def prune_rotated_logs(path: Path, retention_days: int, now: datetime | None = N
     return removed
 
 
-def restart_xray() -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["systemctl", "try-restart", "xray.service"],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-
-def record_rotation_error(message: str, *, raw_line: str = "") -> None:
-    repository.record_xray_error_for_write(
-        {
-            "event_time": activity_time.utc_stamp(),
-            "level": "error",
-            "source": "manager",
-            "component": "xray-logrotate",
-            "message": message,
-            "raw_line": raw_line or message,
-        }
-    )
-
-
-def drain_logs_before_rotation(log: Callable[[str], None] | None = None) -> int:
-    emit = log or (lambda _message: None)
-    try:
-        from xray_vps_manager.activity import sync as activity_sync
-
-        activity_result = activity_sync.sync_activity(emit)
-        error_result = sync_error_log(emit)
-    except Exception as exc:
-        record_rotation_error("raw log rotation pre-sync failed", raw_line=f"{exc}; rotation continues")
-        emit(f"ERROR: raw log rotation pre-sync failed: {exc}")
-        return 1
-    if activity_result or error_result:
-        detail = f"activity sync={activity_result}, error sync={error_result}"
-        record_rotation_error("raw log rotation pre-sync failed", raw_line=f"{detail}; rotation continues")
-        emit(f"ERROR: raw log rotation pre-sync failed: {detail}")
-        return 1
-    return 0
-
-
-def rotate_raw_logs(
-    *,
-    only_if_due: bool = False,
-    log: Callable[[str], None] | None = None,
-) -> int:
-    emit = log or (lambda _message: None)
-    purpose = "rotate-raw-logs"
-    due, local_date, timezone_label = rotation_due()
-    if only_if_due and not due:
-        emit(f"Raw log rotation is not due yet for {local_date} ({timezone_label}).")
-        return 0
-    try:
-        # Удаление клиента берёт эти блокировки в том же порядке.
-        # Читаем хвост после ожидания, чтобы новые строки не остались только в архиве.
-        with manager_lock(purpose=purpose), activity_lock(purpose=purpose):
-            state = _load_state()
-            due, local_date, timezone_label = rotation_due(state=state)
-            if only_if_due and not due:
-                emit(f"Raw log rotation is not due yet for {local_date} ({timezone_label}).")
-                return 0
-            pre_sync_failed = bool(drain_logs_before_rotation(emit))
-            if pre_sync_failed:
-                emit(
-                    "WARN: rotating anyway; unread log lines stay only in the rotated archives "
-                    "(backfill restores detailed events from them, but not counters or alerts)."
-                )
-            stamp = next_traffic_archive_stamp(ACCESS_LOG_PATH, datetime.now(timezone.utc))
-            rotated = []
-            for path in (ACCESS_LOG_PATH, ERROR_LOG_PATH):
-                result = rotate_file(path, stamp)
-                if result:
-                    rotated.append(result)
-            restart = restart_xray()
-            restart_ok = restart.returncode == 0
-            with traffic_lock(purpose=purpose):
-                seal_traffic_archives(ACCESS_LOG_PATH, include_latest=restart_ok)
-            removed_access = prune_rotated_logs(ACCESS_LOG_PATH, settings.xray_access_log_retention_days())
-            removed_error = prune_rotated_logs(ERROR_LOG_PATH, settings.xray_error_log_retention_days())
-            compact_problem = None
-            try:
-                compact_traffic_archives(ACCESS_LOG_PATH, MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES)
-            except OSError as exc:
-                compact_problem = str(exc)
-                record_rotation_error("access log compaction failed", raw_line=compact_problem)
-            state.update(
-                {
-                    "lastRunDate": local_date,
-                    "lastRunAt": activity_time.utc_stamp(),
-                    "lastTimezone": timezone_label,
-                    "lastRotatedFiles": [str(path) for path in rotated],
-                    "lastRemovedAccessArchives": removed_access,
-                    "lastRemovedErrorArchives": removed_error,
-                    "lastRestartOk": restart_ok,
-                }
-            )
-            if not restart_ok:
-                raw = (restart.stdout or "") + (restart.stderr or "")
-                state["lastError"] = raw.strip() or "systemctl try-restart xray.service failed"
-                record_rotation_error("systemctl try-restart xray.service failed", raw_line=state["lastError"])
-            elif compact_problem:
-                state["lastError"] = compact_problem
-            else:
-                state.pop("lastError", None)
-            _save_state(state)
-    except LockTimeout as exc:
-        emit(f"ERROR: raw log rotation postponed: {exc}")
-        return exc.exit_code
-    except OSError as exc:
-        record_rotation_error(f"raw log rotation failed: {exc}", raw_line=str(exc))
-        emit(f"ERROR: raw log rotation failed: {exc}")
-        return 1
-
-    emit(f"Rotated raw logs: {len(rotated)} files.")
-    emit(f"Pruned access archives: {removed_access}")
-    emit(f"Pruned error archives: {removed_error}")
-    if compact_problem:
-        emit(f"ERROR: access log compaction failed: {compact_problem}")
-    if restart_ok:
-        emit("Xray try-restart completed.")
-        if pre_sync_failed:
-            emit("ERROR: raw logs were rotated, but pre-sync failed (see the pre-sync error above).")
-            return 1
-        return int(bool(compact_problem))
-    emit("ERROR: Xray try-restart failed. Details were written to xray_error_events.")
-    return 1
-
-
-def raw_log_rows() -> list[list[object]]:
-    state = _load_state()
-    return [
-        ["access.log", f"{ACCESS_LOG_PATH} ({_size_label(ACCESS_LOG_PATH)})"],
-        ["error.log", f"{ERROR_LOG_PATH} ({_size_label(ERROR_LOG_PATH)})"],
-        ["Access retention", f"{settings.xray_access_log_retention_days()} days"],
-        ["Error retention", f"{settings.xray_error_log_retention_days()} days"],
-        ["Rotate time", settings.raw_log_rotate_time()],
-        ["Timezone", settings.server_env_values().get("MANAGER_TIMEZONE") or "server local time"],
-        ["Timer OnCalendar", raw_log_on_calendar()],
-        ["Next rotation", next_rotation_label()],
-        ["Last rotation", state.get("lastRunAt") or "never"],
-        ["Last restart", "ok" if state.get("lastRestartOk") else state.get("lastError", "unknown")],
-        ["Backfill access range", raw_log_timestamp_range_label()],
-    ]
-
-
-def _size_label(path: Path) -> str:
+def size_label(path: Path) -> str:
     if not path.exists():
         return "missing"
     return _format_size(path.stat().st_size)
