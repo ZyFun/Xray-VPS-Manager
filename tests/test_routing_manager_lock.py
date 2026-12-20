@@ -47,6 +47,7 @@ REPO_ROOT = TESTS_DIR.parent
 PACKAGE_DIR = REPO_ROOT / "xray_vps_manager"
 VLESS_LINK = "vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&security=none&type=tcp#Example"
 WARP_ENDPOINT = "engage.cloudflareclient.com:2408"
+WARP_TEST_KEY = base64.b64encode(bytes(range(32))).decode()
 RESTART_XRAY = ["systemctl", "restart", "xray"]
 HOLDER = "pid=4242 cmd=xray-client add since=2026-10-11T10:00:00Z"
 LOCK_MESSAGE = f"Другая операция менеджера ещё выполняется: {HOLDER}"
@@ -60,7 +61,11 @@ def warp_outbound(endpoint_override=None) -> dict:
     return {
         "tag": warp_config.WARP_OUTBOUND_TAG,
         "protocol": "wireguard",
-        "settings": {"peers": [{"endpoint": endpoint_override or WARP_ENDPOINT}]},
+        "settings": {
+            "secretKey": WARP_TEST_KEY,
+            "address": ["192.0.2.1/32"],
+            "peers": [{"publicKey": WARP_TEST_KEY, "endpoint": endpoint_override or WARP_ENDPOINT}],
+        },
     }
 
 
@@ -93,8 +98,10 @@ def make_routing_sandbox(root: Path) -> None:
     write_server_env(env_values, root / "server.env", ORDERED_ENV_KEYS)
     profile_dir = root / "warp"
     profile_dir.mkdir(exist_ok=True)
-    key = base64.b64encode(bytes(range(32))).decode()
-    (profile_dir / "wgcf-profile.conf").write_text(f"[Interface]\nPrivateKey={key}\nAddress=192.0.2.1/32\n[Peer]\nPublicKey={key}\nEndpoint={WARP_ENDPOINT}\n")
+    (profile_dir / "wgcf-profile.conf").write_text(
+        f"[Interface]\nPrivateKey={WARP_TEST_KEY}\nAddress=192.0.2.1/32\n"
+        f"[Peer]\nPublicKey={WARP_TEST_KEY}\nEndpoint={WARP_ENDPOINT}\n"
+    )
     (profile_dir / "wgcf-account.toml").write_text("test account")
     connection = database.initialize(root / "manager.db")
     try:

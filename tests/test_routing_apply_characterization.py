@@ -643,7 +643,7 @@ class RoutingApplyTests(unittest.TestCase):
             self.assertEqual(config["outbounds"][0]["tag"], "direct")
 
     def test_warp_enable_four_ipv4_candidates(self):
-        """XR-REV-028: пять кандидатов в отдельном процессе, один итоговый рестарт."""
+        """Каждый из пяти кандидатов получает свой временный процесс, итоговый рестарт один."""
         candidates = [f"192.0.2.{n}:2408" for n in range(1, 5)]
         processes = self.box.processes
         for port in range(10809, 10813):
@@ -655,13 +655,13 @@ class RoutingApplyTests(unittest.TestCase):
         with mock.patch("socket.getaddrinfo", return_value=addresses):
             self.cli("warp", "enable")
 
-        temporary = json.dumps(self.box.processes.probes[-1]).encode()
         applied, = self.restarts
-        outbounds = {item["tag"]: item for item in json.loads(temporary)["outbounds"]}
-        for index, endpoint in enumerate([PROFILE_ENDPOINT, *candidates], 1):
-            tag = f"warp-test-{index}"
-            self.assertEqual(outbounds[tag]["settings"]["peers"][0]["endpoint"], endpoint)
-            self.assert_probe(temporary, f"{tag}-socks", 10808 + index, tag)
+        for port, (probe, endpoint) in enumerate(
+            zip(processes.probes, [PROFILE_ENDPOINT, *candidates], strict=True), 10809,
+        ):
+            outbound, = [item for item in probe["outbounds"] if item["protocol"] == "wireguard"]
+            self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], endpoint)
+            self.assert_probe(json.dumps(probe).encode(), "warp-test-1-socks", port, outbound["tag"])
         calls = [cmd for cmd in processes.calls if cmd[0] == "curl"]
         self.assertEqual(calls, [curl(port, TRACE) for port in range(10809, 10813) for _ in range(2)]
                          + [curl(10813, TRACE)])
@@ -697,17 +697,20 @@ class RoutingApplyTests(unittest.TestCase):
         self.assertEqual(outbound["settings"]["peers"][0]["endpoint"], PROFILE_ENDPOINT)
         self.assertEqual(list(self.backups().values()), [original])
 
-    def test_batch_skips_occupied_port_and_probes_profile_first(self):
+    def test_separate_warp_probes_skip_occupied_port_and_try_profile_first(self):
         self.port_in_use.side_effect = lambda port, _host: port == 10810
+        processes = self.box.processes
+        processes.script({curl(10809, TRACE): processes.result(1), curl(10811, TRACE): processes.ok("warp=on")})
         fallback = [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("192.0.2.1", 2408))]
         with mock.patch("socket.getaddrinfo", return_value=fallback):
             self.cli("warp", "enable")
-        temporary = json.dumps(self.box.processes.probes[-1]).encode()
+        profile_probe, fallback_probe = [json.dumps(probe).encode() for probe in processes.probes]
         applied, = self.restarts
-        self.assert_probe(temporary, "warp-test-1-socks", 10809, "warp-test-1")
-        self.assert_probe(temporary, "warp-test-2-socks", 10811, "warp-test-2")
-        self.assertEqual([cmd for cmd in self.box.processes.calls if cmd[0] == "curl"], [curl(10809, TRACE)])
-        self.assertIn(PROFILE_ENDPOINT.encode(), applied)
+        self.assert_probe(profile_probe, "warp-test-1-socks", 10809, "warp-test-1")
+        self.assert_probe(fallback_probe, "warp-test-1-socks", 10811, "warp-test-1")
+        self.assertEqual([cmd for cmd in processes.calls if cmd[0] == "curl"],
+                         [curl(10809, TRACE), curl(10809, TRACE), curl(10811, TRACE)])
+        self.assertIn(b"192.0.2.1:2408", applied)
         self.assert_clean_config(applied)
 
     def test_enable_cleans_interrupted_batch_without_removing_foreign_tag(self):

@@ -42,6 +42,21 @@ class ManagerUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(core_errors.ConflictError, "GeoIP"):
             geoip_warning.require_compatible_markers(target, config)
 
+    def test_rollback_rejects_packages_that_copy_the_live_shared_warp_profile(self):
+        config = {"outbounds": [{
+            "tag": "geoip-warning-RU", "protocol": "freedom", "proxySettings": {"tag": "warp-out"},
+        }]}
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "xray_vps_manager.old"
+        shutil.copytree(Path(xray_vps_manager.__file__).parent, target, ignore=shutil.ignore_patterns("__pycache__"))
+
+        geoip_warning.require_compatible_markers(target, config)
+
+        with (target / "xray" / "bypass.py").open("a") as stream:
+            stream.write("\n\ndef ensure_geoip_warning_outbound(config, region, source):\n"
+                         "    config['outbounds'].append(clone_outbound_with_tag(source, geoip_warning_tag(region)))\n")
+        with self.assertRaisesRegex(core_errors.ConflictError, "GeoIP"):
+            geoip_warning.require_compatible_markers(target, config)
+
 
     def test_cold_manager_update_loads_its_config_validator_before_switch(self):
         code = (

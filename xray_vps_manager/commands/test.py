@@ -1045,12 +1045,34 @@ def check_geoip_warning_routing(diag):
     strategy = bypass_config.effective_routing_field(config, "domainStrategy", "")
     if strategy != "IPOnDemand":
         raise RuntimeError(f"GeoIP warning routing requires routing.domainStrategy=IPOnDemand, got {strategy or 'empty'}")
-    routes = _bypass_routes_snapshot(diag) if bypass_config.client_warnings_need_bypass_routes(config) else {}
+    uses_warp = bypass_config.ordinary_warning_uses_warp(config)
+    needs_routes = any(bypass_config.is_bypass_tag(json_string_field(item, "tag"))
+                       for item in json_field(config, "outbounds") or ())
+    routes = _bypass_routes_snapshot(diag) if needs_routes else {}
+    confirmed = set()
+    for tag in bypass_config.warning_tags(config):
+        marker = bypass_config.diagnostic_outbound_by_tag(config, tag)
+        if not uses_warp and tag == expected_tag and not bypass_config.is_shared_warp_marker(marker):
+            continue
+        try:
+            region = bypass_config.region_from_geoip_warning_tag(tag)
+        except ValueError:
+            continue
+        owner = bypass_config.enabled_route_for_region(routes, region)
+        if owner and bypass_config.target_warning_matches_bypass(config, routes, owner["tag"], region, code):
+            continue
+        if (not owner and bypass_config.warning_matches_active_ordinary_outbound(config, marker)
+                and any(bypass_config.is_geoip_warning_rule_for_region(rule, region) for rule in rules)):
+            confirmed.add(tag)
+        elif uses_warp or bypass_config.is_shared_warp_marker(marker):
+            raise RuntimeError(f"Cannot confirm the shared warp-out route for {tag}")
     if bypass_config.sync_client_warnings(deepcopy(config), enabled_routes=routes):
         raise RuntimeError("GeoIP client warning markers do not match selected routes")
     if not code:
         bypass_regions = []
         for tag in sorted(outbound_tags | rule_tags):
+            if tag in confirmed:
+                continue
             try:
                 region = bypass_config.region_from_geoip_warning_tag(tag)
             except ValueError:
@@ -1058,11 +1080,15 @@ def check_geoip_warning_routing(diag):
             if not _has_active_bypass_marker(diag, region):
                 raise RuntimeError("geoip-warning route/outbound exists, but ACTIVITY_XRAY_GEOIP_WARNING_CODE is empty")
             bypass_regions.append(region)
+        if confirmed:
+            regions = ", ".join(bypass_config.region_from_geoip_warning_tag(tag) for tag in sorted(confirmed))
+            route = " via warp-out" if uses_warp else ""
+            return f"GeoIP routing warnings enabled for {regions}{route}"
         return "GeoIP routing warnings disabled; bypass marker route(s): " + ", ".join(sorted(set(bypass_regions)))
 
     extra_tags = []
-    for tag in sorted(outbound_tags):
-        if tag == expected_tag or bypass_config.client_warning_region(tag) == code:
+    for tag in sorted(outbound_tags | rule_tags):
+        if tag == expected_tag or tag in confirmed or bypass_config.client_warning_region(tag) == code:
             continue
         try:
             region = bypass_config.region_from_geoip_warning_tag(tag)
