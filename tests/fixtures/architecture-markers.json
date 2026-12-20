@@ -14,20 +14,6 @@
     "count": 1
   },
   {
-    "module": "activity.cleanup",
-    "scope": "<module>",
-    "category": "subprocess",
-    "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "activity.cleanup",
-    "scope": "cleanup_activity_data",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
     "module": "activity.constants",
     "scope": "<module>",
     "category": "/usr/local/",

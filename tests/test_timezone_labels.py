@@ -15,7 +15,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from xray_vps_manager.activity import client_reports
-from xray_vps_manager.activity import raw_logs
+from xray_vps_manager.activity import rotation
 from xray_vps_manager.clients import settings as client_settings
 from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import menu_status
@@ -266,7 +266,7 @@ class XrayTestTimezoneTests(TimezoneLabelCase):
                 self.assertEqual(diag.failures, ["Manager timezone: " + message])
                 self.assertEqual(output.getvalue(), "FAIL: Manager timezone: " + message + "\n")
                 self.assertEqual(test_command.manager_timezone(diag), ZoneInfo(SERVER_TZ))
-                self.assertEqual(raw_logs.raw_log_on_calendar(), "*-*-* 03:00:00")
+                self.assertEqual(rotation.raw_log_on_calendar(), "*-*-* 03:00:00")
                 self.assertEqual(self.env_path.read_bytes(), before)
 
     def test_traffic_checks_timezone_uses_local_for_invalid_zone(self) -> None:
@@ -367,8 +367,8 @@ class CoreTimeTimezoneTests(TimezoneLabelCase):
         for zone, (label, on_calendar) in cases.items():
             with self.subTest(zone=zone):
                 self.write_env(zone)
-                self.assertEqual(raw_logs.next_rotation_label(now), label)
-                self.assertEqual(raw_logs.raw_log_on_calendar(), on_calendar)
+                self.assertEqual(rotation.next_rotation_label(now), label)
+                self.assertEqual(rotation.raw_log_on_calendar(), on_calendar)
 
 
 class FixedOffsetServerTimeTests(TimezoneLabelCase):

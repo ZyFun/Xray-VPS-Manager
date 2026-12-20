@@ -28,6 +28,7 @@ from xray_vps_manager.activity import exception_reports as activity_exception_re
 from xray_vps_manager.activity import exports as activity_exports
 from xray_vps_manager.activity import parser as activity_parser
 from xray_vps_manager.activity import raw_logs as activity_raw_logs
+from xray_vps_manager.activity import rotation as activity_rotation
 from xray_vps_manager.activity import reports as activity_reports
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import settings as activity_settings
@@ -899,7 +900,7 @@ def error_detail(value):
 
 
 def raw_logs_status():
-    print_table(["SETTING", "VALUE"], activity_raw_logs.raw_log_rows())
+    print_table(["SETTING", "VALUE"], activity_rotation.raw_log_rows())
 
 
 def raw_log_archives(plain=False):
@@ -918,7 +919,7 @@ def raw_log_archives(plain=False):
 
 
 def rotate_raw_logs(only_if_due=False):
-    return activity_raw_logs.rotate_raw_logs(only_if_due=only_if_due, log=log)
+    return activity_rotation.rotate_raw_logs(only_if_due=only_if_due, log=log)
 
 
 def export_client(name, start_value, end_value, path_only=False):

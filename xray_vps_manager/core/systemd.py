@@ -436,31 +436,50 @@ def _run_checked_systemctl_units(args: list[str]) -> subprocess.CompletedProcess
 
 
 @contextmanager
-def writers_paused(units=WRITER_UNITS):
+def writers_paused(
+    units: Iterable[str] = WRITER_UNITS, *, timers_and_poller_only: bool = False,
+    progress: Callable[[str], None] | None = None, runner: Runner | None = None,
+):
     """Остановить всех писателей и восстановить ранее активные units в finally.
 
-    Выполняющийся Type=oneshot без RemainAfterExit находится в activating,
-    поэтому не попадает в is-active. Stop всех переданных units также закрывает
-    запуск service таймером между проверкой состояния и началом остановки.
-
-    Legacy restore/cleanup продолжают вызывать stop_writer_units/restart_units:
-    они останавливают всех писателей и не перезапускают минутные service.
+    Stop всех переданных units закрывает и oneshot в activating, и запуск
+    service таймером между проверкой состояния и началом остановки.
+    В режиме cleanup не опрашиваем и не запускаем заново минутные service.
+    В этом режиме и при переданном старом runner сохраняем RuntimeError
+    с выводом обоих потоков и не ограничиваем время stop/start.
     """
     units = tuple(units)
-    selected = active_units(units)
+    candidates = units
+    if timers_and_poller_only:
+        candidates = tuple(unit for unit in units if unit in WRITER_RESTART_UNITS)
+
+    def control(action: str, targets: tuple[str, ...]) -> None:
+        if timers_and_poller_only or runner is not None:
+            _run_systemctl_units([action, *targets], runner=runner)
+        else:
+            _run_checked_systemctl_units([action, *targets])
+
+    selected = ()
     try:
+        selected = active_units(candidates, runner=runner)
         if units:
-            _run_checked_systemctl_units(['stop', *units])
+            if progress:
+                progress("Stopping manager writer services and timers...")
+            control("stop", units)
         yield selected
     finally:
-        if selected:
-            _run_checked_systemctl_units(['start', *selected])
+        try:
+            if units and progress:
+                progress("Starting manager writer services and timers...")
+        finally:
+            if selected:
+                control("start", selected)
 
 
 def daemon_reload() -> None:
     process.run(['systemctl', 'daemon-reload'], check=True)
 
 
-def try_restart(unit: str, *, timeout: float = _DEFAULT_TRY_RESTART_TIMEOUT) -> None:
+def try_restart(unit: str, *, timeout: float | None = _DEFAULT_TRY_RESTART_TIMEOUT) -> None:
     """systemd try-restart: не запускает неактивный unit, ошибки передаёт вызывающему."""
     process.run(['systemctl', 'try-restart', unit], timeout=timeout, check=True)

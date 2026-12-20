@@ -204,16 +204,21 @@ manager-update. JSON-клиент сохраняет исключения urllib
 3 с, retry/reset-failed, проверки портов, результат `CompletedProcess` и
 `SystemdUnitStartError`, наследующий `CalledProcessError`.
 
-По уточнению пользователя при разборе 104-R02 новый `writers_paused` останавливает
-все переданные units, включая oneshot в `activating`, и запускает только ранее
-активные в `finally`, в том числе после частично неудачной остановки. Это закрывает
-запуск service таймером между проверкой и остановкой. Legacy restore/cleanup
-сохраняют `active_units(WRITER_RESTART_UNITS)` → `stop_writer_units()` →
-`restart_units(selected)`: остановку всех семи писателей и восстановление только
-ранее активных таймеров/poller, без повторного запуска минутных service.
-Эти контракты нельзя взаимозаменять без отдельного изменения поведения.
-Ошибки stop/start нового `writers_paused` являются `ExternalCommandError`
-с командой, кодом завершения и выводом. Legacy-helper'ы сохраняют `RuntimeError`.
+По уточнению пользователя при разборе 104-R02 `writers_paused` останавливает
+все переданные units, включая одноразовые службы в `activating`, и пытается
+запустить ранее активные в `finally`, в том числе после частично неудачной
+остановки. Cleanup с `timers_and_poller_only=True` останавливает три таймера,
+три соответствующие одноразовые службы и Telegram poller. Таймеры работают по
+разным расписаниям. После остановки, в том числе при ошибке, делается попытка
+запустить только ранее активные таймеры и poller. Запуск может завершиться ошибкой.
+Одноразовые службы повторно не запускаются. Restore сохраняет последовательность
+`active_units(WRITER_RESTART_UNITS)` → `stop_writer_units()` →
+`restart_units(selected)` с тем же составом восстанавливаемых units.
+В обычном режиме без `runner` ошибки stop/start в `writers_paused` имеют тип
+`ExternalCommandError` и содержат команду, код завершения и вывод. В режиме
+очистки или при переданном `runner` сохраняется `RuntimeError` с выводом обоих
+потоков и без ограничения времени stop/start. Legacy-helper'ы сохраняют
+`RuntimeError`.
 `tests.support.restore_sandbox.RestoreSandbox` подключает общий Sandbox и канонический
 фейк процессов, а старые подмены шагов restore держит внутри переходного фасада
 до переноса самого сценария backup. Ожидания XR-REV-012 и ExecStop сохранены.

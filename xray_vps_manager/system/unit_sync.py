@@ -6,7 +6,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
-from xray_vps_manager.activity.raw_logs import raw_log_on_calendar, rotation_calendar
+from xray_vps_manager.activity.rotation import raw_log_on_calendar, rotation_calendar
 from xray_vps_manager.core import process, systemd
 from xray_vps_manager.core.errors import ExternalCommandError, StateError
 from xray_vps_manager.core.locks import manager_lock

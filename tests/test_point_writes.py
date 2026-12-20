@@ -142,6 +142,20 @@ class PointWriteTests(unittest.TestCase):
                 exceptions.add_exception("example.com")
             self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_CONSTRAINT_TRIGGER)
 
+    def test_exception_cli_edits_only_the_requested_row(self):
+        with Sandbox() as box:
+            exceptions.add_exception("keep.example", "imported")
+            original = exceptions.exception_items()
+            with database.write_session() as conn:
+                for operation in ("UPDATE", "DELETE"):
+                    conn.execute(f"""CREATE TRIGGER protect_{operation} BEFORE {operation} ON activity_exceptions
+                                     WHEN OLD.value = 'keep.example' BEGIN SELECT RAISE(ABORT, 'unchanged'); END""")
+            for args in (("exception-add", "*.new.example"), ("exception-add", "KEEP.EXAMPLE", "other"),
+                         ("exception-delete", "*.NEW.EXAMPLE")):
+                result = box.run_cli("activity", *args)
+                self.assertEqual((result.exit_code, result.stderr), (0, ""), args)
+            self.assertEqual(exceptions.exception_items(), original)
+
     def test_exception_replacement_only_writes_changed_values(self):
         fixed = {"value": "EXAMPLE.com", "createdAt": "first", "source": "manual"}
         with Sandbox():
