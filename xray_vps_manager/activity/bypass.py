@@ -14,6 +14,7 @@ from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.xray import bypass as bypass_config
 from xray_vps_manager.xray import config as xray_config
+from xray_vps_manager.xray.geoip import client_warning_region
 
 
 BYPASS_RISK_PREFIX = "xray-bypass:"
@@ -28,8 +29,11 @@ def load_config() -> dict[str, Any]:
         return {}
 
 
-def load_enabled_routes() -> dict[str, dict[str, Any]]:
+def load_enabled_routes(connection=None) -> dict[str, dict[str, Any]]:
     try:
+        if connection is not None:
+            with sqlite_database.report_errors():
+                return sqlite_bypass.list_enabled_routes(connection)
         with sqlite_database.report_errors(), closing(
             sqlite_database.connect(sqlite_database.database_path(), read_only=True)
         ) as connection:
@@ -46,11 +50,11 @@ def append_bypass_risk(
     outbound = str(event.get("outbound") or "")
     if not bypass_config.is_geoip_warning_tag(outbound):
         return event
-    current_config = config if config is not None else load_config()
-    routes = enabled_routes if enabled_routes is not None else load_enabled_routes()
     region = _warning_region(outbound)
     if not region:
         return event
+    current_config = config if config is not None else load_config()
+    routes = enabled_routes if enabled_routes is not None else load_enabled_routes()
     tag = bypass_config.configured_bypass_for_warning(current_config, region, enabled_routes=routes)
     if record_tag:
         event["bypassTag"] = tag
@@ -79,6 +83,8 @@ def bypass_risks_for_event(
 
 
 def _warning_region(outbound: str) -> str:
+    if client_warning_region(outbound):
+        return ""
     try:
         return bypass_config.region_from_geoip_warning_tag(outbound)
     except ValueError:

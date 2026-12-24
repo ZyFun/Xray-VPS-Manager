@@ -146,7 +146,7 @@ def clients_on_cascades() -> tuple:
     add_cascade(config, "nl")
     cascade_routing.set_active_cascade(config, "cascade-nl")
     client_route_service.ensure_all_client_route_config(config, db)
-    db["clients"]["alice"]["selectedCascadeTag"] = "cascade-de"
+    db["clients"]["alice"].update(selectedCascadeTag="cascade-de", cascadeSelectionMode="manual")
     client_route_service.ensure_all_client_route_config(config, db)
     return config, db
 
@@ -274,6 +274,7 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
         self.assertEqual(selected_countries(db), {"alice": "cascade-de", "bob": "cascade-nl"})
 
     def test_cascade_use_restores_client_routes_after_disable(self) -> None:
+        """VIREI-235: после use клиент bob в авто следует за новым общим маршрутом."""
         config, db = clients_on_cascades()
         cascade_routing.disable_cascade(config)
         client_route_service.ensure_all_client_route_config(config, db)
@@ -282,7 +283,7 @@ class ClientRoutesWithoutCatchallTests(unittest.TestCase):
         cascade_routing.set_active_cascade(config, "cascade-de")
         client_route_service.ensure_all_client_route_config(config, db)
 
-        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-nl"})
+        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-de", "bob": "cascade-de"})
 
 
 class WarpStatusTests(unittest.TestCase):
@@ -360,7 +361,7 @@ class ClientDbWriteCommandTests(unittest.TestCase):
 
     def choose_country(self, name: str, tag: str) -> None:
         db = client_repository.load_db_sql()
-        db["clients"][name]["selectedCascadeTag"] = tag
+        db["clients"][name].update(selectedCascadeTag=tag, cascadeSelectionMode="manual")
         client_repository.save_db(db)
         client_command.cmd_sync_routes()
 
@@ -368,6 +369,106 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         config = routing_lock_tests.stored_config(self.root)
         db = client_repository.load_db_sql(db_path=self.root / "manager.db")
         return config, db
+
+    def test_use_moves_only_auto_after_reload_and_repeated_sync(self):
+        """VIREI-235: у старого и нового закрепления тот же исходный тег, что и у авто."""
+        with self.commands():
+            for name in ("alice", "bob", "legacy", "stale"):
+                self.add_client(name)
+        with database.write_session() as conn:
+            conn.execute("UPDATE clients SET extra_json = '{}' WHERE name = 'legacy'")
+            conn.execute("UPDATE clients SET extra_json = '{}', selected_cascade_tag = 'cascade-gone' WHERE name = 'stale'")
+            conn.execute("UPDATE cascade_routes SET country = 'Германия' WHERE tag = 'cascade-main'")
+            conn.execute("UPDATE cascade_routes SET country = 'Нидерланды' WHERE tag = 'cascade-backup'")
+        original = self.box.paths.config.read_bytes()
+        before = self.box.db_rows("clients", "cascade_routes")
+        stats = (str(self.box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
+        self.box.processes.script({stats: self.box.processes.ok('{"stat": []}')})
+        result = self.box.run_cli("client", "list")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        table = result.stdout.partition("Credentials")[0]
+        countries = {row.split("|")[1].strip(): row.split("|")[4].strip()
+                     for row in table.splitlines() if row.startswith("| ") and not row.startswith("| NAME ")}
+        self.assertEqual(countries, {"bob": "Авто (Германия)", "alice": "Авто (Германия)",
+                                     "legacy": "Германия", "stale": "Авто (Германия)"})
+        self.assertEqual(self.box.db_rows("clients", "cascade_routes"), before)
+        result = self.box.run_cli("client", "route", "alice", "Германия")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        self.assertEqual(self.box.paths.config.read_bytes(), original)
+        self.assertEqual(self.stored()[1]["clients"]["stale"]["selectedCascadeTag"], "cascade-gone")
+        with self.commands():
+            set_cascade.cmd_use(["backup"])
+        expected = {"alice": "cascade-main", "bob": "cascade-backup", "legacy": "cascade-main", "stale": "cascade-backup"}
+        for _ in range(2):
+            config, db = self.stored()
+            self.assertEqual(client_outbounds(config, db), expected)
+            self.assertEqual(selected_countries(db), expected)
+            self.assertEqual({name: entry.get("cascadeSelectionMode") for name, entry in db["clients"].items()},
+                             {"alice": "manual", "bob": "auto", "legacy": None, "stale": "auto"})
+            with self.commands():
+                client_command.cmd_sync_routes()
+            self.assertEqual(self.stored(), (config, db))
+
+    def test_removed_pin_during_warp_is_auto_even_after_readding_the_tag(self):
+        with self.commands():
+            self.add_client("alice")
+            self.choose_country("alice", "cascade-backup")
+            warp.cmd_enable()
+        before = self.box.db_rows("clients", "cascade_routes")
+        for choice in ("auto", "cascade-backup"):
+            self.assertEqual(self.choose_country_refused("alice", choice), (1, [ROUTE_REFUSED_ERROR], []))
+        self.assertEqual(self.box.db_rows("clients", "cascade_routes"), before)
+        result = self.box.run_cli("cascade", "remove", "backup")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        config, db = self.stored()
+        self.assertEqual(client_rule_tags(config), [])
+        self.assertEqual(db["clients"]["alice"]["cascadeSelectionMode"], "auto")
+        self.assertEqual(selected_countries(db), {"alice": ""})
+        result = self.box.run_cli("cascade", "add", "backup", stdin=VLESS_LINK + "\n")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        with self.commands():
+            warp.cmd_disable()
+        self.assertEqual(client_outbounds(*self.stored()), {"alice": "cascade-main"})
+        with self.commands():
+            set_cascade.cmd_use(["backup"])
+        self.assertEqual(client_outbounds(*self.stored()), {"alice": "cascade-backup"})
+
+    def test_imported_tag_keeps_pin_across_direct_warp_sync_and_restore(self):
+        with self.commands():
+            self.add_client("alice")
+            self.add_client("bob")
+            self.choose_country("alice", "cascade-backup")
+            set_cascade.cmd_disable()
+        config, _ = self.stored()
+        for outbound in config["outbounds"]:
+            if cascade_config.is_cascade_tag(outbound.get("tag")):
+                outbound["Tag"] = outbound.pop("tag")
+                outbound["TAG"] = None
+        self.box.paths.config.write_text(json.dumps(config))
+        for warp_enabled in (False, True):
+            with self.subTest(warp_enabled=warp_enabled), self.commands():
+                if warp_enabled:
+                    warp.cmd_enable()
+                before = self.box.paths.config.read_bytes()
+                for _ in range(2):
+                    client_command.cmd_sync_routes()
+                    config, db = self.stored()
+                    self.assertEqual(selected_countries(db)["alice"], "cascade-backup")
+                    self.assertEqual(db["clients"]["alice"]["cascadeSelectionMode"], "manual")
+                    self.assertEqual(client_rule_tags(config), [])
+                    self.assertEqual(self.box.paths.config.read_bytes(), before)
+                if warp_enabled:
+                    warp.cmd_disable()
+                else:
+                    set_cascade.cmd_use(["main"])
+                self.assertEqual(client_outbounds(*self.stored()), {"alice": "cascade-backup", "bob": "cascade-main"})
+
+        result = self.box.run_cli("cascade", "remove", "backup")
+        self.assertEqual(result.exit_code, 0, result.stderr)
+        config, db = self.stored()
+        self.assertFalse(any(item.get("Tag") == "cascade-backup" for item in config["outbounds"]))
+        self.assertEqual(db["clients"]["alice"]["cascadeSelectionMode"], "auto")
+        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-main", "bob": "cascade-main"})
 
     def test_remove_cascade_drops_only_its_fallback_and_keeps_other_clients_routes(self):
         with self.commands():
@@ -558,6 +659,7 @@ class ClientDbWriteCommandTests(unittest.TestCase):
         self.assert_warp_disable_compensates(cancel, 130, after_commit=True)
 
     def test_cascade_disable_keeps_clients_direct_until_cascade_is_used_again(self) -> None:
+        """VIREI-235: alice и carol в авто получают backup при возврате каскада."""
         with self.commands():
             self.add_client("alice")
             self.add_client("bob")
@@ -573,7 +675,7 @@ class ClientDbWriteCommandTests(unittest.TestCase):
             set_cascade.cmd_use(["backup"])
 
         config, db = self.stored()
-        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-main", "bob": "cascade-backup", "carol": "cascade-backup"})
+        self.assertEqual(client_outbounds(config, db), {"alice": "cascade-backup", "bob": "cascade-backup", "carol": "cascade-backup"})
 
     def test_warp_disable_without_client_db_preserves_enabled_config(self) -> None:
         """VIREI-125: необходимая БД недоступна — отказ до записи, без WARN-успеха."""

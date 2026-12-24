@@ -74,15 +74,15 @@ def read(connection, original, *, rechecking_version=None, allow_return=False):
             raise ValueError
         if "return335" in data:
             if not allow_return:
-                raise ConflictError("Не завершён возврат 3.3.5. Повторите именованный откат из исходной копии.")
+                raise ConflictError("Не завершён возврат менеджера. Повторите именованный откат из исходной копии.")
             attempt = data["return335"]
             if ("rollback" not in data or "before" in data or not isinstance(attempt, dict)
                     or set(attempt) != {"backup", "after", "seal"}
                     or attempt["seal"] != return_seal(data, attempt["backup"], attempt["after"])):
-                raise ConflictError("Изменилась запись попытки возврата 3.3.5.")
+                raise ConflictError("Изменилась запись попытки возврата менеджера.")
             after_digest = attempt["after"]["sha256"] if attempt["after"] is not None else None
             if hashlib.sha256(original).hexdigest() not in (data["rollback"]["sha256"], after_digest):
-                raise ConflictError("Конфигурация изменилась после начала возврата 3.3.5.")
+                raise ConflictError("Конфигурация изменилась после начала возврата менеджера.")
         if "handoff" in data and data["handoff"] not in ("3.3.3", "3.3.4"):
             raise ValueError
         if rules is None and not ({"before", "handoff"} & data.keys()):
@@ -185,7 +185,7 @@ def prepare_return(record, backup, after):
     if "return335" in data:
         previous = data["return335"]
         if previous["backup"] != backup or previous["after"] not in (None, after):
-            raise ConflictError("Бэкап или проверенные правила не совпадают с начатым возвратом 3.3.5.")
+            raise ConflictError("Бэкап или проверенные правила не совпадают с начатым возвратом менеджера.")
         if data == prepared:
             with closing(database.connect(read_only=True)) as connection:
                 if settings.get_metadata_record(connection, KEY) != record:
@@ -219,6 +219,19 @@ class ChangeReceipt:
 
 def needs_acquisition(prior):
     return prior[1] is None or "handoff" in _confirmed(prior[0])
+
+
+def remember_source(prior, owned, original, *, db_path=None):
+    """Зафиксировать проверенную принадлежность до изменения списка в SQLite.
+
+    Сохраняем handoff и привязку source до фактического применения. Если
+    процесс прервётся, таймер проверит их и применит актуальный список.
+    """
+    record, _ = prior
+    data = _confirmed(record)
+    if "source" in data:
+        data["rules"] = owned
+        _write(record, data, db_path, expected_config=original)
 
 
 def owned_for_sync(prior, config, known, active):
@@ -274,14 +287,14 @@ def remove_backup_binding(record):
     return _write(record, data, None)
 
 
-def interrupted_handoff_rules(record, original, config, interrupted_target):
+def interrupted_handoff_rules(record, original, config, interrupted_target, writer_version):
     """Проверить происхождение правил без изменения записи до успешного возврата."""
     if record is None:
         return
     data = json.loads(record[0])
     if "handoff" not in data:
         return
-    if "source" in data and interrupted_target == "3.3.5":
+    if "source" in data and interrupted_target == writer_version:
         # До первой синхронизации сохраняется проверка исходной версии.
         return
     proof = data.get("rollback", {})
@@ -298,7 +311,7 @@ def preview_sync(config, active, known, owned):
     independent = [rule for rule in effective_routing_field(config, "rules", []) if rule not in owned]
     after = [rule for rule in effective_routing_field(preview, "rules", []) if rule not in generated]
     if repr(independent) != repr(after):
-        raise ConflictError("Синхронизация 3.3.5 изменит приоритет правила API. Сверьте маршруты до продолжения.")
+        raise ConflictError("Синхронизация менеджера изменит приоритет правила API. Сверьте маршруты до продолжения.")
     return preview, generated
 
 

@@ -1,18 +1,21 @@
 import json
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 from tests.support.sandbox import Sandbox
+from tests.test_client_route_service import prepared_route
+from xray_vps_manager.clients import repository
 from xray_vps_manager.commands import telegram as telegram_command
 from xray_vps_manager.db import database
 from xray_vps_manager.telegram import admin, poller, settings
-from xray_vps_manager.xray import cascade
+from xray_vps_manager.xray import bypass, cascade, geoip
 
 
 class TelegramPollerTests(unittest.TestCase):
@@ -28,7 +31,10 @@ class TelegramPollerTests(unittest.TestCase):
 
         def load_country_routes():
             snapshot = load_client_db()
-            return snapshot, {"outbounds": [{"tag": tag} for tag in snapshot.get("cascadeRoutes", {})]}
+            config = {"outbounds": [{"tag": tag} for tag in snapshot.get("cascadeRoutes", {})]}
+            if config["outbounds"]:
+                cascade.append_catchall_route(config, config["outbounds"][0]["tag"])
+            return snapshot, config
 
         def save_db_sections(updated_db, sections):
             state = updated_db.get("clientSubscriptionState", {})
@@ -1361,7 +1367,7 @@ class TelegramPollerTests(unittest.TestCase):
         self.assertIn("Текущая страна: Германия", sent[2])
 
     def test_selecting_default_country_persists_choice_after_catchall_changes(self) -> None:
-        """117-R01: явное нажатие закрепляет страну, которую /status до этого только вычислял."""
+        """117-R01 и VIREI-235: прямой вызов сценария закрепляет страну, которую /status только вычислял."""
         with Sandbox() as box:
             config = box.config()
             config["outbounds"].extend({"tag": tag, "protocol": "vless"} for tag in ("cascade-de", "cascade-us"))
@@ -1374,24 +1380,19 @@ class TelegramPollerTests(unittest.TestCase):
                 "message": {"chat": {"id": 222, "type": "private"}},
             }}
 
-            def run_route(command, timeout):
-                result = box.run_cli("client", *command[1:])
-                return SimpleNamespace(returncode=result.exit_code, stdout=result.stdout, stderr=result.stderr)
-
             ctx = replace(
                 telegram_command.poller_context(),
                 load_db=lambda: db,
                 curl_json=mock.Mock(return_value={"ok": True, "result": [update]}),
                 send_chat_message=mock.Mock(return_value=None),
                 answer_callback_query=mock.Mock(),
-                run_capture=mock.Mock(side_effect=run_route),
+                run_capture=mock.Mock(),
             )
             with database.session(box.paths.manager_db) as conn:
                 self.assertFalse(conn.execute("SELECT selected_cascade_tag FROM clients WHERE name = 'alice'").fetchone()[0])
             self.assertEqual(poller.poll_user_subscriptions(ctx, quiet=True), 0)
-            ctx.run_capture.assert_called_once_with(
-                [str(ctx.xray_client), "route", "alice", "cascade-de"], timeout=poller.CLIENT_ROUTE_TIMEOUT,
-            )
+            ctx.run_capture.assert_not_called()
+            self.assertEqual(repository.load_db_sql()["clients"]["alice"]["cascadeSelectionMode"], "manual")
             cascade.activate_cascade_route(config, "cascade-us")
             box.paths.config.write_text(json.dumps(config))
             self.assertEqual(ctx.load_client_db()["clients"]["alice"]["selectedCascadeTag"], "cascade-de")
@@ -1438,7 +1439,7 @@ class TelegramPollerTests(unittest.TestCase):
                 answer_callback_query=mock.Mock(),
                 run_capture=mock.Mock(),
             )
-            for action in ("client:country", "client:country:cascade-de"):
+            for action in ("client:country", "client:country:auto", "client:country:cascade-de"):
                 with self.subTest(action=action):
                     ctx.send_chat_message.reset_mock()
                     update = {"callback_query": {
@@ -1450,133 +1451,139 @@ class TelegramPollerTests(unittest.TestCase):
                                      "Сейчас нет доступных для выбора стран. Попробуй позже или обратись к администратору.")
             ctx.run_capture.assert_not_called()
 
+    def test_inactive_cascade_hides_country_buttons_and_rejects_old_choices(self):
+        for warp in (False, True):
+            with self.subTest(warp=warp), prepared_route() as (box, _, _, _):
+                config = box.config()
+                cascade.remove_managed_catchall_routes(config)
+                if warp:
+                    config["outbounds"].append({"tag": "warp-out", "protocol": "wireguard"})
+                    cascade.append_catchall_route(config, "warp-out")
+                box.paths.config.write_text(json.dumps(config))
+                before = box.db_rows("clients", "cascade_routes")
+                with mock.patch.object(poller.client_service, "set_route") as switch:
+                    for tag in ("auto", "cascade-new", None):
+                        with self.subTest(tag=tag):
+                            text, buttons = self.select_country(tag)
+                            self.assertIn("Выбор страны недоступен, пока не включён каскад", text)
+                            self.assertNotIn("Выбери другую", text)
+                            self.assertNotIn("client:country:", str(buttons))
+                    switch.assert_not_called()
+                self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+                self.assertEqual(box.processes.calls, [])
+
+    def select_country(self, tag):
+        db = {"clientSubscriptions": {"222": {"client": "alice"}}}
+        data = "client:country" if tag is None else f"client:country:{tag}"
+        update = {"callback_query": {"id": "choose", "data": data,
+                                     "message": {"chat": {"id": 222, "type": "private"}}}}
+        ctx = replace(telegram_command.poller_context(), run_capture=mock.Mock(),
+                      send_chat_message=mock.Mock(return_value=None), answer_callback_query=mock.Mock())
+        self.assertTrue(poller.handle_callback_query(ctx, db, update))
+        ctx.run_capture.assert_not_called()
+        ctx.send_chat_message.assert_called_once()
+        message = ctx.send_chat_message.call_args
+        self.assertNotIn("alice", message.args[2])
+        return message.args[2], message.kwargs["reply_markup"]["inline_keyboard"]
+
     def test_selecting_current_country_does_not_call_route_command(self) -> None:
-        db = {
-            "enabled": True,
-            "token": "token",
-            "chatId": "111",
-            "clientSubscriptionState": {"userUpdateOffset": 88, "expiryReminders": {}},
-            "clientSubscriptions": {
-                "222": {
-                    "client": "alice",
-                    "clientId": "00000000-0000-0000-0000-000000000001",
-                    "enabled": True,
-                }
-            },
-        }
-        updates = [
-            {
-                "update_id": 89,
-                "callback_query": {
-                    "id": "callback-country-de",
-                    "data": "client:country:cascade-de",
-                    "message": {"chat": {"id": "222", "type": "private"}},
-                },
-            }
-        ]
-        events = []
+        """VIREI-235: первое нажатие закрепляет автоматическую страну, повтор не меняет маршрут."""
+        with prepared_route() as (box, _, _, _):
+            text, buttons = self.select_country("cascade-old")
+            self.assertIn("Страна подключения изменена: old.", text)
+            self.assertNotIn("Переподключи", text)
+            self.assertIn([{"text": "old (выбрана)", "callback_data": "client:country:cascade-old"}], buttons)
+            self.assertEqual(repository.load_db_sql()["clients"]["alice"]["cascadeSelectionMode"], "manual")
+            before = box.db_rows("clients", "cascade_routes")
+            text, _ = self.select_country("cascade-old")
+            self.assertIn("Эта страна уже выбрана: old.", text)
+            self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
+            text, buttons = self.select_country("auto")
+            self.assertIn("Авто (old)", text)
+            self.assertIn([{"text": "Авто (old) (выбрана)", "callback_data": "client:country:auto"}], buttons)
+            self.assertEqual(repository.load_db_sql()["clients"]["alice"]["cascadeSelectionMode"], "auto")
+            self.assertEqual(box.processes.calls, [])
 
-        def run_capture(command, timeout=20, **_kwargs):
-            events.append(("run", command, timeout))
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def test_country_switch_reports_uncertain_rollback_without_exposing_details(self):
+        for failed_restore in (False, True):
+            with self.subTest(failed_restore=failed_restore), prepared_route() as (box, _, runtime, commands):
+                _, _, switch, restore = commands
+                before = box.db_rows("clients", "cascade_routes"), box.paths.config.read_bytes()
 
-        ctx = self.make_context(
-            db,
-            updates,
-            events,
-            client_db={
-                "cascadeRoutes": {
-                    "cascade-de": {"country": "Германия"},
-                    "cascade-us": {"country": "США"},
-                },
-                "clients": {
-                    "alice": {
-                        "id": "00000000-0000-0000-0000-000000000001",
-                        "selectedCascadeTag": "cascade-de",
-                    }
-                },
-            },
-            run_capture=run_capture,
-        )
+                def switch_then_fail(*args, **kwargs):
+                    runtime["override"] = "cascade-new"
+                    return box.processes.result(1, stderr="private-switch-detail")
 
-        self.assertEqual(poller.poll_user_subscriptions(ctx, quiet=True), 0)
+                box.processes.script({switch: switch_then_fail})
+                if failed_restore:
+                    box.processes.script({restore: box.processes.result(1, stderr="private-restore-detail")})
+                with redirect_stderr(StringIO()) as log:
+                    text, buttons = self.select_country("cascade-new")
+                self.assertEqual(before, (box.db_rows("clients", "cascade_routes"), box.paths.config.read_bytes()))
+                self.assertEqual(runtime["override"], "cascade-new" if failed_restore else None)
+                if failed_restore:
+                    self.assertIn("маршрута требует проверки", text)
+                    self.assertIn("администратору", text)
+                    self.assertNotIn("Попробуй позже", text)
+                    self.assertNotIn("client:country:", str(buttons))
+                    self.assertIn("восстановление маршрута не подтверждено", log.getvalue())
+                else:
+                    self.assertIn("Попробуй позже", text)
+                    self.assertEqual(log.getvalue(), "")
+                for private in ("alice", "cascade-new", "private-switch-detail", "private-restore-detail"):
+                    self.assertNotIn(private, text + log.getvalue())
 
-        self.assertFalse(any(event[0] == "run" for event in events))
-        sent = [event for event in events if event[0] == "send"][-1]
-        self.assertIn("Эта страна уже выбрана: Германия.", sent[2])
+    def test_select_country_via_telegram_changes_only_own_balancers_without_restart(self):
+        with prepared_route() as (box, _, runtime, commands):
+            config = box.config()
+            common = bypass.outbound_by_tag(config, "cascade-old")
+            config["outbounds"].append({**common, "tag": "geoip-warning-RU"})
+            config["routing"]["domainStrategy"] = "IPOnDemand"
+            config["routing"]["rules"].insert(2, {"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-RU"})
+            self.assertTrue(bypass.sync_client_warnings(config, enabled_routes={}))
+            box.paths.config.write_text(json.dumps(config))
+            _, read, switch, _ = commands
+            balancers = {b["tag"]: b["selector"] for b in config["routing"]["balancers"]}
+            before = geoip.client_warning_tag("RU", "cascade-old")
+            after = geoip.client_warning_tag("RU", "cascade-new")
+            regional = next(key for key in balancers if balancers[key] == [before])
+            pool = next(key for key in balancers if key.startswith("geoip-pool-"))
+            pool_targets = [item["tag"] for item in config["outbounds"]
+                            if any(item["tag"].startswith(prefix) for prefix in balancers[pool])]
+
+            def info(candidates, override=None):
+                return box.processes.ok(json.dumps({"balancer": {
+                    "override": {"target": override} if override else {},
+                    "principleTarget": {"tag": candidates},
+                }}))
+
+            box.processes.script({
+                (*read[:-1], regional): [info([before]), info([before], after)],
+                (*read[:-1], pool): info(pool_targets),
+                (*switch[:-2], regional, after): box.processes.ok(),
+            })
+            text, _ = self.select_country("cascade-new")
+            self.assertIn("Переподключи VPN", text)
+            self.assertEqual(runtime["override"], "cascade-new")
+            balancers[read[-1]] = ["cascade-new"]
+            balancers[regional] = [after]
+            installed = box.config()
+            self.assertEqual({b["tag"]: b["selector"] for b in installed["routing"]["balancers"]}, balancers)
+            self.assertEqual(installed["routing"]["rules"], config["routing"]["rules"])
+            self.assertEqual(installed["outbounds"], config["outbounds"])
+            box.assert_restarted(0)
 
     def test_selecting_new_country_mentions_vpn_reconnect(self) -> None:
-        db = {
-            "enabled": True,
-            "token": "token",
-            "chatId": "111",
-            "clientSubscriptionState": {"userUpdateOffset": 90, "expiryReminders": {}},
-            "clientSubscriptions": {
-                "222": {
-                    "client": "alice",
-                    "clientId": "00000000-0000-0000-0000-000000000001",
-                    "enabled": True,
-                }
-            },
-        }
-        updates = [
-            {
-                "update_id": 91,
-                "callback_query": {
-                    "id": "callback-country-us",
-                    "data": "client:country:cascade-us",
-                    "message": {"chat": {"id": "222", "type": "private"}},
-                },
-            }
-        ]
-        events = []
-        snapshots = [
-            {
-                "cascadeRoutes": {
-                    "cascade-de": {"country": "Германия"},
-                    "cascade-us": {"country": "США"},
-                },
-                "clients": {
-                    "alice": {
-                        "id": "00000000-0000-0000-0000-000000000001",
-                        "selectedCascadeTag": "cascade-de",
-                    }
-                },
-            },
-            {
-                "cascadeRoutes": {
-                    "cascade-de": {"country": "Германия"},
-                    "cascade-us": {"country": "США"},
-                },
-                "clients": {
-                    "alice": {
-                        "id": "00000000-0000-0000-0000-000000000001",
-                        "selectedCascadeTag": "cascade-us",
-                    }
-                },
-            },
-        ]
-
-        def load_client_db():
-            if len(snapshots) > 1:
-                return snapshots.pop(0)
-            return snapshots[0]
-
-        def run_capture(command, timeout=20, **_kwargs):
-            events.append(("run", command, timeout))
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-        ctx = self.make_context(db, updates, events, client_db=load_client_db, run_capture=run_capture)
-
-        self.assertEqual(poller.poll_user_subscriptions(ctx, quiet=True), 0)
-
-        self.assertIn(
-            ("run", ["/usr/local/sbin/xray-client", "route", "alice", "cascade-us"], poller.CLIENT_ROUTE_TIMEOUT),
-            events,
-        )
-        sent = [event for event in events if event[0] == "send"][-1]
-        self.assertIn("Страна подключения изменена: США.", sent[2])
-        self.assertIn("Переподключи VPN", sent[2])
+        """VIREI-235: бот вызывает сценарий напрямую, проверяем и сообщение, и фактический override."""
+        with prepared_route() as (box, _, runtime, _):
+            with database.write_session() as conn:
+                conn.execute("UPDATE cascade_routes SET country = 'США' WHERE tag = 'cascade-new'")
+            text, _ = self.select_country("cascade-new")
+            self.assertIn("Страна подключения изменена: США.", text)
+            self.assertIn("Переподключи VPN", text)
+            self.assertEqual(runtime["override"], "cascade-new")
+            self.assertEqual(box.config()["routing"]["balancers"][0]["selector"], ["cascade-new"])
+            box.assert_restarted(0)
 
     def test_conflicting_stop_does_not_acknowledge_or_roll_back_another_chat(self) -> None:
         events = []

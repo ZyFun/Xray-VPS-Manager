@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from xray_vps_manager.core import process
+from xray_vps_manager.core import process, transition_window
 from xray_vps_manager.core.clock import utc_stamp
 from xray_vps_manager.core.compensation import compensate
 from xray_vps_manager.core.errors import ConflictError, StateError, ValidationError
@@ -14,7 +14,7 @@ from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity_blocklist as repository
-from xray_vps_manager.routing import blocklist_history
+from xray_vps_manager.routing import blocklist_history, geoip_warning
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.apply import apply_config, restore_config_backup, test_config_file
 from xray_vps_manager.xray.config import config_bytes, parse_config, read_config_snapshot
@@ -88,6 +88,7 @@ def _restore_owned(original, config, owned, record, known, active):
 
 def _prepare(package, version="3.3.3", *, before_restart=None, backup_id=None):
     original, config = read_config_snapshot(paths().config)
+    geoip_warning.require_compatible_markers(package, config)
     known, active, prior = _entries(original)
     owned = []
     previous = blocklist_history.owned_for_rollback(prior, original, config, known, active, version)
@@ -158,48 +159,51 @@ def complete_downgrade(handoff):
         blocklist_history.complete_downgrade(handoff[1])
 
 
-def recover_interrupted_writer(interrupted_target, restore_files, *, backup_id, live_version=None, protected_handoff=None,
+def recover_interrupted_writer(interrupted_target, restore_files, *, backup_id, writer_version, package=None, live_version=None,
+                               protected_handoff=None,
                                previous_writer=False, attempted_version=None, retry_version=None):
     """Проверить итоговый маршрут до копирования и удерживать блокировку до его применения."""
-    with manager_lock(purpose="восстановление подтверждённых правил 3.3.5"):
+    with manager_lock(purpose=f"восстановление подтверждённых правил {writer_version}"):
         if not paths().manager_db.is_file():
             raise ConflictError("Для проверки правил перед восстановлением нужна исходная manager.db.")
         original, config = read_config_snapshot(paths().config)
+        geoip_warning.require_compatible_markers(package, config)
         known, active, prior = _entries(original, allow_return=True)
         data = json.loads(prior[0][0]) if prior[0] else {}
         attempt = data.get("return335")
         if attempt and attempt["backup"] != backup_id:
-            raise ConflictError("Для повтора требуется та же неизменённая резервная копия 3.3.5.")
+            raise ConflictError("Для повтора требуется та же неизменённая резервная копия менеджера.")
         if protected_handoff is not None:
             target, expected = protected_handoff
-            if live_version not in (None, "3.3.5", target) or prior[0] != expected:
+            if live_version not in (None, writer_version, target) or prior[0] != expected:
                 raise ConflictError("Поколение пакета или запись передачи изменились в окне понижения.")
             interrupted_target = target
         elif attempt:
-            if live_version not in (None, "3.3.5") and not (live_version == retry_version == data["handoff"]):
+            if live_version not in (None, writer_version) and not (live_version == retry_version == data["handoff"]):
                 raise ConflictError("Поколение пакета не подтверждено для повтора возврата.")
             interrupted_target = data["handoff"]
-        elif previous_writer and not interrupted_target and prior[0]:
-            # .old подтверждает прерванную замену 3.3.5; .new мог быть частично очищен.
-            # Позиции правил и точные байты проверяет interrupted_handoff_rules.
-            if "rollback" in data:
+        elif previous_writer and live_version is None:
+            if "rollback" in data and not interrupted_target:
+                # .new мог быть частично очищен. Позиции и байты проверяет interrupted_handoff_rules.
                 interrupted_target = data["handoff"]
-            elif "source" in data:
-                interrupted_target = "3.3.5"
+            elif "source" in data and interrupted_target not in transition_window.WINDOW_JOBS:
+                # До первой синхронизации source относится к подтверждённому пакету в .old.
+                # В .new может быть следующий выпуск, который ещё не установлен.
+                interrupted_target = writer_version
         elif live_version is not None:
             # Если пакет уже установлен, каталоги перестали доказывать направление
             # предыдущего обмена. Сохранённая проверка source допускает переустановку.
-            if live_version != "3.3.5" and live_version != attempted_version:
+            if live_version != writer_version and live_version != attempted_version:
                 if attempted_version is not None:
                     raise ConflictError(f"Ожидался установленный пакет {attempted_version}, обнаружен {live_version or 'неизвестный'}.")
                 raise ConflictError("Для перехода со старой версии проверьте работающий менеджер программой обновления на 3.3.5.")
-            interrupted_target = "3.3.5"
+            interrupted_target = writer_version
         prepared_policy = attempt["after"] if attempt else None
         already_written = bool(prepared_policy and prepared_policy["sha256"] == hashlib.sha256(original).hexdigest())
         if already_written:
             owned = blocklist_history.rules_at(config, attempt["after"])
         else:
-            owned = blocklist_history.interrupted_handoff_rules(prior[0], original, config, interrupted_target)
+            owned = blocklist_history.interrupted_handoff_rules(prior[0], original, config, interrupted_target, writer_version)
         if owned is None:
             confirmed = blocklist_history.owned_for_sync(prior, config, known, active)
             blocklist_history.preview_sync(config, active, known, confirmed)
@@ -249,6 +253,12 @@ def compatible_rollback(package, installed, version, *, before_restart=None, cap
                         unbound = blocklist_history.remove_backup_binding(bound)
                         _undo((applied, owned, previous, unbound))
                     raise ConflictError("Конфигурация изменилась до установки прежнего пакета.")
+        elif paths().config.exists():
+            switch.enter_context(manager_lock(purpose="проверка маршрутов перед заменой менеджера"))
+            original, config = read_config_snapshot(paths().config)
+            geoip_warning.require_compatible_markers(package, config)
+            if paths().config.read_bytes() != original:
+                raise ConflictError("Конфигурация изменилась перед заменой менеджера.")
         try:
             yield switch.close
         except BaseException as error:

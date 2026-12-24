@@ -1,5 +1,6 @@
 """Конфигурация локальных SOCKS-входов для проб WARP."""
 
+import base64
 import configparser
 from collections.abc import Iterator
 from copy import deepcopy
@@ -13,8 +14,9 @@ from xray_vps_manager.xray.cascade import (
     WARP_OUTBOUND_TAG, is_managed_catchall_rule, referenced_outbound_tags as _referenced_outbound_tags,
 )
 from xray_vps_manager.xray.config import (
-    dns_source_tags, effective_routing_field, effective_slice_values, effective_struct_sections, inbound_port_ranges,
-    json_field, json_string_field, json_string_list, probe_balancers, probe_outbounds, routing_rule_list,
+    dns_source_tags, effective_routing_field, effective_slice_values, inbound_port_ranges, json_field,
+    json_string_field, json_string_list, observatory_selectors, probe_balancers, probe_outbounds, reverse_tags,
+    routing_member, routing_rule_list,
 )
 
 TEST_INBOUND_TAG = "warp-test-socks"
@@ -66,17 +68,98 @@ def _endpoint_probe_references(config: dict, outbounds: list[dict]) -> tuple[set
 
 
 def wireguard_identities(outbound: dict | None) -> set[tuple[str, str]]:
-    if json_string_field(outbound, "protocol") != "wireguard":
+    if json_string_field(outbound, "protocol").lower() != "wireguard":
         return set()
     settings = json_field(outbound, "settings")
     key = json_string_field(settings, "secretKey")
-    peers = json_field(settings, "peers") or []
-    return {(key, public) for peer in peers if key and (public := json_string_field(peer, "publicKey"))}
+    if not key:
+        return set()
+    peers = effective_slice_values((settings,), "peers", "", _peer_public_key)
+    secret = _wireguard_key(key)
+    return {(secret, _wireguard_key(public)) for public in peers if public}
+
+
+def _wireguard_key(value: str) -> str:
+    """Сопоставить одну пару ключей независимо от принятой Xray записи."""
+    try:
+        if re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            raw = bytes.fromhex(value)
+        else:
+            encoded = value.removesuffix("=").replace("\r", "").replace("\n", "")
+            alphabet = None if re.search(r"[+/]", encoded) else b"-_"
+            raw = base64.b64decode(encoded + "=", altchars=alphabet, validate=True)
+    except ValueError:
+        return value
+    return base64.b64encode(raw).decode("ascii") if len(raw) == 32 else value
+
+
+def _peer_public_key(peer: object, previous: str) -> str:
+    if peer is None:
+        return ""
+    if not isinstance(peer, dict):
+        raise ValidationError("Expected an object in WireGuard peers.")
+    return json_string_field(peer, "publicKey", previous)
 
 
 def wireguard_profile_key(outbound: dict) -> frozenset[tuple[str, str]] | str:
     """Ключи профиля сохраняются при замене endpoint. Без них сравниваются все настройки."""
     return frozenset(wireguard_identities(outbound)) or json.dumps(outbound.get("settings"), sort_keys=True)
+
+
+def isolate_wireguard_probe(config: dict, target_tag: str) -> None:
+    """Сохранить обращения к копиям проверяемого пира во временном конфиге."""
+    if field := _noncanonical_probe_array(config):
+        raise ConflictError(f"WARP probe requires a single lowercase {field} array.")
+    outbounds = config["outbounds"]
+    targets = [item for item in outbounds if json_string_field(item, "tag") == target_tag]
+    if len(targets) != 1:
+        raise ConflictError(f"WARP probe requires a unique outbound {target_tag}.")
+    target = targets[0]
+    identities = wireguard_identities(target)
+    if not identities:
+        raise ValidationError(f"WARP probe requires a WireGuard peer on outbound {target_tag}.")
+    # Другая конфигурация того же пира может иметь собственные параметры.
+    # Она остаётся видимой проверке достижимости и не подменяется прямым выходом.
+    settings = _probe_peer_settings(target)
+    if settings is None:
+        return
+    for index, outbound in enumerate(outbounds):
+        if outbound is not target and identities == wireguard_identities(outbound):
+            if _probe_peer_settings(outbound) == settings:
+                outbounds[index] = {
+                    "tag": json_string_field(outbound, "tag"), "protocol": "freedom",
+                    "proxySettings": {"tag": target_tag},
+                }
+
+
+def _probe_peer_settings(outbound: dict) -> dict | None:
+    fields = _unambiguous_fields(outbound)
+    if fields is None or fields.keys() != {"tag", "protocol", "settings"}:
+        return None
+    settings = _unambiguous_fields(fields["settings"])
+    if settings is None or not isinstance(settings.get("peers"), list):
+        return None
+    settings["secretkey"] = _wireguard_key(json_string_field(settings, "secretkey"))
+    peers = []
+    for peer in settings["peers"]:
+        peer_fields = _unambiguous_fields(peer)
+        if peer_fields is None or not json_string_field(peer_fields, "endpoint"):
+            return None
+        peer_fields.pop("endpoint", None)
+        for field in ("publickey", "presharedkey"):
+            if key := json_string_field(peer_fields, field):
+                peer_fields[field] = _wireguard_key(key)
+        peers.append(peer_fields)
+    settings["peers"] = peers
+    return settings
+
+
+def _unambiguous_fields(value: object) -> dict | None:
+    """Сравнение пиров допускает регистр полей, но не догадки о повторных значениях."""
+    if not isinstance(value, dict):
+        return None
+    fields = {key.casefold(): item for key, item in value.items()}
+    return fields if len(fields) == len(value) else None
 
 
 def _rule_networks(value: object) -> frozenset[str] | None:
@@ -165,16 +248,26 @@ def _possible_outbounds(
     return candidates
 
 
-def _observer_selector(item: object, previous: str) -> str:
-    if item is None:
-        return previous
-    if isinstance(item, str):
-        return item
-    raise ValidationError("Expected a string in observatory subjectSelector.")
-
-
 def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = None) -> set[tuple[str, str]]:
-    """Пиры WireGuard на возможных путях пробы, DNS и фоновых наблюдателей."""
+    return {identity for profile in routed_wireguard_profiles(config, inbound_tags) for identity in profile}
+
+
+def routed_wireguard_profiles(config: dict, inbound_tags: set[str] | None = None) -> Iterator[set[tuple[str, str]]]:
+    """Пиры каждого WireGuard-выхода на путях пробы, DNS и фоновых наблюдателей."""
+    for outbound in routed_wireguard_outbounds(config, inbound_tags):
+        yield wireguard_identities(outbound)
+
+
+def working_wireguard_outbounds(config: dict) -> Iterator[dict]:
+    inbounds = effective_slice_values(
+        (config,), "inbounds", "", lambda item, previous: json_string_field(item, "tag", previous),
+    )
+    # Reverse bridge передаёт свой тег диспетчеру как виртуальный вход.
+    sources = set(inbounds) | reverse_tags(config, "bridges")
+    return routed_wireguard_outbounds(config, sources or None)
+
+
+def routed_wireguard_outbounds(config: dict, inbound_tags: set[str] | None = None) -> Iterator[dict]:
     outbounds = probe_outbounds(config)
     balancers = {row["tag"]: row for row in probe_balancers(config) if row["tag"]}
     rules = effective_routing_field(config, "rules") or []
@@ -183,19 +276,13 @@ def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = No
         tag: item for item in outbounds
         if (tag := json_string_field(item, "tag"))
     }
-    selectors = tuple(
-        selector for key in ("observatory", "burstObservatory")
-        for selector in effective_slice_values(
-            effective_struct_sections(config, key), "subjectSelector", "", _observer_selector,
-        )
-    )
+    selectors = observatory_selectors(config)
     pending = [outbound for tag, outbound in by_tag.items() if tag.startswith(selectors)]
     sources = set(inbound_tags) if inbound_tags is not None else {None}
     sources.update(dns_source_tags(config))
     for source in sources:
         pending.extend(_possible_outbounds(rules, source, by_tag, default, balancers))
     seen = set()
-    identities = set()
     while pending:
         outbound = pending.pop()
         if id(outbound) in seen:
@@ -207,8 +294,8 @@ def routed_wireguard_identities(config: dict, inbound_tags: set[str] | None = No
             # Без явной метки повторной маршрутизации оставляем все возможные источники.
             source = json_string_field(json_field(outbound, "settings"), "inboundTag")
             pending.extend(_possible_outbounds(rules, source or None, by_tag, default, balancers))
-        identities.update(wireguard_identities(outbound))
-    return identities
+        if wireguard_identities(outbound):
+            yield outbound
 
 
 def remove_endpoint_probe_artifacts(config: dict) -> bool:
@@ -370,14 +457,26 @@ def warp_outbound_from_profile(settings: dict) -> dict:
 
 
 def upsert_warp_outbound(config: dict, outbound: dict, *, replace: bool = True, keep_order: bool = False) -> None:
+    _warp_outbound_slot(config)
     # Проба копирует порядок outbound, чтобы маршрут по умолчанию совпал с рабочим.
     outbounds = config.setdefault("outbounds", []) if keep_order else cascade_config.ensure_base_outbounds(config)
-    for index, item in enumerate(outbounds):
-        if item.get("tag") == WARP_OUTBOUND_TAG:
-            if replace:
-                outbounds[index] = outbound
-            return
-    outbounds.append(outbound)
+    index = _warp_outbound_slot(config)
+    if index is None:
+        outbounds.append(outbound)
+    elif replace:
+        outbounds[index] = outbound
+
+
+def _warp_outbound_slot(config: dict) -> int | None:
+    if any(key != "outbounds" and key.casefold() == "outbounds" for key in config):
+        raise ConflictError("WARP requires a single lowercase outbounds array.")
+    slots = [
+        index for index, item in enumerate(probe_outbounds(config))
+        if json_string_field(item, "tag") == WARP_OUTBOUND_TAG
+    ]
+    if len(slots) > 1:
+        raise ConflictError("WARP requires a unique outbound warp-out.")
+    return slots[0] if slots else None
 
 
 def catchall_to_restore(config: dict) -> str:
@@ -385,22 +484,41 @@ def catchall_to_restore(config: dict) -> str:
     for rule in effective_routing_field(config, "rules") or ():
         if is_managed_catchall_rule(rule):
             return json_string_field(rule, "outboundTag")
+    if legacy_warp_default(config):
+        return WARP_OUTBOUND_TAG
     return cascade_config.effective_catchall_tag(config)
 
 
+def legacy_warp_default(config: dict) -> bool:
+    return (
+        cascade_config.effective_catchall_rule(config) is None
+        and json_string_field(cascade_config.default_outbound(config), "tag") == WARP_OUTBOUND_TAG
+    )
+
+
 def enable_warp_route(config: dict, outbound: dict) -> None:
+    already_enabled = catchall_to_restore(config) == WARP_OUTBOUND_TAG
+    routing, strategy = routing_member(config, "domainStrategy", create=False)
+    strategy_was_missing = strategy not in routing
     upsert_warp_outbound(config, outbound)
     remove_temporary_warp_test_config(config)
     client_routes.remove_all_client_route_config(config)
     cascade_config.replace_managed_catchall_route(config, WARP_OUTBOUND_TAG)
+    if already_enabled and strategy_was_missing:
+        routing, strategy = routing_member(config, "domainStrategy", create=False)
+        routing.pop(strategy, None)
 
 
 def disable_warp_route(
     config: dict, previous_catchall: str | None = None, *, cascade_history: tuple[str, ...] = (),
+    restored_strategy: str = "",
 ) -> bool:
     changed = remove_temporary_warp_test_config(config)
+    legacy = legacy_warp_default(config)
+    if legacy:
+        cascade_config.append_catchall_route(config, WARP_OUTBOUND_TAG, preserve_strategy=True)
     changed = cascade_config.ensure_direct_first(config) or changed
-    rules = cascade_config.routing_rules(config)
+    rules = routing_rule_list(config)
     for index, rule in enumerate(rules):
         if not cascade_config.is_xray_catchall_rule(rule, WARP_OUTBOUND_TAG):
             continue
@@ -409,13 +527,15 @@ def disable_warp_route(
                 if not cascade_config.is_xray_catchall_rule(candidate, WARP_OUTBOUND_TAG)]
         other_rules = [*rules[:index], *kept]
         if previous_catchall is None or (previous_catchall and not any(
-            outbound.get("tag") == previous_catchall for outbound in config.get("outbounds", [])
+            outbound.get("tag") == previous_catchall for outbound in probe_outbounds(config)
         )):
             previous_catchall = cascade_config.selected_cascade_tag(config, cascade_history)
         if previous_catchall and not any(
             is_managed_catchall_rule(candidate) or cascade_config.is_xray_catchall_rule(candidate, previous_catchall)
             for candidate in other_rules
         ):
+            if legacy:
+                cascade_config.ensure_legacy_catchall_safe(config, restored_strategy=restored_strategy)
             other_rules.insert(index, cascade_config.with_outbound_tag(rule, previous_catchall))
         rules[:] = other_rules
         if was_effective and (restored := cascade_config.effective_cascade_tag(config)):
@@ -425,10 +545,31 @@ def disable_warp_route(
 
 
 def remove_warp_outbound(config: dict) -> bool:
-    before = config.setdefault("outbounds", [])
-    after = [item for item in before if item.get("tag") != WARP_OUTBOUND_TAG]
-    config["outbounds"] = after
-    return len(after) != len(before)
+    index = _warp_outbound_slot(config)
+    if index is None:
+        return False
+    del config["outbounds"][index]
+    if _warp_outbound_slot(config) is not None:
+        raise ConflictError("Cannot confirm removal of warp-out.")
+    return True
+
+
+def check_warp_removal_dependencies(config: dict) -> None:
+    """Проверить ссылки и фактические селекторы после пересчёта маркеров."""
+    rules = effective_routing_field(config, "rules") or ()
+    balancers = probe_balancers(config)
+    outbounds = probe_outbounds(config)
+    if (WARP_OUTBOUND_TAG in _referenced_outbound_tags({"outbounds": outbounds}, balancers=balancers)
+            or any(json_string_field(rule, "outboundTag") == WARP_OUTBOUND_TAG for rule in rules)):
+        raise ValidationError("Cannot remove warp-out: a custom outbound or routing rule still uses it.")
+    used = {json_string_field(rule, "balancerTag") for rule in rules if not json_string_field(rule, "outboundTag")}
+    remaining = {tag for item in outbounds if (tag := json_string_field(item, "tag"))}
+    for balancer in balancers:
+        prefixes = tuple(balancer["selector"])
+        if (balancer["tag"] in used and WARP_OUTBOUND_TAG.startswith(prefixes)
+                and not any(tag.startswith(prefixes) for tag in remaining)
+                and cascade_config.balancer_fallback_tag(balancer) not in remaining):
+            raise ValidationError(f"Cannot remove warp-out: balancer {balancer['tag']} would lose its route.")
 
 
 def _remove_inbound(config: dict, tag: str) -> bool:

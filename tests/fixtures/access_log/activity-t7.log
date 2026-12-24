@@ -1,0 +1,5 @@
+2026/10/06 13:40:00.101234 from tcp:192.0.2.1:51000 accepted tcp:one.example:443 [vless-reality -> geoip-warning-RU] email: alice|created=2026-10-06T12:00:00Z|connection=vless-reality
+2026/10/06 13:58:00 from tcp:192.0.2.1:51001 accepted tcp:203.0.113.7:443 [vless-reality -> geoip-warning-RU] email: alice|created=2026-10-06T12:00:00Z|connection=vless-reality
+2026/10/06 13:59:00 from udp:192.0.2.1:51002 accepted udp:dns.example:53 [vless-reality -> direct] email: alice|created=2026-10-06T12:00:00Z|connection=vless-reality
+2026/10/06 14:01:00.123456 from tcp:192.0.2.1:51003 accepted tcp:other.example:8443 [vless-reality -> geoip-warning-DE] email: alice|created=2026-10-06T12:00:00Z|connection=vless-reality
+2026/10/06 14:02:00 from tcp:192.0.2.1:51004 accepted tcp:one.example:443 [vless-reality -> direct] email: alice|created=2026-10-06T12:00:00Z|connection=vless-reality

@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import subprocess
 import time
 from typing import Callable
 
@@ -14,10 +13,12 @@ from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.core.paths import MANAGER_DB_PATH
-from xray_vps_manager.core.process import (
-    WRITER_RESTART_UNITS,
+from xray_vps_manager.core.systemd import (
     WRITER_STOP_UNITS,
     Runner,
+    writers_paused,
+    # Сохранённые имена общего API очистки и restore.
+    WRITER_RESTART_UNITS,
     active_units,
     restart_units,
     stop_writer_units,
@@ -142,7 +143,7 @@ def cleanup_activity_data(
     db_path: str | Path = MANAGER_DB_PATH,
     backup_dir: str | Path | None = None,
     run_systemctl: bool = True,
-    runner: Runner = subprocess.run,
+    runner: Runner | None = None,
     log: Logger | None = None,
 ) -> CleanupResult:
     days = retention_days or settings.retention_days()
@@ -154,15 +155,10 @@ def cleanup_activity_data(
         purpose="activity cleanup",
     )
     log = log or (lambda _message: None)
-    units_to_restart: tuple[str, ...] = ()
-    stopped_units: tuple[str, ...] = ()
-    backup_path: Path | None = None
-    try:
-        if run_systemctl:
-            units_to_restart = active_units(WRITER_RESTART_UNITS, runner=runner)
-            log("Stopping manager writer services and timers...")
-            stopped_units = stop_writer_units(runner=runner)
-
+    stopped_units = WRITER_STOP_UNITS if run_systemctl else ()
+    with writers_paused(
+        stopped_units, timers_and_poller_only=True, progress=log, runner=runner,
+    ) as units_to_restart:
         log("Creating SQLite backup before cleanup...")
         backup_path = database.backup_database(db_path, backup_dir=backup_dir, label="pre-cleanup")
 
@@ -188,7 +184,3 @@ def cleanup_activity_data(
             stopped_units=stopped_units,
             restarted_units=units_to_restart,
         )
-    finally:
-        if run_systemctl:
-            log("Starting manager writer services and timers...")
-            restart_units(units_to_restart, runner=runner)

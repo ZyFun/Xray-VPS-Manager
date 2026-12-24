@@ -9,8 +9,9 @@ from xray_vps_manager.commands.presenters import (
     bypass_errors, print_added_bypass, print_bypass_conflict, print_bypass_details, print_bypass_table,
     print_geoip_region_table,
 )
+from xray_vps_manager.core.errors import ValidationError
 from xray_vps_manager.routing import bypass, route_test
-from xray_vps_manager.runner import command_entry, fail as die
+from xray_vps_manager.runner import command_entry
 from xray_vps_manager.xray import bypass as bypass_config
 
 GEOIP_REGION_PRESETS = {
@@ -69,10 +70,10 @@ def read_region(argument, missing_tag=""):
     if missing_tag:
         print(f"GeoIP bypass metadata is missing for {missing_tag}; choose region to repair it.")
     if not argument and not sys.stdin.isatty():
-        die("--region CODE is required in non-interactive mode.")
+        raise ValidationError("--region CODE is required in non-interactive mode.")
     code = argument or choose_geoip_region()
     if not code:
-        die("GeoIP region is required.")
+        raise ValidationError("GeoIP region is required.")
     code = bypass_config.normalize_region_code(code)
     return code, GEOIP_REGION_PRESETS.get(code, "geoip.dat")
 
@@ -88,7 +89,7 @@ def read_test_target(argument, default):
     try:
         return bypass.normalize_test_target(argument)
     except ValueError as exc:
-        die(str(exc))
+        raise ValidationError(str(exc)) from exc
 
 
 def read_vless_link() -> str:
@@ -96,7 +97,7 @@ def read_vless_link() -> str:
         print("Paste bypass VLESS link and press Enter:")
     uri = sys.stdin.readline().strip()
     if not uri:
-        die("Empty link.")
+        raise ValidationError("Empty link.")
     return uri
 
 
@@ -105,7 +106,7 @@ def select_tag(args, prompt, config, routes):
         return bypass.tag_for_input(args[0])
     tags = bypass.route_tags(config, routes)
     if not tags:
-        die("GeoIP bypass routes are not configured. Add a bypass first.")
+        raise ValidationError("GeoIP bypass routes are not configured. Add a bypass first.")
     while True:
         print_bypass_table(config, routes)
         default = "1" if len(tags) == 1 else ""
@@ -133,7 +134,7 @@ def parse_options(args):
         elif item in ("--region", "--test-target", "--target"):
             value = next(items, None)
             if value is None:
-                die(f"{item} requires value.")
+                raise ValidationError(f"{item} requires value.")
             options["--test-target" if item == "--target" else item] = value
         else:
             rest.append(item)
@@ -168,11 +169,11 @@ def cmd_status():
 def cmd_add(args):
     rest, region, target, replace = parse_options(args)
     if not rest and not sys.stdin.isatty():
-        die("Usage: xray-set-bypass add NAME --region CODE")
+        raise ValidationError("Usage: xray-set-bypass add NAME --region CODE")
     name = bypass.normalize_name(rest[0] if rest else input("Bypass name: ").strip())
     tag = bypass_config.bypass_tag(name)
     if not sys.stdin.isatty() and not region:
-        die("--region CODE is required in non-interactive mode.")
+        raise ValidationError("--region CODE is required in non-interactive mode.")
     change = bypass.add(name, tag, read_vless_link(), partial(read_region, region), partial(read_test_target, target),
                         confirm_replace, replace=replace)
     print_added_bypass(change)
@@ -196,7 +197,7 @@ def cmd_enable(args):
 def cmd_region(args):
     rest, region, target, replace = parse_options(args)
     if not rest and not sys.stdin.isatty():
-        die("Usage: xray-set-bypass region NAME [CODE] [--replace]")
+        raise ValidationError("Usage: xray-set-bypass region NAME [CODE] [--replace]")
     region = rest[1] if len(rest) >= 2 else region
     change = bypass.set_region(
         partial(select_tag, rest, "Bypass"), partial(read_region, region),
@@ -210,7 +211,7 @@ def cmd_region(args):
 def cmd_target(args):
     rest, region, target, _ = parse_options(args)
     if not sys.stdin.isatty() and (not rest or len(rest) < 2 and not target):
-        die("Usage: xray-set-bypass target NAME TARGET")
+        raise ValidationError("Usage: xray-set-bypass target NAME TARGET")
     target = rest[1] if len(rest) >= 2 else target
     record = bypass.set_target(
         partial(select_tag, rest, "Bypass"), partial(read_region, region), partial(read_test_target, target),
@@ -273,10 +274,7 @@ TARGET can be a domain, IP address, or http/https URL. Use "-" to clear the stor
 def main():
     bypass.check_config_exists()
     args = sys.argv[1:]
-    if not args:
-        cmd_add([])
-        return
-    command = args[0]
+    command = args[0] if args else "add"
     handlers = {
         cmd_add: ("add", "set", "replace"),
         cmd_enable: ("enable",),
@@ -286,19 +284,15 @@ def main():
         cmd_remove: ("remove", "delete", "rm"),
         cmd_test: ("test", "--test"),
     }
-    if command in ("-h", "--help", "help"):
-        print_usage()
-    elif command in ("list", "status", "--list", "--status"):
-        cmd_status()
-    elif command in ("--region", "--test-target", "--target", "--replace"):
-        cmd_add(args)
-    else:
-        for action, aliases in handlers.items():
-            if command in aliases:
-                action(args[1:])
-                return
-        print_usage()
-        raise SystemExit(1)
+    if command in ("list", "status", "--list", "--status"):
+        return cmd_status()
+    if command in ("--region", "--test-target", "--target", "--replace"):
+        return cmd_add(args)
+    for action, aliases in handlers.items():
+        if command in aliases:
+            return action(args[1:])
+    print_usage()
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":

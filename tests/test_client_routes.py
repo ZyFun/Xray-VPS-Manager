@@ -199,22 +199,33 @@ class ClientRouteBoundaryTests(unittest.TestCase):
             client_credentials.client_emails("alice", {})
 
     def test_pure_config_uses_supplied_emails_without_normalizing_credentials(self):
+        """VIREI-235: вычисленный тег получает пометку auto и при сборке одного правила."""
         config = route_config()
         entry = {"id": "uuid", "credentials": "not-a-dict"}
         emails = ["alice|custom=value", "alice|connection=second"]
         self.assertTrue(client_routes.ensure_client_route_config(config, "alice", entry, emails=emails))
         rule = next(rule for rule in config["routing"]["rules"] if "user" in rule)
         self.assertEqual(rule["user"], emails)
-        self.assertEqual(entry, {"id": "uuid", "credentials": "not-a-dict", "selectedCascadeTag": "cascade-de"})
+        self.assertEqual(entry, {"id": "uuid", "credentials": "not-a-dict",
+                                 "selectedCascadeTag": "cascade-de", "cascadeSelectionMode": "auto"})
 
     def test_skipped_routes_do_not_resolve_credentials(self):
-        for selected, catchall in (("missing", "cascade-de"), ("cascade-de", "warp-out")):
-            with self.subTest(selected=selected, catchall=catchall):
-                config = route_config()
-                config["routing"]["rules"][-1]["outboundTag"] = catchall
-                entry = {"selectedCascadeTag": selected}
-                self.assertFalse(client_route_service.ensure_client_route_config(config, "alice", entry))
-                self.assertEqual(entry, {"selectedCascadeTag": selected})
+        """VIREI-235: пропускается только некаскадный маршрут, потерянная страна теперь даёт авто."""
+        config = route_config()
+        config["routing"]["rules"][-1]["outboundTag"] = "warp-out"
+        entry = {"selectedCascadeTag": "cascade-de"}
+        self.assertFalse(client_route_service.ensure_client_route_config(config, "alice", entry))
+        self.assertEqual(entry, {"selectedCascadeTag": "cascade-de"})
+
+    def test_missing_selection_follows_active_even_when_rebuilding_one_rule(self):
+        config = route_config()
+        entry = {"id": "uuid", "selectedCascadeTag": "cascade-missing", "cascadeSelectionMode": "manual"}
+        for tag in ("cascade-de", "cascade-us"):
+            config["routing"]["rules"][-1]["outboundTag"] = tag
+            self.assertTrue(client_route_service.ensure_client_route_config(config, "alice", entry))
+            self.assertEqual(entry["cascadeSelectionMode"], "auto")
+            self.assertEqual(entry["selectedCascadeTag"], tag)
+            self.assertEqual(config["routing"]["balancers"][0]["selector"], [tag])
 
     def test_credential_failure_preserves_preparation_order(self):
         config = route_config()
@@ -229,12 +240,13 @@ class ClientRouteBoundaryTests(unittest.TestCase):
         self.assertEqual(entry["selectedCascadeTag"], "cascade-us")
 
     def test_snapshot_operations_do_not_open_or_create_database(self):
+        """VIREI-235: в снимке без БД вычисленная страна тоже помечена как автоматическая."""
         with Sandbox(db=None) as box:
             box.paths.manager_db.unlink()
             config = route_config()
             db = {"clients": {"alice": {"id": "uuid", "created": "stamp"}}}
             self.assertTrue(client_route_service.ensure_all_client_route_config(config, db))
-            self.assertEqual(client_route_service.selected_route_label(db, db["clients"]["alice"]), "de")
+            self.assertEqual(client_route_service.selected_route_label(db, db["clients"]["alice"]), "Авто (de)")
             self.assertEqual(len(client_route_service.route_options(db, config)), 2)
             self.assertFalse(box.paths.manager_db.exists())
             self.assertEqual(box.processes.calls, [])

@@ -1,6 +1,6 @@
 """Выполнение всех точечных компенсаций с сохранением причин ошибок."""
 
-from xray_vps_manager.core.errors import ManagerError, StateError
+from xray_vps_manager.core.errors import CompensationError, ManagerError, StateError
 
 
 def compensate(error: BaseException, actions) -> None:
@@ -14,7 +14,7 @@ def compensate(error: BaseException, actions) -> None:
             failures.append(f"{name}: {reason}\n{getattr(rollback_error, 'detail', '')}".strip())
     if failures:
         original = str(error) or type(error).__name__
-        raise StateError(
+        raise CompensationError(
             "Операция и её компенсация завершились с ошибкой; состояние не подтверждено",
             detail=f"Операция: {original}\n{getattr(error, 'detail', '')}\n" + "\n".join(failures),
         ) from error

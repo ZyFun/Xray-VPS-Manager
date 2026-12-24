@@ -2,28 +2,39 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from itertools import batched
 from typing import Callable
 
-from xray_vps_manager.activity import blocklist as activity_blocklist
 from xray_vps_manager.activity import bypass as activity_bypass
 from xray_vps_manager.activity import parser
 from xray_vps_manager.activity import raw_logs
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
-from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, CONFIG_PATH
+from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, CONFIG_PATH, DETAIL_MODE_OFF
 from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.core import time as core_time
+from xray_vps_manager.core.errors import StateError
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 
 LogFunc = Callable[[str], None]
+BATCH_SIZE = 500
 
 
-def known_clients() -> dict:
-    config = repository.load_json(CONFIG_PATH, {})
-    db = client_repository.load_db_sql()
+def known_clients(connection=None, *, config=None) -> dict:
+    if config is None:
+        config = repository.load_json(CONFIG_PATH, {})
+    if connection is None:
+        db = client_repository.load_db_sql()
+    else:
+        # Имена и email всех подключений без чтения лимитов и истории для каждого клиента.
+        with database.report_errors(message="SQLite clients cannot be read"), database.transaction(connection):
+            db = {"clients": client_repository.list_client_route_entries(connection)}
     sqlite_names = set(db.get("clients", {}))
     return {
         key: record
@@ -65,10 +76,14 @@ def retention_cutoff(days: int):
     return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
 
 
-def run_independent_maintenance(log: LogFunc) -> dict[str, int]:
-    removed_alerts = repository.prune_alerts_for_write(retention_cutoff(settings.alert_retention_days()))
-    error_sync_result = raw_logs.sync_error_log(log)
-    removed_errors = repository.prune_xray_errors_for_write(retention_cutoff(settings.xray_error_event_retention_days()))
+def run_independent_maintenance(log: LogFunc, connection=None) -> dict[str, int]:
+    removed_alerts = repository.prune_alerts_for_write(
+        retention_cutoff(settings.alert_retention_days()), connection=connection
+    )
+    error_sync_result = raw_logs.sync_error_log(log, connection=connection)
+    removed_errors = repository.prune_xray_errors_for_write(
+        retention_cutoff(settings.xray_error_event_retention_days()), connection=connection
+    )
     return {
         "removed_alerts": removed_alerts,
         "error_sync_result": error_sync_result,
@@ -88,161 +103,188 @@ def log_maintenance_result(log: LogFunc, result: dict[str, int]) -> None:
     )
 
 
-def sync_activity(log: LogFunc) -> int:
-    """Читает новые строки access.log и записывает события конвейера в ``manager.db``.
+@dataclass
+class _Counts:
+    processed: int = 0
+    detailed: int = 0
+    alerts: int = 0
+    skipped: int = 0
+    foreign_lines: int = 0
+    foreign_names: set[str] = field(default_factory=set)
 
-    Состояние окон подозрительной активности ``activity.alertWindows``, лимиты ``risk_limits()``
-    и часовой пояс менеджера читаются один раз за прогон; окна меняются в памяти и сохраняются
-    один раз в конце в той же транзакции, что и offset (VIREI-246).
+    def skip(self, event):
+        self.skipped += 1
+        if event:
+            self.foreign_names.add(event["client"])
+            self.foreign_lines += 1
 
-    Сбой посреди прогона: события до сбоя уже записаны (счётчики, alert-строки), offset не
-    продвигается и состояние окон не сохраняется, поэтому повторный прогон перечитает те же
-    строки и учтёт их в окнах один раз, а не дважды. Alert-строки не задваиваются: dedupe-ключ
-    ``add_alert_event`` суммирует ``event_count`` в существующей строке. Счётчики клиентов при
-    перечитывании учитывают события второй раз — прежнее поведение (XR-REV-006, VIREI-167).
+    def include(self, batch: _Counts):
+        self.processed += batch.processed
+        self.detailed += batch.detailed
+        self.alerts += batch.alerts
+        self.skipped += batch.skipped
+        self.foreign_lines += batch.foreign_lines
+        self.foreign_names.update(batch.foreign_names)
 
-    Параллельных прогонов нет: таймер, меню и ротация вызывают sync только через ``xray-activity``,
-    который держит ``activity.lock`` на всё время команды; перенос блокировки внутрь сценария —
-    шаг 7 плана миграции (VIREI-163).
-    """
-    repository.ensure_dirs()
-    clients = known_clients()
+    def warn_skipped_clients(self, log):
+        if self.foreign_lines:
+            log(
+                f"WARN: skipped {self.foreign_lines} access log line(s) of client(s) missing from SQLite: "
+                f"{', '.join(sorted(self.foreign_names))}; their activity is not recorded."
+            )
+
+
+def _skip_access_log(connection, log, reason, *, failed=False):
+    log(reason)
+    maintenance = run_independent_maintenance(log, connection)
+    log_maintenance_result(log, maintenance)
+    return 1 if failed else maintenance_exit_code(maintenance)
+
+
+def _progress(inode, offset):
+    return {
+        "path": str(ACCESS_LOG_PATH), "inode": inode, "offset": offset,
+        "updated": activity_time.utc_stamp(),
+    }
+
+
+def _parse_batch(lines, clients, foreign_clients, config, routes, counts):
+    events = []
+    for raw in lines:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        event = parser.parse_access_line(line, clients)
+        if not event:
+            counts.skip(parser.parse_access_line(line, foreign_clients) if foreign_clients else None)
+            continue
+        activity_bypass.append_bypass_risk(event, config=config, enabled_routes=routes)
+        events.append(event)
+    return events
+
+
+def _write_events(connection, events, options, counts):
+    for event in events:
+        result = repository.record_pipeline_event(connection, event, **options)
+        if not result["storedCounters"]:
+            # Клиента успели удалить после чтения списка.
+            counts.skip(event)
+            continue
+        counts.detailed += int(result["storedDetail"])
+        counts.alerts += result["storedAlerts"]
+        counts.processed += 1
+
+
+def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts) -> bool:
+    inode, offset, data = tail
+    same_file = state.get("inode") == inode
+    # После усечения файл может снова вырасти за прежний offset до повтора сбойного батча.
+    if (same_file and state.get("offset") != offset) or (not same_file and not data):
+        with database.write_transaction(connection):
+            sqlite_activity.upsert_access_log_state(connection, _progress(inode, offset))
+    if not data:
+        return True
+
+    routes = activity_bypass.load_enabled_routes(connection)
+    with database.report_errors(message="SQLite activity state cannot be read"):
+        windows = repository.load_alert_windows(connection)
+    options = {
+        "detail_mode": capture_status["mode"],
+        "selected_clients": capture_status["selectedClients"],
+        "alerts_enabled": settings.alerts_enabled(),
+        "window_state": windows,
+        "risk_limits": settings.risk_limits(),
+        "display_tz": core_time.manager_timezone()[0],
+    }
+    for number, lines in enumerate(batched(BytesIO(data), BATCH_SIZE), start=1):
+        start = offset
+        offset += sum(map(len, lines))
+        batch = _Counts()
+        events = _parse_batch(lines, clients, foreign_clients, config, routes, batch)
+        saving_progress = False
+        try:
+            with database.write_transaction(connection):
+                _write_events(connection, events, options, batch)
+                saving_progress = True
+                repository.save_batch_progress(connection, windows, _progress(inode, offset))
+        except Exception as exc:
+            previous = "previous batches committed, " if number > 1 else ""
+            position = f"in batch {number}; {previous}access log offset remains at byte {start}"
+            # Сбой сохранения состояния или COMMIT доходит до CLI и при --quiet.
+            if saving_progress:
+                raise StateError(f"Activity state write failed {position}: {exc}") from exc
+            if number == 1:
+                log(f"Activity pipeline write failed; access log offset was not advanced: {exc}")
+            else:
+                log(f"Activity pipeline write failed {position}: {exc}")
+            return False
+        counts.include(batch)
+    return True
+
+
+def _finish_sync(connection, detail_mode):
+    """Обслуживание и отметка успешного прогона не меняют уже зафиксированный offset."""
+    retention_days = settings.retention_days()
+    with database.write_transaction(connection):
+        metadata = sqlite_activity.get_source_metadata(connection)
+        removed = repository.prune_activity(
+            metadata, retention_days, activity_time.today_utc_date(), activity_time.utc_now(), connection=connection,
+        )
+        metadata.update(enabled=detail_mode != DETAIL_MODE_OFF, retentionDays=retention_days,
+                        lastSync=activity_time.utc_stamp())
+        repository.save_source_metadata(connection, metadata)
+    return removed
+
+
+def _sync(connection, log):
     config = repository.load_json(CONFIG_PATH, {})
+    clients = known_clients(connection, config=config)
     foreign_clients = config_only_clients(config, clients)
     if not clients and not foreign_clients:
-        log("No clients found; skipping access log parsing.")
-        maintenance = run_independent_maintenance(log)
-        log_maintenance_result(log, maintenance)
-        return maintenance_exit_code(maintenance)
-    if not ACCESS_LOG_PATH.exists():
-        log(f"Access log not found: {ACCESS_LOG_PATH}; skipping access log parsing.")
-        maintenance = run_independent_maintenance(log)
-        log_maintenance_result(log, maintenance)
-        return maintenance_exit_code(maintenance)
+        return _skip_access_log(connection, log, "No clients found; skipping access log parsing.")
 
+    with database.report_errors(message="SQLite activity state cannot be read"):
+        state = sqlite_activity.get_access_log_state(connection)
     try:
-        stat = ACCESS_LOG_PATH.stat()
+        tail = raw_logs.read_access_tail(ACCESS_LOG_PATH, state)
+    except FileNotFoundError:
+        return _skip_access_log(connection, log, f"Access log not found: {ACCESS_LOG_PATH}; skipping access log parsing.")
     except OSError as exc:
-        log(f"Cannot stat access log: {exc}")
-        maintenance = run_independent_maintenance(log)
-        log_maintenance_result(log, maintenance)
-        return 1
+        return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
 
     legacy_enabled = settings.activity_enabled()
     try:
-        capture_status = repository.detail_capture_status_for_read(legacy_enabled=legacy_enabled)
-    except SQLiteReadUnavailable:
-        capture_status = {
-            "mode": "all" if legacy_enabled else DETAIL_MODE_OFF,
-            "selectedClients": [],
-        }
-    detail_mode = str(capture_status.get("mode") or DETAIL_MODE_OFF)
-    selected_clients = capture_status.get("selectedClients") or []
-    alert_log_enabled = settings.alerts_enabled()
-    risk_limits = settings.risk_limits()
-    display_tz, _timezone_label = core_time.manager_timezone()
-
-    db = repository.load_activity_db(
-        settings.retention_days(),
-        detail_mode != DETAIL_MODE_OFF,
-        with_alert_windows=True,
-    )
-    window_state = db.get("alertWindows")
-    if not isinstance(window_state, dict):
-        # Снимок без окон (подменённый load): прежнее чтение и запись на событие.
-        window_state = None
-    state = db.setdefault("accessLog", {})
-    previous_inode = state.get("inode")
-    previous_offset = int(state.get("offset", 0) or 0)
-    offset = previous_offset if previous_inode == stat.st_ino and stat.st_size >= previous_offset else 0
-    processed = 0
-    detailed = 0
-    counters = 0
-    alerts = 0
-    skipped = 0
-    foreign_names: set[str] = set()
-    foreign_lines = 0
-
-    try:
-        with ACCESS_LOG_PATH.open("rb") as handle:
-            handle.seek(offset)
-            data = handle.read()
-            new_offset = handle.tell()
-    except OSError as exc:
-        log(f"Cannot read access log: {exc}")
-        maintenance = run_independent_maintenance(log)
-        log_maintenance_result(log, maintenance)
-        return 1
-
-    enabled_bypass_routes = activity_bypass.load_enabled_routes()
-    for raw_line in data.decode("utf-8", errors="replace").splitlines():
-        event = parser.parse_access_line(raw_line, clients)
-        if not event:
-            skipped += 1
-            foreign_event = parser.parse_access_line(raw_line, foreign_clients) if foreign_clients else None
-            if foreign_event:
-                foreign_names.add(foreign_event["client"])
-                foreign_lines += 1
-            continue
-        activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes)
-        try:
-            result = repository.record_pipeline_event_for_write(
-                event,
-                detail_mode=detail_mode,
-                selected_clients=selected_clients,
-                alerts_enabled=alert_log_enabled,
-                strict=True,
-                window_state=window_state,
-                risk_limits=risk_limits,
-                display_tz=display_tz,
-            )
-        except Exception as exc:
-            log(f"Activity pipeline write failed; access log offset was not advanced: {exc}")
-            return 1
-        if not result.get("storedCounters"):
-            # The client was removed from SQLite after known_clients() was read.
-            skipped += 1
-            foreign_names.add(event["client"])
-            foreign_lines += 1
-            continue
-        if result.get("storedDetail"):
-            detailed += 1
-        if result.get("storedCounters"):
-            counters += 1
-        alerts += int(result.get("storedAlerts") or 0)
-        processed += 1
-
-    if foreign_lines:
-        log(
-            f"WARN: skipped {foreign_lines} access log line(s) of client(s) missing from SQLite: "
-            f"{', '.join(sorted(foreign_names))}; their activity is not recorded."
+        capture_status = repository.detail_capture_status_for_read(
+            connection=connection, legacy_enabled=legacy_enabled,
         )
+    except SQLiteReadUnavailable:
+        capture_status = {"mode": "all" if legacy_enabled else DETAIL_MODE_OFF, "selectedClients": []}
 
-    removed = repository.prune_activity(
-        db,
-        settings.retention_days(),
-        activity_time.today_utc_date(),
-        activity_time.utc_now(),
-    )
-    stamp = activity_time.utc_stamp()
-    state.update({
-        "path": str(ACCESS_LOG_PATH),
-        "inode": stat.st_ino,
-        "offset": new_offset,
-        "updated": stamp,
-    })
-    db["enabled"] = detail_mode != DETAIL_MODE_OFF
-    db["detailMode"] = detail_mode
-    db["alertLogEnabled"] = alert_log_enabled
-    db["retentionDays"] = settings.retention_days()
-    db["lastSync"] = stamp
-    repository.save_activity_db(db)
-    maintenance = run_independent_maintenance(log)
+    counts = _Counts()
+    try:
+        if not _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts):
+            return 1
+    finally:
+        # Повтор уже не прочитает пропущенные строки из зафиксированных батчей.
+        counts.warn_skipped_clients(log)
+
+    with database.report_errors(message="Activity maintenance failed after access log sync"):
+        removed = _finish_sync(connection, capture_status["mode"])
+        maintenance = run_independent_maintenance(log, connection)
     log(
         "Activity sync saved: "
-        f"{processed} parsed, {detailed} detailed, {counters} counter updates, "
-        f"{alerts} alerts, {skipped} skipped, {removed} detailed pruned, "
+        f"{counts.processed} parsed, {counts.detailed} detailed, {counts.processed} counter updates, "
+        f"{counts.alerts} alerts, {counts.skipped} skipped, {removed} detailed pruned, "
         f"{maintenance.get('removed_alerts', 0)} alerts pruned, "
         f"{maintenance.get('removed_errors', 0)} errors pruned."
     )
     return maintenance_exit_code(maintenance)
+
+
+def sync_activity(log: LogFunc) -> int:
+    """Сценарий под activity.lock. На одном соединении каждый батч фиксирует свой offset.
+
+    При сбое откатывается только текущий батч. Его окна и счётчики не используются
+    повторно, следующий запуск читает БД с конца последнего успешного батча.
+    """
+    repository.ensure_dirs()
+    with database.report_errors(), database.session(database.database_path()) as connection:
+        return _sync(connection, log)

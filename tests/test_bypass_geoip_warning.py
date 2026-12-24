@@ -33,7 +33,8 @@ def configured_warning(box, source="direct"):
     inactive["settings"]["vnext"][0]["address"] = "inactive.example.com"
     config["outbounds"].extend([
         inactive, vless_outbound("cascade-active"),
-        {"tag": "warp-out", "protocol": "wireguard", "settings": {"secretKey": "fixture"}},
+        {"tag": "warp-out", "protocol": "wireguard",
+         "settings": {"secretKey": "fixture", "peers": [{"publicKey": "test-peer"}]}},
     ])
     if source != "direct":
         cascade.append_catchall_route(config, source)
@@ -45,10 +46,13 @@ def configured_warning(box, source="direct"):
 
 class BypassGeoipWarningTests(TestCase):
     def assert_warning(self, config, source):
-        self.assertTrue(bypass.outbounds_equivalent(
-            bypass.outbound_by_tag(config, "geoip-warning-RU"),
-            bypass.outbound_by_tag(config, source),
-        ))
+        warning = bypass.outbound_by_tag(config, "geoip-warning-RU")
+        if source == "warp-out":
+            self.assertEqual(warning, {
+                "tag": "geoip-warning-RU", "protocol": "freedom", "proxySettings": {"tag": "warp-out"},
+            })
+        else:
+            self.assertTrue(bypass.outbounds_equivalent(warning, bypass.outbound_by_tag(config, source)))
         self.assertEqual(
             [rule for rule in config["routing"]["rules"] if rule.get("outboundTag") == "geoip-warning-RU"],
             [{"type": "field", "ip": ["geoip:ru"], "outboundTag": "geoip-warning-RU"}],

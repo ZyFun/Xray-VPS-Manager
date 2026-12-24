@@ -4,10 +4,10 @@
 import sys
 import traceback
 
-from xray_vps_manager.core.errors import ManagerError
+from xray_vps_manager.core.errors import ManagerError, ValidationError
 from xray_vps_manager.core.terminal import print_table
 from xray_vps_manager.routing import cascade, route_test
-from xray_vps_manager.runner import command_entry, error_exit, fail as die
+from xray_vps_manager.runner import command_entry, error_exit
 from xray_vps_manager.xray import cascade as cascade_config
 from xray_vps_manager.xray import client_routes
 
@@ -44,17 +44,17 @@ def print_cascade_table(config):
     print(f"Current catch-all route: {cascade.current_route_label(config)}")
 
 
-def normalize_name_or_die(value):
+def normalize_name(value):
     try:
         return cascade_config.normalize_cascade_name(value)
     except ValueError as exc:
-        die(str(exc))
+        raise ValidationError(str(exc)) from exc
 
 
 def choose_cascade_tag(config, prompt="Cascade", allow_empty=False):
     outbounds = cascade_config.cascade_outbounds(config)
     if not outbounds:
-        die("Cascade outbounds are not configured. Add a cascade first.")
+        raise ValidationError("Cascade outbounds are not configured. Add a cascade first.")
     while True:
         print_cascade_table(config)
         default = "1" if len(outbounds) == 1 and not allow_empty else ""
@@ -88,7 +88,7 @@ def ask_cascade_name(default=cascade_config.DEFAULT_CASCADE_NAME):
 
 def read_cascade_name(args):
     if args:
-        return normalize_name_or_die(args[0])
+        return normalize_name(args[0])
     if sys.stdin.isatty():
         print("Cascade name is used in the outbound tag: cascade-{name}.")
         print("Allowed chars: a-z, 0-9, dash, underscore.")
@@ -104,7 +104,7 @@ def parse_add_args(args):
         item = args[index]
         if item == "--country":
             if index + 1 >= len(args):
-                die("--country requires value.")
+                raise ValidationError("--country requires value.")
             country = args[index + 1]
             index += 2
             continue
@@ -118,7 +118,7 @@ def ask_cascade_country(name):
     try:
         return client_routes.normalize_country(value)
     except ValueError as exc:
-        die(str(exc))
+        raise ValidationError(str(exc)) from exc
 
 
 def read_cascade_country(initial="", *, name=cascade_config.DEFAULT_CASCADE_NAME):
@@ -126,7 +126,7 @@ def read_cascade_country(initial="", *, name=cascade_config.DEFAULT_CASCADE_NAME
         try:
             return client_routes.normalize_country(initial)
         except ValueError as exc:
-            die(str(exc))
+            raise ValidationError(str(exc)) from exc
     if not sys.stdin.isatty():
         return ""
     return ask_cascade_country(name)
@@ -137,7 +137,7 @@ def read_vless_link():
         print("Paste upstream VLESS link and press Enter:")
     uri = sys.stdin.readline().strip()
     if not uri:
-        die("Empty link.")
+        raise ValidationError("Empty link.")
     return uri
 
 
@@ -180,7 +180,7 @@ def cmd_country(args, choose=False):
         value = ask_cascade_country(cascade_config.cascade_name_from_tag(tag))
     else:
         if len(args) < 2:
-            die("Usage: xray-set-cascade country NAME_OR_TAG COUNTRY")
+            raise ValidationError("Usage: xray-set-cascade country NAME_OR_TAG COUNTRY")
         tag, value = args[0], " ".join(args[1:])
     tag, country = cascade.set_country(tag, value)
     print(f"Cascade: {cascade_config.cascade_name_from_tag(tag)} ({tag})")

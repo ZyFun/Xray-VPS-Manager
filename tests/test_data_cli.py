@@ -13,7 +13,7 @@ from xray_vps_manager.xray import cascade
 
 class DataCliTests(unittest.TestCase):
     def test_client_list_on_one_client_fixture(self):
-        """Текущее поведение, баг XR-REV-036: ANSI-метка free в выводе без TTY и при NO_COLOR=1."""
+        """VIREI-235: без каскада видно «Авто». Баг XR-REV-036 с ANSI-меткой free сохраняется."""
         with Sandbox() as box:
             stats = (str(box.paths.xray_bin), "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>")
             box.processes.script({stats: box.processes.ok('{"stat": []}')})
@@ -27,8 +27,8 @@ class DataCliTests(unittest.TestCase):
             box.assert_golden("client/list", {"stdout.txt": result.stdout})
 
     def test_client_list_and_telegram_display_the_same_country_without_saving_routes(self):
-        """117-R03 сохранён; XR-REV-027 исправлен: без страны CLI и /status показывают имя."""
-        for selected, expected in (("", "main"), ("cascade-backup", "backup")):
+        """VIREI-235: CLI и /status различают авто и закрепление, сохраняя имя при пустой стране (XR-REV-027)."""
+        for selected, expected in (("", "Авто (main)"), ("cascade-main", "main"), ("cascade-backup", "backup")):
             with self.subTest(selected=selected), Sandbox() as box:
                 config = box.config()
                 config["outbounds"].extend({"tag": tag, "protocol": "vless"} for tag in ("cascade-main", "cascade-backup"))
@@ -52,7 +52,7 @@ class DataCliTests(unittest.TestCase):
                 client_row = next(line for line in result.stdout.splitlines() if line.startswith("| alice "))
                 self.assertEqual(client_row.split("|")[4].strip(), expected)
                 config_only_row = next(line for line in result.stdout.splitlines() if line.startswith("| bob "))
-                self.assertEqual(config_only_row.split("|")[4].strip(), "main")
+                self.assertEqual(config_only_row.split("|")[4].strip(), "Авто (main)")
                 self.assertEqual(box.db_rows("clients", "cascade_routes"), before)
 
     def test_telegram_status_on_one_paid_client_fixture(self):

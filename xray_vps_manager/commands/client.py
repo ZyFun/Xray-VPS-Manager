@@ -103,6 +103,9 @@ def cmd_route(name, route_value=None):
         return
     print(f"Selected country: {label}")
     print(f"Cascade: {tag}")
+    if not change.result.runtime_changed:
+        print("Selection mode updated. Runtime route unchanged.")
+        return
     print(f"Backup: {backup_text(change.backup)}")
     print("Runtime route updated without Xray restart.")
 

@@ -4,8 +4,8 @@ from xray_vps_manager.core.errors import ConflictError
 from xray_vps_manager.xray import blocklist
 from xray_vps_manager.xray.cascade import referenced_outbound_tags
 from xray_vps_manager.xray.config import (
-    effective_routing_field, effective_slice_values, effective_struct_sections,
-    json_field, json_string_field, json_string_list, probe_balancers, probe_outbounds, routing_rule_list,
+    effective_routing_field, effective_struct_sections, json_field, json_string_field,
+    json_string_list, probe_balancers, probe_outbounds, reverse_tags, routing_rule_list,
 )
 
 SOCKS_HOST = "127.0.0.1"
@@ -50,12 +50,6 @@ def add_ordinary_inbound(config: dict, tag: str, port: int) -> None:
     blocklist.include_ordinary_probe(routing_rule_list(config), tag)
 
 
-def _reverse_portal_tags(config: dict) -> set[str]:
-    sections = effective_struct_sections(config, 'reverse')
-    tags = effective_slice_values(sections, 'portals', '', lambda portal, old: json_string_field(portal, 'tag', old))
-    return set(tags) - {''}
-
-
 def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> dict:
     """Копия маршрута с тестовыми входами и отдельными журналами, без служб API."""
     from copy import deepcopy
@@ -76,7 +70,7 @@ def isolated_config(config: dict, inbound_tags: set[str], access_log: str) -> di
     rules = effective_routing_field(probe, 'rules') or []
     if api_tag and rules:
         rules[:] = [rule for rule in rules if json_string_field(rule, 'outboundTag') != api_tag]
-    portals = _reverse_portal_tags(probe)
+    portals = reverse_tags(probe, 'portals')
     if portals:
         balancers = probe_balancers(probe)
         references = referenced_outbound_tags({'outbounds': probe_outbounds(probe)}, balancers=balancers)

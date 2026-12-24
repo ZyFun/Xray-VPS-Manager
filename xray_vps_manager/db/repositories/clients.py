@@ -229,7 +229,8 @@ def list_client_route_entries(connection: sqlite3.Connection) -> dict[str, dict[
     for row in connection.execute(
         """
         SELECT name, uuid, created_at, connection_tag, selected_cascade_tag, xray_client_json,
-               CASE WHEN json_valid(extra_json) THEN json_extract(extra_json, '$.protocol') END AS protocol
+               CASE WHEN json_valid(extra_json) THEN json_extract(extra_json, '$.protocol') END AS protocol,
+               CASE WHEN json_valid(extra_json) THEN json_extract(extra_json, '$.cascadeSelectionMode') END AS selection_mode
         FROM clients ORDER BY name
         """
     ):
@@ -238,6 +239,7 @@ def list_client_route_entries(connection: sqlite3.Connection) -> dict[str, dict[
             "created": row["created_at"] or "",
             "connection": row["connection_tag"] or "",
             "selectedCascadeTag": row["selected_cascade_tag"] or "",
+            "cascadeSelectionMode": row["selection_mode"],
             "client": decode_json(row["xray_client_json"]),
             "protocol": row["protocol"],
             "credentials": {},

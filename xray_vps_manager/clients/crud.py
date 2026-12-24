@@ -257,6 +257,7 @@ def add_client(
             "created": created,
             "enabled": True,
             "paymentType": normalize_payment_type(payment_type),
+            "cascadeSelectionMode": "auto",
             "credentials": {},
         }
         access.set_entry_expiry(entry, access_days)

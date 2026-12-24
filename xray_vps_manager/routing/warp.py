@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import islice
 import json
 import locale
 import os
@@ -31,7 +31,10 @@ from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import settings as sqlite_settings
-from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db, sync_geoip_warning_outbounds
+from xray_vps_manager.routing.cascade import CascadeHistory, load_route_db
+from xray_vps_manager.routing.geoip_warning import (
+    preserve_legacy_warp_default, restored_domain_strategy, sync_geoip_warning_outbounds,
+)
 from xray_vps_manager.routing.route_test import (
     ProbeFailed, add_forced_inbound, curl_probe, probe_config, require_stopped_xray_for_wireguard,
 )
@@ -312,7 +315,8 @@ def apply_disabled_route(config: dict, db, history: CatchallHistory, *,
     """Проверить выключенный маршрут и сохранить его даже при отрицательном trace."""
     probe_started = False
     try:
-        with probe_config(disabled_probe_config(config), [warp_config.VERIFY_INBOUND_TAG]):
+        with probe_config(disabled_probe_config(config), [warp_config.VERIFY_INBOUND_TAG],
+                          require_unique_wireguard=True):
             probe_started = True
             trace_result = trace_normal_route()
     except (ApplyConfigError, ConflictError) as error:
@@ -332,50 +336,59 @@ def apply_endpoint_route(config: dict, outbound: dict, configure: Callable[[dict
                          history: CatchallHistory | None = None,
                          before_install: Callable[[bytes], None] | None = None,
                          expected_original: bytes | None = None) -> tuple[str, ApplyResult]:
-    """Проверить профиль и IPv4 в одном запуске, применить только выбранный endpoint."""
+    """Проверить каждый endpoint отдельным процессом, применить выбранный."""
     profile = outbound["settings"]["peers"][0]["endpoint"]
     endpoints = [profile, *ipv4_endpoint_candidates(profile)]
+    previous_config = deepcopy(config) if bypass_config.warning_tags(config) else None
     previous_balancer = bypass_config.effective_balancer_sources(config)
     remove_endpoint_probe_artifacts(config)
+    using_warp = not required and any(
+        item["tag"] == WARP_OUTBOUND_TAG for item in warp_config.working_wireguard_outbounds(config)
+    )
     available = (port for port in endpoint_probe_ports(config) if not process.tcp_port_in_use(port, SOCKS_HOST))
-    ports = list(islice(available, len(endpoints)))
-    if len(ports) != len(endpoints):
-        raise ConflictError("No unused SOCKS ports for WARP endpoint probes.")
-    probe = endpoint_probe_config(config, outbound, endpoints, ports)
     selected = profile
-
-    def finalize() -> dict:
-        nonlocal selected
-        for index, (endpoint, port) in enumerate(zip(endpoints, ports, strict=True)):
-            label = "endpoint from profile" if index == 0 else "IPv4 fallback endpoint"
-            progress(f"Testing WARP {label}: {endpoint}")
+    probe_passed = False
+    for index, endpoint in enumerate(endpoints):
+        port = next(available, None)
+        if port is None:
+            raise ConflictError("No unused SOCKS port for WARP endpoint probes.")
+        label = "endpoint from profile" if index == 0 else "IPv4 fallback endpoint"
+        probe = endpoint_probe_config(config, outbound, [endpoint], [port])
+        inbound_tag = probe["inbounds"][-1]["tag"]
+        warp_config.isolate_wireguard_probe(probe, probe["outbounds"][-1]["tag"])
+        progress(f"Testing WARP {label}: {endpoint}")
+        with probe_config(probe, [inbound_tag], require_unique_wireguard=True):
             for attempt in range(2):
                 state, detail = _trace(port)
                 if state in ("on", "plus"):
                     progress(f"OK {endpoint} -> {detail}")
                     selected = endpoint
+                    probe_passed = True
                     break
                 if attempt == 0:
                     time.sleep(1.0)
             else:
                 progress(f"FAIL {endpoint} -> {detail}")
                 continue
-            break
-        else:
-            message = "No working WARP endpoint found."
-            if required:
-                raise ManagerError(message)
-            progress(f"WARN: {message} Keeping profile endpoint in config; do not enable WARP until test passes.")
-        configure(outbound_at_endpoint(outbound, selected))
-        if (required or cascade_config.effective_catchall_tag(config) == WARP_OUTBOUND_TAG
-                or WARP_OUTBOUND_TAG in bypass_config.effective_balancer_sources(config).outbounds):
-            sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer, require_bypass_state=True)
-        return config
-
-    # Построитель добавляет по одному временному входу в конец списка на каждый выделенный порт.
-    added_inbounds = probe["inbounds"][-len(ports):]
-    with probe_config(probe, [xray_config.json_string_field(item, "tag") for item in added_inbounds]):
-        finalize()
+        break
+    if not probe_passed and required:
+        raise ManagerError("No working WARP endpoint found.")
+    preserve_legacy_warp_default(config)
+    configure(outbound_at_endpoint(outbound, selected))
+    sync_geoip_warning_outbounds(config, progress, previous_balancer=previous_balancer,
+                                 check_dependencies=True, previous_config=previous_config)
+    reachable = list(warp_config.working_wireguard_outbounds(config))
+    target = next((item for item in reachable if item["tag"] == WARP_OUTBOUND_TAG), None)
+    if target is not None:
+        if not required and not using_warp:
+            raise ConflictError("Creating a WARP profile would activate warp-out for an existing route.")
+        if not probe_passed:
+            raise ManagerError("No working WARP endpoint found. Current WARP configuration was kept.")
+        peers = warp_config.wireguard_identities(target)
+        if any(item is not target and peers & warp_config.wireguard_identities(item) for item in reachable):
+            raise ConflictError("The working configuration would reach multiple outbounds using the same WARP peer.")
+    if not probe_passed:
+        progress("WARN: No working WARP endpoint found. Keeping profile endpoint in config; do not enable WARP until test passes.")
     applied = _apply_warp_route(config, reason="WARP endpoint", history=history, before_install=before_install,
                                 expected_original=expected_original)
     return selected, applied
@@ -776,16 +789,27 @@ def disable_warp_route(
     config: dict, db, previous_catchall: str | None = None, *,
     cascade_history: tuple[str, ...] = (), remove_outbound=False,
 ) -> bool:
+    previous_config = deepcopy(config) if bypass_config.warning_tags(config) else None
     previous_balancer = bypass_config.effective_balancer_sources(config)
-    changed = warp_config.disable_warp_route(config, previous_catchall, cascade_history=cascade_history)
+    routing, strategy = xray_config.routing_member(config, "domainStrategy", create=False)
+    strategy_was_missing = strategy not in routing
+    restored_strategy = restored_domain_strategy(config) if warp_config.legacy_warp_default(config) else ""
+    changed = warp_config.disable_warp_route(
+        config, previous_catchall, cascade_history=cascade_history, restored_strategy=restored_strategy,
+    )
     removed = remove_outbound and warp_config.remove_warp_outbound(config)
     if db is not None:
         # При включённом WARP клиентские правила убраны, выбранные каскады остались в БД.
         changed = client_route_service.ensure_all_client_route_config(config, db) or changed
     warnings_changed = sync_geoip_warning_outbounds(
         config, previous_balancer=previous_balancer, removed_tag=WARP_OUTBOUND_TAG if removed else None,
-        check_wireguard_source=True, require_bypass_state=True,
+        check_wireguard_source=True, previous_config=previous_config,
     )
+    if strategy_was_missing:
+        routing, strategy = xray_config.routing_member(config, "domainStrategy", create=False)
+        routing.pop(strategy, None)
+    if removed:
+        warp_config.check_warp_removal_dependencies(config)
     return changed or removed or warnings_changed
 
 
@@ -837,7 +861,7 @@ def verify_disabled(*, progress: Report) -> tuple[bool, str, bool]:
     with manager_lock(MANAGER_LOCK_TIMEOUT, purpose="verify-disabled"):
         test_config = disabled_probe_config(_load_config())
         try:
-            with probe_config(test_config, [warp_config.VERIFY_INBOUND_TAG]):
+            with probe_config(test_config, [warp_config.VERIFY_INBOUND_TAG], require_unique_wireguard=True):
                 return trace_normal_route()
         except ApplyConfigError as exc:
             if exc.stage in ("start", "verify") and exc.exit_code != 130:
@@ -852,8 +876,9 @@ def test(*, progress: Report, report_failure: Report) -> None:
         test_config = _load_config()
         outbound = read_profile_outbound()
         warp_config.upsert_warp_outbound(test_config, outbound, replace=False, keep_order=True)
+        warp_config.isolate_wireguard_probe(test_config, WARP_OUTBOUND_TAG)
         add_forced_inbound(test_config, TEST_INBOUND_TAG, TEST_SOCKS_PORT, WARP_OUTBOUND_TAG)
-        with probe_config(test_config, [TEST_INBOUND_TAG], ready_timeout=8.0):
+        with probe_config(test_config, [TEST_INBOUND_TAG], ready_timeout=8.0, require_unique_wireguard=True):
             _test_endpoints(progress, report_failure)
         progress("Test finished. Working Xray was not changed.")
 
@@ -874,16 +899,17 @@ def _test_endpoints(progress: Report, report_failure: Report) -> None:
         output = result.stdout.strip()
         error = result.stderr.strip()
         if result.returncode == 0 and output:
-            ok = True
             if url == TRACE_URL:
                 warp_line = next((line for line in output.splitlines() if line.startswith("warp=")), "")
                 ip_line = next((line for line in output.splitlines() if line.startswith("ip=")), "")
-                progress(f"OK {label} -> {ip_line or 'ip=?'} {warp_line or 'warp=?'}")
+                ok = warp_line.strip() in {"warp=on", "warp=plus"}
+                status = "OK" if ok else "FAIL"
+                progress(f"{status} {label} -> {ip_line or 'ip=?'} {warp_line or 'warp=?'}")
             else:
                 progress(f"OK {label} {url} -> {output}")
         else:
             detail = error or output or f"curl exited with {result.returncode}"
             progress(f"FAIL {label} {url} -> {detail}")
     if not ok:
-        report_failure("No test endpoint succeeded through WARP.")
+        report_failure("Cloudflare trace did not confirm WARP (expected warp=on or warp=plus).")
         raise ProbeFailed()

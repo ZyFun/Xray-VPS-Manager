@@ -18,7 +18,7 @@ from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.traffic import sync as traffic_sync
-from xray_vps_manager.activity import raw_logs
+from xray_vps_manager.activity import raw_logs, rotation
 from xray_vps_manager.xray import accesslog
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "traffic_sync"
@@ -432,6 +432,9 @@ class TrafficSyncGoldenTests(unittest.TestCase):
         self.assertEqual(self.sandbox.state(), EXPECTED_AFTER_RUN3)
 
 
+TRY_RESTART = ("systemctl", "try-restart", "xray.service")
+
+
 class TrafficT5Tests(unittest.TestCase):
     def setUp(self) -> None:
         self.sandbox = TrafficSyncSandbox(self, now=REPORT_TIME)
@@ -640,11 +643,9 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         filler = b"x" * 63 + b"\n"
         path.write_bytes(filler * 20)
-        with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
-        ):
-            self.assertEqual(raw_logs.rotate_raw_logs(log=lambda _: None), 0)
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
+        with mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0):
+            self.assertEqual(rotation.rotate_raw_logs(log=lambda _: None), 0)
         archive, = access_log_files.traffic_archives(path)
         path.write_bytes(filler * 10)
         return path, archive
@@ -933,20 +934,20 @@ class TrafficT5Tests(unittest.TestCase):
         inode = path.stat().st_ino
         with (
             mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310),
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
             mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse,
         ):
             self.sandbox.run(RUN1, "statsquery-run1.json")
             self.assertEqual(self.access_log_state()["offset"], len(unknown) * 2)
 
             with path.open("ab") as old_xray_log:
-                def restart():
+                def restart(argv, **kwargs):
                     old_xray_log.write(second)
                     old_xray_log.flush()
                     return self.box.processes.ok()
 
-                with mock.patch.object(raw_logs, "restart_xray", side_effect=restart):
-                    self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+                self.box.processes.script({TRY_RESTART: restart})
+                self.assertEqual(rotation.rotate_raw_logs(), 0)
 
             self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 1)
             archive, = access_log_files.traffic_archives(path)
@@ -969,13 +970,13 @@ class TrafficT5Tests(unittest.TestCase):
         later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         path.write_bytes(earlier)
         messages = []
+        self.box.processes.script({TRY_RESTART: [self.box.processes.result(1), self.box.processes.ok()]})
         with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "record_rotation_error"),
-            mock.patch.object(raw_logs, "restart_xray", side_effect=[self.box.processes.result(1), self.box.processes.ok()]),
-            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
+            mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 1)
+            self.assertEqual(rotation.rotate_raw_logs(log=messages.append), 1)
             previous, = access_log_files.traffic_archives(path)
             path.write_bytes(later)
             old_inode = path.stat().st_ino
@@ -983,7 +984,7 @@ class TrafficT5Tests(unittest.TestCase):
             dangling = access_log_files.retain_traffic_archive(path, stamp)
             self.assertEqual(dangling.stat().st_ino, old_inode)
             self.assertNotEqual(previous.stat().st_ino, old_inode)
-            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 0, messages)
+            self.assertEqual(rotation.rotate_raw_logs(log=messages.append), 0, messages)
 
         self.assertFalse(dangling.exists())
         references = access_log_files.traffic_archives(path)
@@ -1021,12 +1022,12 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         path.write_bytes(first)
+        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
         with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
-            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+            self.assertEqual(rotation.rotate_raw_logs(), 1)
         archive, = access_log_files.traffic_archives(path)
         self.sandbox.run(RUN2, "statsquery-run1.json")
         self.assertTrue(archive.exists())
@@ -1047,12 +1048,12 @@ class TrafficT5Tests(unittest.TestCase):
         before = path.stat()
         stats = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
         with path.open("ab") as old_log, mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
             with (
-                mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-                mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
-                mock.patch.object(raw_logs, "record_rotation_error"),
+                mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+                mock.patch.object(rotation, "record_rotation_error"),
             ):
-                self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+                self.assertEqual(rotation.rotate_raw_logs(), 1)
             self.sandbox.run(RUN2, stats)
             with closing(self.sandbox.open()) as connection:
                 pending = sqlite_traffic.get_pending_access(connection)
@@ -1072,12 +1073,12 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         path.write_bytes(other * 4)
+        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
         with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
-            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+            self.assertEqual(rotation.rotate_raw_logs(), 1)
         stats = {ALICE_VLESS: (101, 201), ALICE_TROJAN: (10, 20)}
         with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
             self.sandbox.run(RUN2, stats)
@@ -1090,15 +1091,15 @@ class TrafficT5Tests(unittest.TestCase):
     def test_two_rotations_at_same_time_keep_both_unread_logs(self) -> None:
         path = self.box.paths.access_log
         first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
-            mock.patch.object(raw_logs, "datetime", wraps=datetime) as wall_time,
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(rotation, "datetime", wraps=datetime) as wall_time,
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
         ):
             wall_time.now.return_value = RUN2
             for line in (first, second):
                 path.write_bytes(line)
-                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+                self.assertEqual(rotation.rotate_raw_logs(), 0)
 
         self.assertEqual([archive.read_bytes() for archive in access_log_files.traffic_archives(path)], [first, second])
         self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 2)
@@ -1111,14 +1112,14 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         later = first.replace(b"22:36:24", b"22:51:24")
+        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
         with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.result(1)),
-            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
         ):
             for line in (first, later):
                 path.write_bytes(line)
-                self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+                self.assertEqual(rotation.rotate_raw_logs(), 1)
 
         self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
         self.sandbox.run(RUN3, "statsquery-run1.json")
@@ -1130,14 +1131,14 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
             mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310),
         ):
             for line in (accepted, accepted.replace(b"22:36:24", b"22:40:24")):
                 path.write_bytes(other * 2 + line)
-                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+                self.assertEqual(rotation.rotate_raw_logs(), 0)
             path.write_bytes(accepted.replace(b"22:36:24", b"22:51:24"))
 
             self.sandbox.run(RUN3, "statsquery-run1.json")
@@ -1196,12 +1197,12 @@ class TrafficT5Tests(unittest.TestCase):
             self.sandbox.run(RUN2, "statsquery-run1.json")
             offset = self.access_log_state()["offset"]
             self.assertGreater(offset, limit - len(filler))
+            self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
             with (
-                mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", limit),
-                mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-                mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+                mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", limit),
+                mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
             ):
-                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+                self.assertEqual(rotation.rotate_raw_logs(), 0)
 
             reference, = access_log_files.traffic_archives(path)
             compressed, = path.parent.glob(f"{path.name}.*.gz")
@@ -1229,12 +1230,12 @@ class TrafficT5Tests(unittest.TestCase):
     def test_retention_removes_both_index_and_reference_to_expired_compressed_archive(self) -> None:
         path = self.box.paths.access_log
         path.write_bytes((FIXTURES / "access-tail.log").read_bytes())
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
-            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
         reference, = access_log_files.traffic_archives(path)
         compressed, = path.parent.glob(f"{path.name}.*.gz")
         index = reference.with_suffix(".index")
@@ -1260,17 +1261,17 @@ class TrafficT5Tests(unittest.TestCase):
         accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         now = raw_logs.datetime.now(timezone.utc)
         expired = (now - timedelta(days=2)).timestamp()
+        self.box.processes.script({TRY_RESTART: [self.box.processes.result(1), self.box.processes.ok()]})
         with (
             path.open("ab") as writer,
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "record_rotation_error"),
-            mock.patch.object(raw_logs.settings, "xray_access_log_retention_days", return_value=1),
-            mock.patch.object(raw_logs, "restart_xray", side_effect=[self.box.processes.result(1), self.box.processes.ok()]),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
+            mock.patch.object(rotation.settings, "xray_access_log_retention_days", return_value=1),
             mock.patch.object(
-                raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0 if compact else raw_logs.MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES,
+                rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0 if compact else rotation.MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES,
             ),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(), 1)
+            self.assertEqual(rotation.rotate_raw_logs(), 1)
             oldest, = access_log_files.traffic_archives(path)
             compressed, = path.parent.glob(f"{path.name}.*.gz")
             os.utime(compressed, (expired, expired))
@@ -1278,7 +1279,7 @@ class TrafficT5Tests(unittest.TestCase):
             writer.flush()
             os.utime(oldest, (now.timestamp(),) * 2)
             source_mtime = oldest.stat().st_mtime_ns
-            self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
 
         sealed, = access_log_files.traffic_archives(path)
         self.assertEqual(sealed.suffix, ".sealed")
@@ -1300,14 +1301,14 @@ class TrafficT5Tests(unittest.TestCase):
     def test_compaction_releases_only_enough_closed_archives_to_meet_queue_limit(self) -> None:
         path = self.box.paths.access_log
         contents = (FIXTURES / "access-tail.log").read_bytes()
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
-            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", len(contents)),
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
+            mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", len(contents)),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
         ):
             for _ in range(2):
                 path.write_bytes(contents)
-                self.assertEqual(raw_logs.rotate_raw_logs(), 0)
+                self.assertEqual(rotation.rotate_raw_logs(), 0)
 
         oldest, newest = access_log_files.traffic_archives(path)
         self.assertEqual(oldest.stat().st_size, 0)
@@ -1320,14 +1321,14 @@ class TrafficT5Tests(unittest.TestCase):
         contents = (FIXTURES / "access-tail.log").read_bytes()
         path.write_bytes(contents)
         messages = []
+        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
-            mock.patch.object(raw_logs, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
-            mock.patch.object(raw_logs, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(raw_logs, "restart_xray", return_value=self.box.processes.ok()),
-            mock.patch.object(raw_logs, "record_rotation_error"),
+            mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
+            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
+            mock.patch.object(rotation, "record_rotation_error"),
             mock.patch.object(access_log_files, "publish_indexed_gzip", side_effect=OSError("fixture failure")),
         ):
-            self.assertEqual(raw_logs.rotate_raw_logs(log=messages.append), 1)
+            self.assertEqual(rotation.rotate_raw_logs(log=messages.append), 1)
 
         reference, = access_log_files.traffic_archives(path)
         self.assertEqual(reference.read_bytes(), contents)

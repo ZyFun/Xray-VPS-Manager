@@ -14,20 +14,6 @@
     "count": 1
   },
   {
-    "module": "activity.cleanup",
-    "scope": "<module>",
-    "category": "subprocess",
-    "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "activity.cleanup",
-    "scope": "cleanup_activity_data",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
     "module": "activity.constants",
     "scope": "<module>",
     "category": "/usr/local/",
@@ -81,13 +67,6 @@
     "scope": "export_archive_rows",
     "category": "open",
     "ast": "Call(func=Attribute(value=Name(id='tarfile', ctx=Load()), attr='open', ctx=Load()), args=[Name(id='path', ctx=Load()), Constant(value='r:gz')], keywords=[])",
-    "count": 1
-  },
-  {
-    "module": "activity.sync",
-    "scope": "sync_activity",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='ACCESS_LOG_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='rb')], keywords=[])",
     "count": 1
   },
   {

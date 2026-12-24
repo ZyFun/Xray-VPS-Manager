@@ -1,7 +1,7 @@
 """Окна подозрительной активности (`activity.alertWindows`) в `xray-activity sync`.
 
 Характеризация на фикстуре access.log реального формата и регрессионные тесты VIREI-246:
-состояние окон читается и записывается один раз за прогон, `risk_limits()` и часовой пояс —
+для одного батча состояние окон читается и записывается один раз, `risk_limits()` и часовой пояс —
 тоже один раз; после сбоя посреди прогона повторно обработанные события учитываются в окне один раз.
 """
 
@@ -199,7 +199,7 @@ class AlertWindowSyncCase(unittest.TestCase):
 
 
 class AlertWindowCharacterizationTests(AlertWindowSyncCase):
-    """Текущее поведение успешного прогона и прогона со сбоем; ожидания не меняются после VIREI-246."""
+    """Эталон успешного прогона VIREI-246 и регрессия сбоя XR-REV-006."""
 
     def test_successful_sync_records_window_alerts_counters_and_state(self) -> None:
         result, messages, _mocks = self.run_sync()
@@ -237,24 +237,23 @@ class AlertWindowCharacterizationTests(AlertWindowSyncCase):
         offset = self.read_offset()
         self.assertEqual((offset["inode"], offset["offset"]), (self.access_log.stat().st_ino, self.access_log.stat().st_size))
 
-    def test_failed_run_keeps_committed_events_and_rerun_reprocesses_them(self) -> None:
-        """Текущее поведение, XR-REV-006 (VIREI-167): события до сбоя остаются записанными, offset не
-        продвигается, повторный прогон читает их снова. Alert-строки не задваиваются благодаря
-        dedupe-ключу `add_alert_event`, а счётчики клиента учитывают перечитанные события второй раз."""
+    def test_failed_batch_rolls_back_counters_and_alerts_before_retry(self) -> None:
+        """R7.1 исправляет XR-REV-006. Первые три записи раньше дублировались при повторе.
+        Сбой на четвёртой откатывает весь батч вместе со счётчиками и предупреждениями.
+        """
         result, messages, _mocks = self.run_sync(fail_on_event=4)
 
         self.assertEqual(result, 1)
         self.assertTrue(any("offset was not advanced" in message and "disk I/O error" in message for message in messages))
         self.assertEqual(self.read_offset(), {})
-        self.assertEqual(set(self.read_alerts()), {"burst", "unique-hosts"})
-        self.assertEqual([row["totalEvents"] for row in self.read_hour_counters("alice")], [3])
+        self.assertEqual(self.read_alerts(), {})
+        self.assertEqual(self.read_hour_counters("alice"), [])
 
         result, _messages, _mocks = self.run_sync()
 
         self.assertEqual(result, 0)
         self.assertEqual(set(self.read_alerts()), {"burst", "unique-hosts", "unique-ports"})
-        # Прежнее поведение: три события до сбоя посчитаны дважды (3 + 5).
-        self.assertEqual([row["totalEvents"] for row in self.read_hour_counters("alice")], [8])
+        self.assertEqual([row["totalEvents"] for row in self.read_hour_counters("alice")], [5])
         self.assertEqual([row["totalEvents"] for row in self.read_hour_counters("bob")], [1])
         self.assertEqual(self.read_offset()["offset"], self.access_log.stat().st_size)
 
@@ -294,10 +293,9 @@ class AlertWindowOncePerRunTests(AlertWindowSyncCase):
         self.assertEqual(mocks["repository_timezone"].call_count, 0)
 
     def test_window_state_is_not_saved_when_run_fails_and_rerun_counts_events_once(self) -> None:
-        """Изменённое ожидание VIREI-246: при сбое посреди прогона состояние окон не сохраняется
-        (как и offset), поэтому повторный прогон учитывает перечитанные события в окне один раз,
-        а не дважды. Alert-строки по-прежнему не задваиваются: `add_alert_event` суммирует
-        `event_count` в строке с тем же dedupe-ключом."""
+        """После исправления XR-REV-006 откат касается и самого alert-log.
+        Повтор больше не прибавляет три события к burst и unique-hosts второй раз.
+        """
         result, _messages, _mocks = self.run_sync(fail_on_event=4)
 
         self.assertEqual(result, 1)
@@ -310,7 +308,7 @@ class AlertWindowOncePerRunTests(AlertWindowSyncCase):
         alerts = self.read_alerts()
         self.assertEqual(
             {risk: row["event_count"] for risk, row in alerts.items()},
-            {"burst": 6, "unique-hosts": 6, "unique-ports": 3},
+            {"burst": 3, "unique-hosts": 3, "unique-ports": 3},
         )
 
 

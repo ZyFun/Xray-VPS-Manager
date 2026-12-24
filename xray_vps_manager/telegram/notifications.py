@@ -19,8 +19,8 @@ from xray_vps_manager.core.paths import MANAGER_DB_PATH
 from xray_vps_manager.telegram import keyboards, messages, payments, subscriptions
 from xray_vps_manager.traffic import formatting as traffic_formatting
 from xray_vps_manager.traffic import history as traffic_history
+from xray_vps_manager.xray.geoip import event_region
 
-XRAY_GEOIP_OUTBOUND_PREFIX = "geoip-warning-"
 CLIENT_GEOIP_EXCEPTION_MAX_TARGETS = 5
 CLIENT_GEOIP_MANY_EVENTS_THRESHOLD = 20
 EXPIRY_REMINDER_DAYS = (5, 1)
@@ -468,10 +468,8 @@ def send_maintenance_notice(ctx: NotificationContext, template_id="start", dry_r
 def geoip_regions(event):
     risks = set(event.get("risks") or [])
     outbound = str(event.get("outbound") or "").lower()
-    if outbound.startswith(XRAY_GEOIP_OUTBOUND_PREFIX):
-        code = outbound[len(XRAY_GEOIP_OUTBOUND_PREFIX):].upper()
-        if code:
-            risks.add(f"xray-geoip:{code}")
+    if code := event_region(outbound):
+        risks.add(f"xray-geoip:{code}")
     regions = []
     for risk in sorted(risks):
         if str(risk).startswith("xray-geoip:"):

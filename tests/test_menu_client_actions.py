@@ -5,6 +5,8 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
+from tests.test_cascade_country import prepared_cascades
+from xray_vps_manager.clients import repository
 from xray_vps_manager.commands.menu import execute_action
 from xray_vps_manager.commands import menu_client_actions
 
@@ -85,13 +87,19 @@ class MenuClientActionsTests(unittest.TestCase):
             mock.patch("builtins.input", return_value="2"):
             self.assertEqual(menu_client_actions.choose_client_route("alice"), "cascade-us")
 
-    def test_update_selected_client_route_uses_shared_adapter(self) -> None:
-        with mock.patch.object(menu_client_actions, "choose_client", return_value="alice"), \
-            mock.patch.object(menu_client_actions, "choose_client_route", return_value="cascade-us"), \
-            mock.patch.object(menu_client_actions, "run_command") as update_route:
-            menu_client_actions.update_selected_client_route()
-
-        update_route.assert_called_once_with("client", argv=["route", "alice", "cascade-us"])
+    def test_menu_pins_current_country_and_returns_to_auto(self) -> None:
+        """VIREI-235: меню вызывает общий сценарий и меняет режим без смены тега."""
+        with prepared_cascades() as box:
+            before = box.paths.config.read_bytes()
+            for choice, mode in (("1", "manual"), ("4", "auto")):
+                result = box.run_menu(("1", "13", "1", choice, "0", "0"))
+                self.assertEqual((result.exit_code, result.stderr), (0, ""), result.stdout)
+                self.assertIn("Авто (north)", result.stdout)
+                self.assertNotIn("переподключи VPN", result.stdout)
+                entry = repository.load_db_sql()["clients"]["alice"]
+                self.assertEqual((entry["cascadeSelectionMode"], entry["selectedCascadeTag"]), (mode, "cascade-north"))
+                self.assertEqual(box.paths.config.read_bytes(), before)
+            box.assert_restarted(0)
 
     def test_menu_access_preserves_cli_argument_validation(self) -> None:
         with Sandbox() as box:

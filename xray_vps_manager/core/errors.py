@@ -36,6 +36,10 @@ class StateError(ManagerError):
     """Missing manager.db/config.json, not root, schema newer than code."""
 
 
+class CompensationError(StateError):
+    """После сбоя не удалось подтвердить восстановление исходного состояния."""
+
+
 class LockTimeout(ManagerError):
     """Another manager operation holds the lock longer than the timeout."""
 

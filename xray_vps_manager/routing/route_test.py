@@ -5,7 +5,7 @@ from os import devnull
 from subprocess import CalledProcessError, CompletedProcess
 
 from xray_vps_manager.core import process, systemd
-from xray_vps_manager.core.errors import Cancelled, ConflictError, ManagerError
+from xray_vps_manager.core.errors import Cancelled, ConflictError, ManagerError, ValidationError
 from xray_vps_manager.core.locks import manager_lock
 from xray_vps_manager.xray import socks, warp
 from xray_vps_manager.xray.apply import isolated_probe
@@ -34,13 +34,18 @@ def require_stopped_xray_for_wireguard() -> None:
 
 
 @contextmanager
-def probe_config(config, inbound_tags, *, ready_timeout=10.0):
+def probe_config(config, inbound_tags, *, ready_timeout=10.0, require_unique_wireguard=False):
     with manager_lock(purpose="route probe"):
         tags = set(inbound_tags)
 
         def check_route(candidate):
             # Изолированная конфигурация уже очищена от служебных маршрутов рабочего Xray.
-            if warp.routed_wireguard_identities(candidate, tags):
+            seen = set()
+            for profile in warp.routed_wireguard_profiles(candidate, tags):
+                if require_unique_wireguard and seen & profile:
+                    raise ValidationError("Temporary WARP probe would reach multiple outbounds using the same WireGuard peer.")
+                seen.update(profile)
+            if seen:
                 require_stopped_xray_for_wireguard()
 
         with isolated_probe(config, tags, ready_timeout=ready_timeout, check_route=check_route) as access_log:
