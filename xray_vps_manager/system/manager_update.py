@@ -9,17 +9,36 @@ the command shows WrappersResult.
 from __future__ import annotations
 
 import ast
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
 from xray_vps_manager.core import interpreter as manager_interpreter
-from xray_vps_manager.core.errors import LockTimeout
-from xray_vps_manager.core.fs import remove_path, replace_file, set_root_executable
+from xray_vps_manager.core.errors import ConflictError, LockTimeout
+from xray_vps_manager.core.fs import remove_path, replace_file, set_root_executable, tree_digest
 from xray_vps_manager.core.paths import Paths
 from xray_vps_manager.core.settings import read_env as read_server_env, update_env as update_server_env
 
 MANAGER_PYTHON_LOCK_TIMEOUT = 60.0
+
+
+def interrupted_swap_digests(package: Path) -> tuple[str, str | None]:
+    """Сверять оба каталога до и после диагностики, включая остатки очистки .new."""
+    old = package.with_name(package.name + ".old")
+    pending = package.with_name(package.name + ".new")
+
+    def digest(directory: Path) -> str:
+        if (directory.is_symlink() or not directory.is_dir()
+                or any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in directory.rglob("*"))):
+            raise ConflictError(f"Не подтверждён каталог прерванной замены пакета: {directory.name}.")
+        return tree_digest(directory)
+
+    try:
+        return digest(old), digest(pending) if os.path.lexists(pending) else None
+    except OSError as exc:
+        raise ConflictError(f"Не удалось проверить каталоги .old и .new: {exc}") from exc
+
 
 # Штатная обёртка сначала ищет пакет возле бандла: это аварийный путь при
 # недоступном установленном каталоге. Сравниваем код без привязки к shebang.

@@ -612,7 +612,7 @@ print(json.dumps([MANAGER_WRAPPERS, REQUIRED_RELEASE_ITEMS]))
                         raise ManagerUpdateError(f"В backup повреждена или изменена штатная команда {relative}.")
 
 
-def check_backup(backup: Path) -> str:
+def check_backup(backup: Path, *, manifest_out: dict | None = None) -> str:
     package_backup = backup / "package" / "xray_vps_manager"
 
     if not (package_backup / "runner.py").is_file():
@@ -629,6 +629,8 @@ def check_backup(backup: Path) -> str:
             raise ManagerUpdateError("Не удалось прочитать версию менеджера в manifest.json.") from exc
         if parse_version_tuple(version) != declared:
             raise ManagerUpdateError("Версии менеджера в manifest.json и Python-пакете не согласованы.")
+        if manifest_out is not None:
+            manifest_out.update(manifest)
     elif re.fullmatch(r"\d{14}-.+-to-.+", backup.name):
         raise ManagerUpdateError("В штатном backup нет завершающего manifest.json. Копирование остановлено.")
     check_backup_package(package_backup)
@@ -670,7 +672,16 @@ def backup_snapshot(backup: Path, stage: Path) -> dict[str, str]:
     return {"name": backup.name, "sha256": tree_digest(stage)}
 
 
-def restore_files_from(backup: Path):
+def restore_files_from(backup: Path, *, expected_package: tuple[Path, str] | None = None,
+                       expected_swap: tuple[str, str | None] | None = None):
+    if expected_package is not None:
+        # Проверка конфигурации и ожидание служб могли занять время.
+        package, version = expected_package
+        if (package.is_symlink() or package_version(package) != version
+                or (package != MANAGER_PACKAGE_DIR and os.path.lexists(MANAGER_PACKAGE_DIR))):
+            raise ManagerUpdateError("Поколение пакета изменилось перед возвратом файлов.")
+    if expected_swap is not None and system_manager_update.interrupted_swap_digests(MANAGER_PACKAGE_DIR) != expected_swap:
+        raise ManagerUpdateError("Содержимое .old или .new изменилось перед возвратом файлов.")
     source = backup / "source"
     if source.exists():
         copy_known_items(source, SOURCE_DIR, SOURCE_ITEMS, remove_missing=True)
@@ -680,48 +691,99 @@ def restore_files_from(backup: Path):
 
 
 def restore_backup(backup: Path, *, protected_handoff=None, attempted_version=None, expected_backup=None, retry_stack=None,
-                   run_xray_test=True) -> None:
+                   run_xray_test=True, install_completed=False, named=False) -> None:
     package_backup = backup / "package" / "xray_vps_manager"
     version = package_version(package_backup)
     missing = not os.path.lexists(MANAGER_PACKAGE_DIR)
-    if expected_backup is not None or version == "3.3.5":
-        old = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".old")
-        pending = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".new")
-        interrupted_target = ""
-        previous_writer = (missing and not old.is_symlink() and not pending.is_symlink()
-                           and (old / "runner.py").is_file() and package_version(old) == version)
-        if previous_writer:
-            interrupted_target = package_version(pending) or ""
-        live_version = None if missing else package_version(MANAGER_PACKAGE_DIR) or ""
+    # С 3.3.5 менеджер сам подтверждает происхождение правил блокировки.
+    # У автоматического возврата всегда есть отпечаток именно этой установки.
+    if expected_backup is not None or parse_version_tuple(version or "") >= (3, 3, 5):
         with tempfile.TemporaryDirectory(prefix="xray-manager-restore-") as tmp:
             stage = Path(tmp) / backup.name
             backup_id = backup_snapshot(backup, stage)
             if expected_backup is not None and backup_id != expected_backup:
                 raise ManagerUpdateError("Исходная резервная копия изменилась после создания. Возврат остановлен.")
-            retry_version = None
             attempt = pending_return()
             if attempt and attempt[1] != backup_id:
-                raise ManagerUpdateError("Для повтора требуется та же неизменённая резервная копия 3.3.5.")
-            if check_backup(stage) != "3.3.5":
+                raise ManagerUpdateError("Для повтора требуется та же неизменённая резервная копия менеджера.")
+            manifest = {}
+            if check_backup(stage, manifest_out=manifest) != version:
                 raise ManagerUpdateError("Версия резервной копии изменилась при подготовке возврата.")
-            if retry_stack is not None and attempt:
-                retry_version = attempt[0]
+
+            retry_version = attempt[0] if retry_stack is not None and attempt else None
+            target = retry_version or attempted_version
+            if not target:
+                # После прерывания обычного обновления цель подтверждают вместе манифест и имя копии.
+                tag = manifest.get("targetTag")
+                created = manifest.get("createdUtc")
+                match = re.fullmatch(r"v(\d+(?:\.\d+){1,3})(?:[-+][A-Za-z0-9._-]+)?", tag) if isinstance(tag, str) else None
+                if (match and isinstance(created, str) and re.fullmatch(r"\d{14}", created)
+                        and manifest.get("currentVersion") == f"v{version}"
+                        and stage.name == f"{created}-v{version}-to-{safe_name(tag)}"):
+                    target = match[1]
+            old = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".old")
+            pending = MANAGER_PACKAGE_DIR.with_name(MANAGER_PACKAGE_DIR.name + ".new")
+            live_version = None if missing else package_version(MANAGER_PACKAGE_DIR) or ""
+            # До завершения rename мог остаться исходный пакет. После успешной
+            # установки его повторное появление означает постороннюю замену.
+            if install_completed and live_version != attempted_version:
                 if missing:
-                    if (old.is_symlink() or pending.is_symlink() or not (old / "runner.py").is_file()
-                            or package_version(old) not in (retry_version, version)
-                            or package_version(pending) not in (None, version, retry_version)):
-                        raise ManagerUpdateError("Не подтверждено поколение прерванной замены пакета.")
-                elif MANAGER_PACKAGE_DIR.is_symlink() or live_version not in (version, retry_version):
+                    raise ManagerUpdateError("После установки пакет отсутствует. Проверьте каталоги прерванной замены.")
+                raise ManagerUpdateError(f"Ожидался установленный пакет {attempted_version}, "
+                                         f"обнаружен {live_version or 'неизвестный'}.")
+            interrupted_target = ""
+            previous_writer = False
+            expected_swap = None
+            if missing:
+                expected_swap = system_manager_update.interrupted_swap_digests(MANAGER_PACKAGE_DIR)
+                old_version = package_version(old)
+                interrupted_target = package_version(pending) or ""
+                if not old_version or not (old / "runner.py").is_file():
+                    raise ManagerUpdateError("Не подтверждено поколение прерванной замены пакета.")
+                if not interrupted_target and (pending / "__init__.py").exists():
+                    raise ManagerUpdateError("Не подтверждена версия пакета .new.")
+                previous_writer = old_version == version
+                if (not previous_writer and old_version != retry_version
+                        and (not named or attempt or expected_backup is not None
+                             or old_version in transition_window.WINDOW_JOBS or interrupted_target != version)):
+                    raise ManagerUpdateError("Не подтверждено поколение прерванной замены пакета.")
+
+                # В прямом обмене цель находится в .new, в обратном — в .old.
+                if not target and interrupted_target:
+                    raise ManagerUpdateError("Не подтверждена целевая версия прерванной замены .old и .new.")
+                if not previous_writer and old_version != target:
+                    raise ManagerUpdateError("Не подтверждена целевая версия прерванной замены пакета.")
+                if interrupted_target and (not previous_writer or interrupted_target != target):
+                    # После повторного прерывания в .new может быть только точная копия.
+                    if interrupted_target != version or expected_swap[1] != tree_digest(stage / "package/xray_vps_manager"):
+                        raise ManagerUpdateError("Пакет .new не соответствует резервной копии прерванного возврата.")
+                expected_package = old, old_version
+            else:
+                if MANAGER_PACKAGE_DIR.is_symlink() or (retry_version and live_version not in (version, retry_version)):
                     raise ManagerUpdateError("Не подтверждено установленное поколение пакета.")
+                expected_package = MANAGER_PACKAGE_DIR, live_version
+            if retry_version:
                 open_downgrade_window(retry_stack, retry_version, run_xray_test)
-            recover_interrupted_writer(interrupted_target, partial(restore_files_from, stage), backup_id=backup_id,
+            elif expected_backup is None and not attempt and not missing:
+                running_version = current_manager_version().removeprefix("v")
+                if live_version == running_version:
+                    # Явный откат из работающего выпуска.
+                    attempted_version = live_version
+                elif named and running_version == version:
+                    # Возврат из отдельного исходного бандла до обратной замены пакета.
+                    if (parse_version_tuple(target or "") < (3, 3, 5) or live_version != target
+                            or not (MANAGER_PACKAGE_DIR / "runner.py").is_file()):
+                        raise ManagerUpdateError("Установленный пакет не подтверждён как цель исходного обновления.")
+                    attempted_version = target
+            restore = partial(restore_files_from, stage, expected_package=expected_package, expected_swap=expected_swap)
+            recover_interrupted_writer(interrupted_target, restore, backup_id=backup_id, writer_version=version,
                                        package=stage / "package" / "xray_vps_manager",
                                        live_version=live_version, protected_handoff=protected_handoff,
                                        previous_writer=previous_writer, attempted_version=attempted_version,
                                        retry_version=retry_version)
         return
     if pending_return() is not None:
-        raise ManagerUpdateError("Сначала завершите возврат из исходной резервной копии 3.3.5.")
+        raise ManagerUpdateError("Сначала завершите возврат из исходной резервной копии менеджера.")
     version = check_backup(backup)
     with compatible_rollback(package_backup, MANAGER_PACKAGE_DIR, version,
                              before_restart=recover_traffic_sync_package if missing else None):
@@ -762,7 +824,7 @@ def open_downgrade_window(stack, version, run_xray_test):
 
 def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None) -> str | None:
     if pending_return() is not None:
-        raise ManagerUpdateError("Сначала завершите начатый именованный возврат 3.3.5.")
+        raise ManagerUpdateError("Сначала завершите начатый именованный возврат менеджера.")
     target_tag = normalize_tag(tag)
     current = current_manager_version()
     current_tuple = parse_version_tuple(current)
@@ -779,8 +841,7 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
                                      "Выполните --rollback с именем исходной резервной копии из проверенного бандла.")
         recovery.enter_context(manager_lock(purpose="проверка маршрутов прерванной установки"))
         geoip_warning.require_compatible_markers(old, load_config(paths().config))
-        if version == "3.3.5":
-            require_reinstall_without_handoff()
+        require_reinstall_without_handoff()
 
     try:
         with ExitStack() as recovery:
@@ -804,24 +865,26 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
         target_version = package_version(target_package)
         if not target_version or (target_tuple and parse_version_tuple(target_version) != target_tuple):
             raise ManagerUpdateError(f"В архиве {target_tag} не подтверждена версия Python-пакета.")
-        if target_version in transition_window.WINDOW_JOBS and current_tuple == (3, 3, 5) and not force:
-            raise ManagerUpdateError(f"Для понижения до {target_version} нужен --force.")
         window_fd = None
         handoff = []
-        if force and current_tuple == (3, 3, 5) and target_version in transition_window.WINDOW_JOBS:
+        if target_version in transition_window.WINDOW_JOBS:
+            if not force:
+                raise ManagerUpdateError(f"Для понижения до {target_version} нужен --force.")
             window_fd = open_downgrade_window(window_stack or local_window, target_version, run_xray_test)
-        original_backup = {} if current_tuple == (3, 3, 5) else None
+        original_backup = {}
         backup = create_backup(target_tag, identity=original_backup)
         print(f"Backup: {backup}")
         with compatible_rollback(target_package, MANAGER_PACKAGE_DIR, target_version,
                                  backup_id=original_backup if window_fd is not None else None,
                                  capture_handoff=handoff.append if window_fd is not None else None) as finish_switch:
+            install_completed = False
             try:
                 if handoff:
                     # Архив проверен до окна. После последней сверки конфига начинаем копирование.
                     install_release_source(release_source, validated=True)
                 else:
                     install_release_source(release_source)
+                install_completed = True
                 finish_switch()
                 sync_raw_log_units()
                 restart_manager_services()
@@ -836,11 +899,8 @@ def install_tag(tag: str, force: bool, run_xray_test: bool, *, window_stack=None
                     if window_fd is not None:
                         finish_switch()
                         transition_window.verify_window(paths().run_dir, target_version, window_fd)
-                        restore_backup(backup, protected_handoff=handoff[0], expected_backup=original_backup)
-                    elif current_tuple == (3, 3, 5) and target_version not in transition_window.WINDOW_JOBS:
-                        restore_backup(backup, attempted_version=target_version, expected_backup=original_backup)
-                    else:
-                        restore_backup(backup)
+                    restore_backup(backup, attempted_version=target_version, expected_backup=original_backup,
+                                   protected_handoff=handoff[0] if handoff else None, install_completed=install_completed)
                     finish_switch()
                 except Exception as recovery_error:
                     raise ManagerUpdateError(f"Ошибка обновления: {failure}. Возврат остановлен: {recovery_error}. "
@@ -874,9 +934,9 @@ def rollback(name: str | None, run_xray_test: bool) -> None:
 
 def rollback_locked(name: str | None, run_xray_test: bool, *, retry_stack=None) -> str:
     if not name and pending_return() is not None:
-        raise ManagerUpdateError("Укажите имя исходной резервной копии для продолжения возврата 3.3.5.")
+        raise ManagerUpdateError("Укажите имя исходной резервной копии для продолжения возврата менеджера.")
     backup = choose_backup(name)
-    restore_backup(backup, retry_stack=retry_stack, run_xray_test=run_xray_test)
+    restore_backup(backup, retry_stack=retry_stack, run_xray_test=run_xray_test, named=bool(name))
     sync_error = None
     try:
         sync_raw_log_units()
