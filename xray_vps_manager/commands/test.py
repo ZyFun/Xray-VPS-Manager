@@ -18,7 +18,6 @@ from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core import interpreter as manager_interpreter
 from xray_vps_manager.core import process as core_process
 from xray_vps_manager.core.settings import read_env as read_server_env
-from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.clients import diagnostics as client_diagnostics
 from xray_vps_manager.db import database as sqlite_database
 from xray_vps_manager.db import schema as sqlite_schema
@@ -1222,7 +1221,7 @@ def check_activity_blocklist_routing(diag):
     config = diag.context["config"]
     connection = sqlite_connection()
     try:
-        active_items = sqlite_blocklist.active_blocks(connection, activity_time.utc_stamp())
+        active_items = sqlite_blocklist.active_blocks(connection, clock.utc_stamp())
     finally:
         connection.close()
     if not active_items:

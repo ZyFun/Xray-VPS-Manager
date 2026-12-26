@@ -11,20 +11,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, ERROR_LOG_PATH
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.access_log_files import prepare_traffic_archive_removal, retain_traffic_archive
 from xray_vps_manager.core.locks import traffic_lock
 from xray_vps_manager.core.paths import paths
-from xray_vps_manager.core.time import manager_timezone
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
+from xray_vps_manager.xray.accesslog import RAW_LOG_TIME_RE
 
 ERROR_LOG_OFFSET_NAME = "xray-error-log"
 XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
 )
-RAW_LOG_TIME_RE = re.compile(r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})")
 
 
 def read_access_tail(path: Path, state: dict) -> tuple[int, int, bytes]:
@@ -102,7 +100,7 @@ def parse_xray_error_line(line: str) -> dict | None:
             component = possible_component.strip()
             message = rest.strip() or body
     return {
-        "event_time": activity_time.access_time_to_iso(match.group("time")),
+        "event_time": clock.xray_access_time_to_iso(match.group("time")),
         "level": level,
         "source": "xray-error-log",
         "component": component,
@@ -112,16 +110,17 @@ def parse_xray_error_line(line: str) -> dict | None:
 
 
 def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None) -> int:
+    error_log = paths().error_log
     emit = log or (lambda _message: None)
-    if not ERROR_LOG_PATH.exists():
-        emit(f"Xray error log not found: {ERROR_LOG_PATH}")
+    if not error_log.exists():
+        emit(f"Xray error log not found: {error_log}")
         return 0
     if not database.database_file_exists():
         emit("SQLite manager database is missing; Xray error log sync skipped.")
         return 0
 
     try:
-        stat = ERROR_LOG_PATH.stat()
+        stat = error_log.stat()
     except OSError as exc:
         emit(f"Cannot stat Xray error log: {exc}")
         return 1
@@ -133,7 +132,7 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
             previous_inode = state.get("inode")
             previous_offset = int(state.get("offset") or 0)
             offset = previous_offset if previous_inode == stat.st_ino and stat.st_size >= previous_offset else 0
-            with ERROR_LOG_PATH.open("rb") as handle:
+            with error_log.open("rb") as handle:
                 handle.seek(offset)
                 data = handle.read()
                 new_offset = handle.tell()
@@ -150,10 +149,10 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
                 _save_error_offset(
                     connection,
                     {
-                        "path": str(ERROR_LOG_PATH),
+                        "path": str(error_log),
                         "inode": stat.st_ino,
                         "offset": new_offset,
-                        "updated": activity_time.utc_stamp(),
+                        "updated": clock.utc_stamp(),
                     },
                 )
             emit(f"Xray error log sync saved: {parsed} events, {skipped} skipped.")
@@ -182,7 +181,7 @@ def _compress(path: Path) -> Path:
 
 
 def rotate_file(path: Path, stamp: str) -> Path | None:
-    access = path == ACCESS_LOG_PATH
+    access = path == paths().access_log
     guard = traffic_lock(purpose="rotate-access-log") if access else nullcontext()
     with guard:
         _ensure_log_file(path)
@@ -207,9 +206,9 @@ def _rotated_files(path: Path) -> list[Path]:
 
 
 def raw_log_archive_rows() -> list[dict[str, str]]:
-    tzinfo, _timezone_label = manager_timezone()
+    tzinfo = clock.manager_timezone().tz
     rows = []
-    archives = [(ACCESS_LOG_PATH, "access"), (ERROR_LOG_PATH, "error")]
+    archives = [(paths().access_log, "access"), (paths().error_log, "error")]
     for log_path, kind in archives:
         for item in _rotated_files(log_path):
             try:
@@ -237,7 +236,7 @@ def _open_raw_text(path: Path):
 
 
 def raw_log_timestamp_range(path: Path | None = None) -> tuple[str, str] | None:
-    path = path or ACCESS_LOG_PATH
+    path = path or paths().access_log
     earliest = ""
     latest = ""
     for item in [path, *_rotated_files(path)]:
@@ -249,7 +248,7 @@ def raw_log_timestamp_range(path: Path | None = None) -> tuple[str, str] | None:
                     match = RAW_LOG_TIME_RE.match(line)
                     if not match:
                         continue
-                    stamp = activity_time.access_time_to_iso(match.group("time"))
+                    stamp = clock.xray_access_time_to_iso(match.group("time"))
                     if not earliest or stamp < earliest:
                         earliest = stamp
                     if not latest or stamp > latest:
@@ -269,10 +268,10 @@ def raw_log_timestamp_range_label(path: Path | None = None) -> str:
 
 
 def prune_rotated_logs(path: Path, retention_days: int, now: datetime | None = None) -> int:
-    current = now or datetime.now(timezone.utc)
+    current = now or clock.now()
     cutoff = current.timestamp() - max(1, int(retention_days)) * 86400
     removed = 0
-    access = path == ACCESS_LOG_PATH
+    access = path == paths().access_log
     guard = traffic_lock(purpose="prune-access-archives") if access else nullcontext()
     with guard:
         for item in _rotated_files(path):

@@ -11,9 +11,8 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
-from xray_vps_manager.activity.constants import EXPORT_DIR
-from xray_vps_manager.activity.time import parse_time, utc_stamp
-from xray_vps_manager.core.time import manager_timezone
+from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import clients as sqlite_clients
@@ -42,12 +41,13 @@ def chown_xray(path: Path) -> None:
 
 
 def ensure_dirs() -> None:
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    export_dir = paths().export_dir
+    export_dir.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.chown(EXPORT_DIR, user="root")
+        shutil.chown(export_dir, user="root")
     except PermissionError:
         pass
-    os.chmod(EXPORT_DIR, 0o700)
+    os.chmod(export_dir, 0o700)
 
 
 def save_activity_db(db: dict, *, db_path: str | Path | None = None) -> None:
@@ -451,7 +451,7 @@ def record_pipeline_event(
 ) -> dict:
     """Все записи события выполняются в транзакции вызывающего. Ошибка прерывает батч."""
     if display_tz is None:
-        display_tz, _label = manager_timezone()
+        display_tz = manager_timezone().tz
     detail_event_id = None
     if not sqlite_activity.upsert_cached_client_counters(connection, event, display_tz):
         return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}

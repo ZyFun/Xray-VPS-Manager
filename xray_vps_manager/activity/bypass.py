@@ -6,7 +6,7 @@ from contextlib import closing, contextmanager
 from typing import Any
 
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity import time as activity_time
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import CONFIG_PATH
 from xray_vps_manager.db import database as sqlite_database
@@ -159,7 +159,7 @@ def event_rows(days_value: str = "7") -> dict[str, Any]:
         days = max(1, int(days_value or "7"))
     except ValueError:
         days = 7
-    start, end = activity_time.date_range_from_days(days)
+    start, end = clock.date_range_from_days(days)
     start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end)
     with _report_snapshot() as (connection, version):
         rows = _event_rows_from_snapshot(connection, version, start_iso, end_iso)

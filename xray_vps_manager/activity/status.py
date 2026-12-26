@@ -7,16 +7,12 @@ from pathlib import Path
 
 from xray_vps_manager.activity import blocklist as activity_blocklist
 from xray_vps_manager.activity import exceptions as activity_exceptions
-from xray_vps_manager.activity import parser as activity_parser
+from xray_vps_manager.activity import geoip as activity_geoip
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import (
-    CONFIG_PATH,
-)
 from xray_vps_manager.activity.reports import format_size
-from xray_vps_manager.core.paths import MANAGER_DB_PATH
-from xray_vps_manager.core.time import manager_timezone
+from xray_vps_manager.core import clock
+from xray_vps_manager.core.paths import MANAGER_DB_PATH, paths
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 
 
@@ -32,13 +28,13 @@ def first_event_age(
     now: datetime | None = None,
     display_tz: tzinfo | None = None,
 ) -> tuple[str | None, int | None]:
-    parsed = activity_time.parse_time(first_event_time)
+    parsed = clock.parse_time(first_event_time)
     if not parsed:
         return None, None
-    current = now or activity_time.utc_now()
+    current = now or clock.utc_now_seconds()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    tz = display_tz or manager_timezone()[0] or timezone.utc
+    tz = display_tz or clock.manager_timezone().tz or timezone.utc
     first_local = parsed.astimezone(tz)
     current_local = current.astimezone(tz)
     return first_local.date().isoformat(), max(0, (current_local.date() - first_local.date()).days)
@@ -82,14 +78,14 @@ def status_rows() -> tuple[list[list[object]], list[str]]:
         capture_status = repository.detail_capture_status_for_read(legacy_enabled=legacy_enabled)
     except SQLiteReadUnavailable:
         capture_status = {"mode": "all" if legacy_enabled else "off", "selectedClients": []}
-    config = repository.load_json(CONFIG_PATH, {})
+    config = repository.load_json(paths().config, {})
     access = config.get("log", {}).get("access", "")
     exceptions = activity_exceptions.exception_items_for_read()
     block_items = activity_blocklist.block_items()
     active_block_items = activity_blocklist.active_block_items()
     limits = settings.risk_limits()
     geoip_code = settings.xray_geoip_warning_code()
-    geoip_path = activity_parser.geoip_path()
+    geoip_path = activity_geoip.geoip_path()
     rows = [
         ["Detailed mode", capture_status.get("mode") or "off"],
         ["Selected detailed clients", len(capture_status.get("selectedClients") or [])],

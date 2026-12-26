@@ -8,12 +8,14 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
-from xray_vps_manager.activity.constants import EXCEPTION_VALUE_RE
-from xray_vps_manager.activity.parser import parse_target
-from xray_vps_manager.activity.time import utc_stamp
+from xray_vps_manager.core.clock import utc_stamp
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
+from xray_vps_manager.xray.accesslog import parse_target
+
+
+EXCEPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:*?/-]+$")
 
 
 def normalize_exception_value(value: str, fatal: bool = True) -> str:

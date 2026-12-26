@@ -8,20 +8,19 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from datetime import timezone
 import hashlib
 from pathlib import Path
 import shutil
-import tempfile
 import unittest
 from unittest import mock
 
+from tests.support.sandbox import Sandbox
 from xray_vps_manager.activity import blocklist as activity_blocklist
 from xray_vps_manager.activity import raw_logs
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import settings as activity_settings
 from xray_vps_manager.activity import sync as activity_sync
-from xray_vps_manager.core import time as core_time
+from xray_vps_manager.core import clock
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import clients as sqlite_clients
@@ -82,11 +81,9 @@ EXPECTED_WINDOW_STATE = {
 
 class AlertWindowSyncCase(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.db_path = self.root / "manager.db"
-        self.access_log = self.root / "access.log"
+        box = self.enterContext(Sandbox(now="2026-06-12T12:00:00Z", tz="UTC", db=None))
+        self.db_path = box.paths.manager_db
+        self.access_log = box.paths.access_log
         shutil.copyfile(FIXTURE, self.access_log)
         self.make_sqlite_db()
 
@@ -128,12 +125,10 @@ class AlertWindowSyncCase(unittest.TestCase):
         """Подменяет только окружение сервера: пути, server.env и обслуживание вне окон."""
         mocks = {
             "risk_limits": mock.Mock(return_value=dict(RISK_LIMITS)),
-            "sync_timezone": mock.Mock(return_value=(timezone.utc, "UTC")),
-            "repository_timezone": mock.Mock(return_value=(timezone.utc, "UTC")),
+            "sync_timezone": mock.Mock(wraps=clock.manager_timezone),
+            "repository_timezone": mock.Mock(wraps=clock.manager_timezone),
         }
         patches = (
-            mock.patch.object(database, "MANAGER_DB_PATH", self.db_path),
-            mock.patch.object(activity_sync, "ACCESS_LOG_PATH", self.access_log),
             mock.patch.object(activity_sync, "known_clients", return_value=dict(KNOWN_CLIENTS)),
             mock.patch.object(activity_repository, "load_json", return_value={}),
             mock.patch.object(activity_repository, "ensure_dirs"),
@@ -143,8 +138,7 @@ class AlertWindowSyncCase(unittest.TestCase):
             mock.patch.object(activity_settings, "alert_retention_days", return_value=90),
             mock.patch.object(activity_settings, "xray_error_event_retention_days", return_value=180),
             mock.patch.object(activity_settings, "risk_limits", mocks["risk_limits"]),
-            mock.patch.object(core_time, "manager_timezone", mocks["sync_timezone"]),
-            mock.patch.object(core_time, "server_local_timezone", return_value=timezone.utc),
+            mock.patch.object(clock, "manager_timezone", mocks["sync_timezone"]),
             mock.patch.object(activity_repository, "manager_timezone", mocks["repository_timezone"]),
             mock.patch.object(activity_repository, "prune_alerts_for_write", return_value=0),
             mock.patch.object(activity_repository, "prune_xray_errors_for_write", return_value=0),

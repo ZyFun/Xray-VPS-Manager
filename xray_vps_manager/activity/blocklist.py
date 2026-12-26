@@ -10,16 +10,16 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
-from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import EXCEPTION_VALUE_RE
-from xray_vps_manager.activity.parser import parse_target
+from xray_vps_manager.activity import repository as activity_repository
+from xray_vps_manager.activity.exceptions import EXCEPTION_VALUE_RE
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import NotFoundError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
+from xray_vps_manager.xray.accesslog import parse_target
 
 FOREVER_DURATION_VALUES = {"", "0", "forever", "unlimited", "never", "none", "бессрочно"}
 
@@ -94,7 +94,7 @@ def expires_at_from_duration(duration: str | int | None) -> str:
     days = int(raw, 10)
     if days < 1:
         return ""
-    return (activity_time.utc_now() + timedelta(days=days)).isoformat().replace("+00:00", "Z")
+    return (clock.utc_now_seconds() + timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
 
 @contextmanager
@@ -137,7 +137,7 @@ def add_block(
                     "sourceEventId": source_event_id,
                     "source": normalize_source(source),
                     "comment": comment.strip(),
-                    "createdAt": activity_time.utc_stamp(),
+                    "createdAt": clock.utc_stamp(),
                     "expiresAt": expires_at,
                     "enabled": True,
                 },
@@ -159,20 +159,20 @@ def block_items(*, db_path: str | Path | None = None) -> list[dict]:
 
 def active_block_items(*, db_path: str | Path | None = None) -> list[dict]:
     with _ready_session(db_path) as connection:
-        return sqlite_blocklist.active_blocks(connection, activity_time.utc_stamp())
+        return sqlite_blocklist.active_blocks(connection, clock.utc_stamp())
 
 
 def item_status(item: dict, now_iso: str | None = None) -> str:
     if not item.get("enabled", True):
         return "disabled"
     expires_at = item.get("expiresAt") or ""
-    if expires_at and expires_at <= (now_iso or activity_time.utc_stamp()):
+    if expires_at and expires_at <= (now_iso or clock.utc_stamp()):
         return "expired"
     return "active"
 
 
 def list_block_rows(*, db_path: str | Path | None = None) -> list[dict]:
-    now_iso = activity_time.utc_stamp()
+    now_iso = clock.utc_stamp()
     stats_by_id = {int(item["id"]): item for item in block_stats_rows(db_path=db_path)}
     return [
         {
@@ -227,7 +227,7 @@ def record_blocked_event_hit(connection, event: dict) -> dict | None:
         return None
     client_name = str(event.get("client") or event.get("client_name") or "").strip()
     host = str(event.get("host") or "").strip()
-    event_time = str(event.get("time") or event.get("event_time") or activity_time.utc_stamp())
+    event_time = str(event.get("time") or event.get("event_time") or clock.utc_stamp())
     if not client_name or not host:
         return None
     for item in sqlite_blocklist.active_blocks(connection, event_time):
@@ -247,10 +247,10 @@ def event_has_geoip_region(event: dict, region: str) -> bool:
 
 def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "RU") -> list[dict]:
     days = int(days_value or "7", 10)
-    start, end = activity_time.date_range_from_days(days)
+    start, end = clock.date_range_from_days(days)
     active_values = {item["value"] for item in active_block_items()}
     candidates: dict[str, dict] = {}
-    for event in activity_repository.iter_events_for_read(client_name, start, end, activity_time.parse_time):
+    for event in activity_repository.iter_events_for_read(client_name, start, end, clock.parse_time):
         if not event_has_geoip_region(event, region):
             continue
         host = event.get("host") or ""

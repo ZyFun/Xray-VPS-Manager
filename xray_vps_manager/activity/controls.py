@@ -7,8 +7,9 @@ from datetime import datetime, timedelta, timezone
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import CONFIG_PATH, DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.core import clock
+from xray_vps_manager.core.paths import paths
 
 
 def load_activity_db() -> dict:
@@ -16,7 +17,7 @@ def load_activity_db() -> dict:
 
 
 def access_log_setting() -> str:
-    config = repository.load_json(CONFIG_PATH, {})
+    config = repository.load_json(paths().config, {})
     return config.get("log", {}).get("access", "")
 
 
@@ -35,8 +36,8 @@ def prune_activity(db: dict, force: bool = False) -> int:
     return repository.prune_activity(
         db,
         settings.retention_days(),
-        activity_time.today_utc_date(),
-        activity_time.utc_now(),
+        clock.today_utc_date(),
+        clock.utc_now_seconds(),
         force=force,
     )
 
@@ -60,7 +61,7 @@ def _set_env_value(key: str, value: str) -> None:
 
 
 def _cutoff_for_retention(days: int):
-    cutoff_date = activity_time.today_utc_date() - timedelta(days=days - 1)
+    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
     return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
 
 

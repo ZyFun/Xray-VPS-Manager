@@ -1,11 +1,10 @@
-from contextlib import redirect_stdout
-from datetime import date
-from io import StringIO
 import unittest
 from unittest import mock
 
 from xray_vps_manager.activity import client_reports
-from xray_vps_manager.commands import activity as activity_command
+from tests.support.sandbox import Sandbox
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity
 
 
 class ActivityClientReportsTests(unittest.TestCase):
@@ -35,7 +34,7 @@ class ActivityClientReportsTests(unittest.TestCase):
             },
         ]
 
-        with mock.patch.object(client_reports.activity_time, "date_range_from_days", return_value=(date(2026, 6, 12), date(2026, 6, 13))), \
+        with Sandbox(now="2026-06-13T12:00:00Z"), \
             mock.patch.object(client_reports.activity_exceptions, "exception_items_for_read", return_value=[]), \
             mock.patch.object(client_reports, "known_credential_connections", return_value=["trojan-tls", "vless-reality"]), \
             mock.patch.object(client_reports, "iter_events", return_value=events):
@@ -62,7 +61,7 @@ class ActivityClientReportsTests(unittest.TestCase):
             },
         ]
 
-        with mock.patch.object(client_reports.activity_time, "date_range_from_days", return_value=(date(2026, 6, 12), date(2026, 6, 12))), \
+        with Sandbox(now="2026-06-12T12:00:00Z"), \
             mock.patch.object(client_reports.activity_exceptions, "exception_items_for_read", return_value=[]), \
             mock.patch.object(client_reports, "known_credential_connections", return_value=["trojan-tls", "vless-reality"]), \
             mock.patch.object(client_reports, "iter_events", return_value=events):
@@ -97,7 +96,7 @@ class ActivityClientReportsTests(unittest.TestCase):
             },
         ]
 
-        with mock.patch.object(client_reports.activity_time, "date_range_from_days", return_value=(date(2026, 6, 12), date(2026, 6, 12))), \
+        with Sandbox(now="2026-06-12T12:00:00Z"), \
             mock.patch.object(client_reports.activity_exceptions, "exception_items_for_read", return_value=[]), \
             mock.patch.object(client_reports.activity_repository, "alert_events_for_read", return_value=alerts):
             report = client_reports.suspicious_report("1")
@@ -124,11 +123,7 @@ class ActivityClientReportsTests(unittest.TestCase):
         ]
 
         with (
-            mock.patch.object(
-                client_reports.activity_time,
-                "date_range_from_days",
-                return_value=(date(2026, 6, 12), date(2026, 6, 12)),
-            ),
+            Sandbox(now="2026-06-12T12:00:00Z"),
             mock.patch.object(client_reports.activity_exceptions, "exception_items_for_read", return_value=[]),
             mock.patch.object(client_reports.activity_repository, "alert_events_for_read", return_value=alerts),
             mock.patch.object(client_reports, "known_clients_for_reports") as known_clients_for_reports,
@@ -184,27 +179,16 @@ class ActivityClientReportsTests(unittest.TestCase):
         self.assertEqual(growth[0]["uniquePortsDelta"], 3)
 
     def test_report_client_prints_credential_table_for_multi_credential_report(self) -> None:
-        output = StringIO()
-
-        with mock.patch.object(
-            activity_command.activity_client_reports,
-            "client_report",
-            return_value={
-                "name": "alice",
-                "start": date(2026, 6, 12),
-                "end": date(2026, 6, 13),
-                "rows": [["2026-06-12", 2, 2, "443(2)", "direct(1)", "-", "-", "-", "example.com(1)"]],
-                "credentialRows": [
-                    ["trojan-tls", 1, 1, "443(1)", "direct(1)", "-", "-", "-", "youtube.com(1)"],
-                    ["vless-reality", 1, 1, "443(1)", "cascade-upstream(1)", "-", "-", "-", "example.com(1)"],
-                    ["TOTAL", 2, "-", "-", "-", "-", "-", "-", "-"],
-                ],
-                "totalEvents": 2,
-            },
-        ), redirect_stdout(output):
-            activity_command.report_client("alice", "2")
-
-        text = output.getvalue()
+        with Sandbox(now="2026-06-13T12:00:00Z") as box:
+            with database.write_session() as connection:
+                for tag in ("trojan-tls", "vless-reality"):
+                    activity.add_event(connection, {
+                        "client": "alice", "time": "2026-06-12T08:00:00Z", "connection": tag,
+                        "port": "443", "outbound": "direct", "host": "example.com",
+                    })
+            result = box.run_cli("activity", "client", "alice", "2")
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            text = result.stdout
         self.assertIn("Credentials", text)
         self.assertIn("trojan-tls", text)
         self.assertIn("vless-reality", text)

@@ -14,48 +14,6 @@
     "count": 1
   },
   {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/bin/xray')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/activity.lock')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/config.json')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/server.env')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/share/v2ray/geoip.dat')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/share/xray/geoip.dat')",
-    "count": 1
-  },
-  {
     "module": "activity.exports",
     "scope": "create_client_export",
     "category": "open",

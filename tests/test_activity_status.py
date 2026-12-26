@@ -45,10 +45,10 @@ class ActivityStatusTests(unittest.TestCase):
                     return_value={"burstEvents": 100, "burstWindowMinutes": 10, "uniqueHosts": 50, "uniquePorts": 20},
                 ),
                 mock.patch.object(activity_status.settings, "xray_geoip_warning_code", return_value="RU"),
-                mock.patch.object(activity_status.activity_parser, "geoip_path", return_value=geoip_path),
+                mock.patch.object(activity_status.activity_geoip, "geoip_path", return_value=geoip_path),
                 mock.patch.object(activity_status.repository, "first_event_time_for_read", return_value=None),
                 mock.patch.object(
-                    activity_status.activity_parser,
+                    activity_status.activity_geoip,
                     "available_geoip_codes",
                     side_effect=AssertionError("status must not scan geoip.dat"),
                 ),

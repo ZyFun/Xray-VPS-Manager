@@ -13,17 +13,18 @@ from pathlib import Path
 from typing import Callable
 
 from xray_vps_manager.activity import repository
-from xray_vps_manager.activity.constants import EXPORT_DIR
-from xray_vps_manager.activity.time import utc_stamp
+from xray_vps_manager.core import clock
+from xray_vps_manager.core.paths import paths
 
 
 def create_client_export(name: str, start, end, events: list[dict], aggregate: dict) -> Path:
+    export_dir = paths().export_dir
     repository.ensure_dirs()
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(EXPORT_DIR, 0o700)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+    export_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(export_dir, 0o700)
+    stamp = clock.now().strftime("%Y%m%d-%H%M%SZ")
     safe_name = re.sub(r"[^A-Za-z0-9_.@-]+", "_", name)
-    archive = EXPORT_DIR / f"xray-activity-{safe_name}-{start.isoformat()}-{end.isoformat()}-{stamp}.tar.gz"
+    archive = export_dir / f"xray-activity-{safe_name}-{start.isoformat()}-{end.isoformat()}-{stamp}.tar.gz"
 
     with tempfile.TemporaryDirectory(prefix="xray-activity-export-") as temp_name:
         temp_dir = Path(temp_name)
@@ -36,7 +37,7 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
                 {
                     "client": name,
                     "period": {"start": start.isoformat(), "end": end.isoformat(), "timezone": "UTC"},
-                    "generatedAt": utc_stamp(),
+                    "generatedAt": clock.utc_stamp(),
                     "eventCount": aggregate["events"],
                     "uniqueHosts": len(aggregate["hosts"]),
                     "topPorts": aggregate["ports"],
@@ -63,12 +64,13 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
 
 
 def resolve_export_archive(value: str) -> Path:
+    export_dir = paths().export_dir
     path = Path(value).expanduser()
     if not path.exists():
-        path = EXPORT_DIR / value
+        path = export_dir / value
     if not path.exists():
         raise FileNotFoundError(value)
-    export_root = EXPORT_DIR.resolve()
+    export_root = export_dir.resolve()
     archive = path.resolve()
     if archive.parent != export_root:
         raise PermissionError(str(path))
@@ -78,10 +80,11 @@ def resolve_export_archive(value: str) -> Path:
 
 
 def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
+    export_dir = paths().export_dir
     rows = []
-    if not EXPORT_DIR.exists():
+    if not export_dir.exists():
         return rows
-    for path in sorted(EXPORT_DIR.glob("*.tar.gz"), key=lambda item: item.stat().st_mtime if item.exists() else 0, reverse=True):
+    for path in sorted(export_dir.glob("*.tar.gz"), key=lambda item: item.stat().st_mtime if item.exists() else 0, reverse=True):
         try:
             stat = path.stat()
         except OSError:
@@ -123,13 +126,14 @@ def delete_export(value: str) -> tuple[Path, int]:
 
 
 def export_archives() -> list[Path]:
-    if not EXPORT_DIR.exists():
+    export_dir = paths().export_dir
+    if not export_dir.exists():
         return []
     archives = []
-    for path in sorted(EXPORT_DIR.glob("*.tar.gz")):
+    for path in sorted(export_dir.glob("*.tar.gz")):
         try:
             archive = path.resolve()
-            if archive.parent == EXPORT_DIR.resolve() and archive.is_file():
+            if archive.parent == export_dir.resolve() and archive.is_file():
                 archives.append(archive)
         except OSError:
             continue

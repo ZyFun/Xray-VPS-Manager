@@ -38,31 +38,10 @@ TESTS = Path(__file__).resolve().parents[1]
 # Явный реестр копий, включая производные пути и коллекции. Тест сверяет
 # полноту реестра с загруженными модулями; при переносах записи удаляются.
 LEGACY_PATH_ATTRS = (
-    ('xray_vps_manager.activity.backfill', 'ACCESS_LOG_PATH'),
     ('xray_vps_manager.activity.bypass', 'CONFIG_PATH'),
     ('xray_vps_manager.activity.cleanup', 'MANAGER_DB_PATH'),
-    ('xray_vps_manager.activity.constants', 'CONFIG_PATH'),
-    ('xray_vps_manager.activity.constants', 'SERVER_ENV_PATH'),
-    ('xray_vps_manager.activity.constants', 'EXPORT_DIR'),
-    ('xray_vps_manager.activity.constants', 'LOCK_PATH'),
-    ('xray_vps_manager.activity.constants', 'ACCESS_LOG_PATH'),
-    ('xray_vps_manager.activity.constants', 'ERROR_LOG_PATH'),
-    ('xray_vps_manager.activity.constants', 'XRAY_BIN'),
-    ('xray_vps_manager.activity.constants', 'GEOIP_PATHS'),
-    ('xray_vps_manager.activity.controls', 'CONFIG_PATH'),
-    ('xray_vps_manager.activity.exports', 'EXPORT_DIR'),
-    ('xray_vps_manager.activity.parser', 'GEOIP_PATHS'),
-    ('xray_vps_manager.activity.raw_logs', 'ACCESS_LOG_PATH'),
-    ('xray_vps_manager.activity.raw_logs', 'ERROR_LOG_PATH'),
-    ('xray_vps_manager.activity.repository', 'EXPORT_DIR'),
-    ('xray_vps_manager.activity.settings', 'SERVER_ENV_PATH'),
-    ('xray_vps_manager.activity.status', 'CONFIG_PATH'),
     ('xray_vps_manager.activity.status', 'MANAGER_DB_PATH'),
-    ('xray_vps_manager.activity.sync', 'ACCESS_LOG_PATH'),
-    ('xray_vps_manager.activity.sync', 'CONFIG_PATH'),
     ('xray_vps_manager.clients.settings', 'SERVER_ENV_PATH'),
-    ('xray_vps_manager.commands.activity', 'EXPORT_DIR'),
-    ('xray_vps_manager.commands.activity', 'LOCK_PATH'),
     ('xray_vps_manager.commands.backup', 'BACKUP_DIR'),
     ('xray_vps_manager.commands.backup', 'CONFIG_DIR'),
     ('xray_vps_manager.commands.backup', 'CONFIG_PATH'),
@@ -121,7 +100,7 @@ LEGACY_GUARD_PATH_ATTRS = (
 )
 
 LEGACY_CACHE_ATTRS = (
-    ('xray_vps_manager.activity.parser', '_GEOIP_CODES_CACHE'),
+    ('xray_vps_manager.activity.geoip', '_GEOIP_CODES_CACHE'),
 )
 
 

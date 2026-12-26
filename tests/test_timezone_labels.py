@@ -21,7 +21,7 @@ from xray_vps_manager.commands import client as client_command
 from xray_vps_manager.commands import menu_status
 from xray_vps_manager.commands import telegram as telegram_command
 from xray_vps_manager.commands import test as test_command
-from xray_vps_manager.core import time as core_time
+from xray_vps_manager.core import clock, time as core_time
 from xray_vps_manager.core.server_env import read_server_env
 from xray_vps_manager.telegram import traffic as telegram_traffic
 from xray_vps_manager.traffic import sync as traffic_sync
@@ -142,10 +142,10 @@ class ActivityReportTimezoneTests(TimezoneLabelCase):
 
     def test_display_timezone_for_valid_empty_and_invalid_zone(self) -> None:
         self.write_env(VALID)
-        self.assertEqual(client_reports.activity_display_timezone(), (ZoneInfo(VALID), VALID))
+        self.assertEqual(clock.activity_display_timezone(), (ZoneInfo(VALID), VALID))
 
         self.write_env("")
-        tzinfo, label = client_reports.activity_display_timezone()
+        tzinfo, label = clock.activity_display_timezone()
         self.assertEqual(label, "server local time (JST)")
         self.assertEqual(datetime(2026, 6, 12, tzinfo=tzinfo).utcoffset(), SERVER_OFFSET)
 
@@ -154,7 +154,7 @@ class ActivityReportTimezoneTests(TimezoneLabelCase):
         self.write_env(INVALID)
 
         self.assertEqual(
-            client_reports.activity_display_timezone(),
+            clock.activity_display_timezone(),
             (ZoneInfo(SERVER_TZ), "MANAGER_TIMEZONE invalid: Mars/Base (server local time)"),
         )
 
@@ -179,7 +179,7 @@ class ActivityReportTimezoneTests(TimezoneLabelCase):
             with self.subTest(zone=zone):
                 self.write_env(zone)
                 with mock.patch.object(
-                    client_reports.activity_time,
+                    clock,
                     "date_range_from_days",
                     return_value=(date(2026, 6, 12), date(2026, 6, 12)),
                 ), mock.patch.object(
