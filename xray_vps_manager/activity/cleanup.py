@@ -11,7 +11,7 @@ from typing import Callable
 from xray_vps_manager.activity import controls
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
-from xray_vps_manager.activity import time as activity_time
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.paths import MANAGER_DB_PATH
 from xray_vps_manager.core.systemd import (
     WRITER_STOP_UNITS,
@@ -62,7 +62,7 @@ Logger = Callable[[str], None]
 
 
 def _cutoff_for_retention(days: int) -> str:
-    cutoff_date = activity_time.today_utc_date() - timedelta(days=days - 1)
+    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
     cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
     return cutoff_dt.isoformat().replace("+00:00", "Z")
 
@@ -128,8 +128,8 @@ def _apply_retention(days: int, *, db_path: str | Path = MANAGER_DB_PATH) -> tup
     removed = repository.prune_activity(
         db,
         days,
-        activity_time.today_utc_date(),
-        activity_time.utc_now(),
+        clock.today_utc_date(),
+        clock.utc_now_seconds(),
         force=True,
         db_path=path,
     )

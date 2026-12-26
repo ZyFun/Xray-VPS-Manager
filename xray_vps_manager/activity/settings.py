@@ -15,17 +15,17 @@ from xray_vps_manager.activity.constants import (
     DEFAULT_RISK_BURST_WINDOW_MINUTES,
     DEFAULT_RISK_UNIQUE_HOSTS,
     DEFAULT_RISK_UNIQUE_PORTS,
-    SERVER_ENV_PATH,
 )
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.settings import ORDERED_ENV_KEYS, read_env as read_server_env, write_env as write_server_env_file
 
 
 def server_env_values() -> dict[str, str]:
-    return read_server_env(SERVER_ENV_PATH)
+    return read_server_env(paths().server_env)
 
 
 def write_server_env(values: dict[str, str]) -> None:
-    write_server_env_file(values, path=SERVER_ENV_PATH, ordered_keys=ORDERED_ENV_KEYS)
+    write_server_env_file(values, path=paths().server_env, ordered_keys=ORDERED_ENV_KEYS)
 
 
 def with_activity_defaults(env: dict[str, str]) -> dict[str, str]:

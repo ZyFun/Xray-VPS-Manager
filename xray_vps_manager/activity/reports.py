@@ -6,8 +6,8 @@ import ipaddress
 from datetime import timedelta
 
 from xray_vps_manager.activity import exceptions as activity_exceptions
-from xray_vps_manager.activity import parser as activity_parser
-from xray_vps_manager.activity.time import parse_time
+from xray_vps_manager.activity.clients import event_risks
+from xray_vps_manager.core.clock import parse_time
 
 
 def top_items(counter: dict, limit: int = 3) -> str:
@@ -117,7 +117,7 @@ def risk_findings(aggregate: dict, limits: dict) -> list[tuple[str, str, str]]:
 
 def risk_names_for_event(event: dict) -> list[str]:
     risks = set(event.get("risks") or [])
-    risks.update(activity_parser.event_risks(event))
+    risks.update(event_risks(event))
     return sorted(str(risk) for risk in risks if risk)
 
 

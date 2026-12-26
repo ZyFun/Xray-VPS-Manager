@@ -52,29 +52,29 @@ class FakeProcessesTests(unittest.TestCase):
 
 class SandboxTests(unittest.TestCase):
     def test_geoip_cache_is_isolated_between_sequential_and_nested_sandboxes(self):
-        from xray_vps_manager.activity import parser
+        from xray_vps_manager.activity import geoip
 
         def write_geoip(box, code):
             box.paths.asset_dir.mkdir(parents=True, exist_ok=True)
             (box.paths.asset_dir/'geoip.dat').write_bytes(b'\x0a\x04\x0a\x02'+code.encode())
 
         original = ['original-cache']
-        with mock.patch.object(parser, '_GEOIP_CODES_CACHE', original):
+        with mock.patch.object(geoip, '_GEOIP_CODES_CACHE', original):
             for code in (None, 'DE', 'US'):
                 with self.subTest(code=code), Sandbox() as box:
                     if code:
                         write_geoip(box, code)
-                    self.assertEqual(parser.available_geoip_codes(), [code] if code else [])
-                self.assertIs(parser._GEOIP_CODES_CACHE, original)
+                    self.assertEqual(geoip.available_geoip_codes(), [code] if code else [])
+                self.assertIs(geoip._GEOIP_CODES_CACHE, original)
             with Sandbox() as outer:
                 write_geoip(outer, 'DE')
-                outer_codes = parser.available_geoip_codes()
+                outer_codes = geoip.available_geoip_codes()
                 with Sandbox() as inner:
                     write_geoip(inner, 'US')
-                    self.assertEqual(parser.available_geoip_codes(), ['US'])
-                self.assertIs(parser.available_geoip_codes(), outer_codes)
+                    self.assertEqual(geoip.available_geoip_codes(), ['US'])
+                self.assertIs(geoip.available_geoip_codes(), outer_codes)
                 self.assertEqual(outer_codes, ['DE'])
-            self.assertIs(parser._GEOIP_CODES_CACHE, original)
+            self.assertIs(geoip._GEOIP_CODES_CACHE, original)
 
     def test_sqlite_defaults_and_updates_use_frozen_time(self):
         from xray_vps_manager.db import database

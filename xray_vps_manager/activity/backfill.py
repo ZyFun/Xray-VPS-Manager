@@ -8,18 +8,20 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from xray_vps_manager.activity import settings
-from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.activity import bypass as activity_bypass
-from xray_vps_manager.activity import parser
-from xray_vps_manager.activity.constants import ACCESS_LOG_PATH
+from xray_vps_manager.activity import clients as activity_clients
+from xray_vps_manager.activity import settings
+from xray_vps_manager.core import clock
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.db.repositories import clients as sqlite_clients
+from xray_vps_manager.xray.accesslog import parse_access_line
 
 
-def access_log_files(path: Path = ACCESS_LOG_PATH) -> list[Path]:
+def access_log_files(path: Path | None = None) -> list[Path]:
+    path = path or paths().access_log
     files = []
     if path.exists():
         files.append(path)
@@ -46,7 +48,7 @@ def _event_in_range(event: dict[str, Any], start: date, end: date) -> bool:
 def _retention_start(today: date | None = None) -> date:
     from datetime import timedelta
 
-    current = today or activity_time.today_utc_date()
+    current = today or clock.today_utc_date()
     return current - timedelta(days=settings.retention_days() - 1)
 
 
@@ -81,7 +83,8 @@ def iter_backfill_events(
             with _open_text(path) as handle:
                 for line in handle:
                     file_stats["rawLines"] += 1
-                    event = parser.parse_access_line(line.rstrip("\n"), clients)
+                    record = parse_access_line(line, preserve_format=True)
+                    event = activity_clients.activity_event(record, clients)
                     if not event:
                         continue
                     file_stats["parsedEvents"] += 1

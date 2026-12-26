@@ -4,15 +4,14 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from xray_vps_manager.activity import raw_logs, repository, settings, sync
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.core import systemd
+from xray_vps_manager.core import clock, systemd
 from xray_vps_manager.core.access_log_files import (
     compact_traffic_archives, next_traffic_archive_stamp, seal_traffic_archives,
 )
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.core.locks import activity_lock, manager_lock, traffic_lock
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.process import ProcessCommandError
-from xray_vps_manager.core.time import manager_timezone
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 
@@ -37,16 +36,16 @@ def rotation_calendar(env: dict[str, str], timezone_suffix: str) -> str:
 
 
 def next_rotation_label(now: datetime | None = None) -> str:
-    tzinfo, timezone_label = manager_timezone()
-    current = now or datetime.now(timezone.utc)
+    zone = clock.manager_timezone()
+    current = now or clock.now()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    local = current.astimezone(tzinfo)
+    local = current.astimezone(zone.tz)
     rotate_hour, rotate_minute = _rotate_time_parts(settings.raw_log_rotate_time())
     next_run = local.replace(hour=rotate_hour, minute=rotate_minute, second=0, microsecond=0)
     if local >= next_run:
         next_run = next_run + timedelta(days=1)
-    return f"{next_run.strftime('%Y-%m-%d %H:%M:%S')} {timezone_label}"
+    return f"{next_run.strftime('%Y-%m-%d %H:%M:%S')} {zone.label}"
 
 
 def _load_state() -> dict:
@@ -67,18 +66,18 @@ def _save_state(state: dict) -> None:
 
 
 def rotation_due(now: datetime | None = None, state: dict | None = None) -> tuple[bool, str, str]:
-    tzinfo, timezone_label = manager_timezone()
-    current = now or datetime.now(timezone.utc)
+    zone = clock.manager_timezone()
+    current = now or clock.now()
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    local = current.astimezone(tzinfo)
+    local = current.astimezone(zone.tz)
     rotate_hour, rotate_minute = _rotate_time_parts(settings.raw_log_rotate_time())
     rotate_at = local.replace(hour=rotate_hour, minute=rotate_minute, second=0, microsecond=0)
     local_date = local.date().isoformat()
     state = state if state is not None else _load_state()
     if state.get("lastRunDate") == local_date:
-        return False, local_date, timezone_label
-    return local >= rotate_at, local_date, timezone_label
+        return False, local_date, zone.label
+    return local >= rotate_at, local_date, zone.label
 
 
 def restart_xray() -> str | None:
@@ -94,7 +93,7 @@ def restart_xray() -> str | None:
 def record_rotation_error(message: str, *, raw_line: str = "") -> None:
     repository.record_xray_error_for_write(
         {
-            "event_time": activity_time.utc_stamp(),
+            "event_time": clock.utc_stamp(),
             "level": "error",
             "source": "manager",
             "component": "xray-logrotate",
@@ -147,8 +146,8 @@ def rotate_raw_logs(
                     "WARN: rotating anyway; unread log lines stay only in the rotated archives "
                     "(backfill restores detailed events from them, but not counters or alerts)."
                 )
-            access_log, error_log = raw_logs.ACCESS_LOG_PATH, raw_logs.ERROR_LOG_PATH
-            stamp = next_traffic_archive_stamp(access_log, datetime.now(timezone.utc))
+            access_log, error_log = paths().access_log, paths().error_log
+            stamp = next_traffic_archive_stamp(access_log, clock.now())
             rotated = []
             for path in (access_log, error_log):
                 result = raw_logs.rotate_file(path, stamp)
@@ -169,7 +168,7 @@ def rotate_raw_logs(
             state.update(
                 {
                     "lastRunDate": local_date,
-                    "lastRunAt": activity_time.utc_stamp(),
+                    "lastRunAt": clock.utc_stamp(),
                     "lastTimezone": timezone_label,
                     "lastRotatedFiles": [str(path) for path in rotated],
                     "lastRemovedAccessArchives": removed_access,
@@ -209,7 +208,7 @@ def rotate_raw_logs(
 
 
 def raw_log_rows() -> list[list[object]]:
-    access_log, error_log = raw_logs.ACCESS_LOG_PATH, raw_logs.ERROR_LOG_PATH
+    access_log, error_log = paths().access_log, paths().error_log
     state = _load_state()
     return [
         ["access.log", f"{access_log} ({raw_logs.size_label(access_log)})"],

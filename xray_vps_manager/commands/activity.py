@@ -15,8 +15,6 @@ from xray_vps_manager.activity.constants import (
     DETAIL_MODE_ALL,
     DETAIL_MODE_OFF,
     DETAIL_MODE_SELECTED,
-    EXPORT_DIR,
-    LOCK_PATH,
 )
 from xray_vps_manager.activity import blocklist as activity_blocklist
 from xray_vps_manager.activity import backfill as activity_backfill
@@ -26,7 +24,7 @@ from xray_vps_manager.activity import cleanup as activity_cleanup
 from xray_vps_manager.activity import controls as activity_controls
 from xray_vps_manager.activity import exception_reports as activity_exception_reports
 from xray_vps_manager.activity import exports as activity_exports
-from xray_vps_manager.activity import parser as activity_parser
+from xray_vps_manager.activity import geoip as activity_geoip
 from xray_vps_manager.activity import raw_logs as activity_raw_logs
 from xray_vps_manager.activity import rotation as activity_rotation
 from xray_vps_manager.activity import reports as activity_reports
@@ -34,6 +32,7 @@ from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import settings as activity_settings
 from xray_vps_manager.activity import status as activity_status
 from xray_vps_manager.activity import sync as activity_sync
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.errors import ConflictError, ManagerError, NotFoundError
 from xray_vps_manager.core.time import manager_timezone
 from xray_vps_manager.core.terminal import print_table
@@ -944,7 +943,7 @@ def resolve_export_archive(value):
     except FileNotFoundError:
         die(f"Activity export archive not found: {value}")
     except PermissionError as exc:
-        die(f"Refusing to use an archive outside {EXPORT_DIR}: {exc}")
+        die(f"Refusing to use an archive outside {paths().export_dir}: {exc}")
     except ValueError:
         die("Refusing to use a file that does not look like a .tar.gz activity export.")
 
@@ -975,7 +974,7 @@ def delete_export(value):
 def delete_all_exports(confirmed=False):
     if not confirmed:
         die("Refusing to delete all activity exports without --yes.")
-    if not EXPORT_DIR.exists() or not activity_exports.export_archives():
+    if not paths().export_dir.exists() or not activity_exports.export_archives():
         print("No activity export archives found.")
         return
     removed, total_size, warnings = activity_exports.delete_all_exports()
@@ -983,7 +982,7 @@ def delete_all_exports(confirmed=False):
         print(warning)
     print(f"Deleted activity exports: {removed}")
     print(f"Freed: {activity_reports.format_size(total_size)}")
-    print(f"Directory: {EXPORT_DIR}")
+    print(f"Directory: {paths().export_dir}")
 
 
 def default_ssh_target():
@@ -1087,6 +1086,7 @@ def main():
             usage()
             sys.exit(1)
         sys.exit(rotate_raw_logs(only_if_due=len(args) == 2))
+    LOCK_PATH = paths().activity_lock
     with LOCK_PATH.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command == "status":
@@ -1256,7 +1256,7 @@ def main():
                 sys.exit(1)
         elif command == "geo-list" and len(args) in (1, 2):
             query = args[1].upper() if len(args) == 2 else ""
-            for code in activity_parser.available_geoip_codes():
+            for code in activity_geoip.available_geoip_codes():
                 if not query or query in code:
                     print(code)
         else:

@@ -9,18 +9,19 @@ from itertools import batched
 from typing import Callable
 
 from xray_vps_manager.activity import bypass as activity_bypass
-from xray_vps_manager.activity import parser
+from xray_vps_manager.activity import clients as activity_clients
 from xray_vps_manager.activity import raw_logs
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import ACCESS_LOG_PATH, CONFIG_PATH, DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
 from xray_vps_manager.clients import repository as client_repository
-from xray_vps_manager.core import time as core_time
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
+from xray_vps_manager.xray.accesslog import parse_access_line
 
 LogFunc = Callable[[str], None]
 BATCH_SIZE = 500
@@ -28,7 +29,7 @@ BATCH_SIZE = 500
 
 def known_clients(connection=None, *, config=None) -> dict:
     if config is None:
-        config = repository.load_json(CONFIG_PATH, {})
+        config = repository.load_json(paths().config, {})
     if connection is None:
         db = client_repository.load_db_sql()
     else:
@@ -38,7 +39,7 @@ def known_clients(connection=None, *, config=None) -> dict:
     sqlite_names = set(db.get("clients", {}))
     return {
         key: record
-        for key, record in parser.config_clients(config, db).items()
+        for key, record in activity_clients.config_clients(config, db).items()
         if record.get("client") in sqlite_names
     }
 
@@ -47,32 +48,33 @@ def config_only_clients(config: dict, clients: dict) -> dict:
     known_names = {record.get("client") for record in clients.values()}
     return {
         key: record
-        for key, record in parser.config_clients(config, {}).items()
+        for key, record in activity_clients.config_clients(config, {}).items()
         if record.get("client") not in known_names
     }
 
 
 def initialize_access_offset(db: dict) -> None:
+    access_log = paths().access_log
     state = db.setdefault("accessLog", {})
-    if ACCESS_LOG_PATH.exists():
-        stat = ACCESS_LOG_PATH.stat()
+    if access_log.exists():
+        stat = access_log.stat()
         state.update({
-            "path": str(ACCESS_LOG_PATH),
+            "path": str(access_log),
             "inode": stat.st_ino,
             "offset": stat.st_size,
-            "updated": activity_time.utc_stamp(),
+            "updated": clock.utc_stamp(),
         })
     else:
         state.update({
-            "path": str(ACCESS_LOG_PATH),
+            "path": str(access_log),
             "inode": None,
             "offset": 0,
-            "updated": activity_time.utc_stamp(),
+            "updated": clock.utc_stamp(),
         })
 
 
 def retention_cutoff(days: int):
-    cutoff_date = activity_time.today_utc_date() - timedelta(days=max(1, int(days)) - 1)
+    cutoff_date = clock.today_utc_date() - timedelta(days=max(1, int(days)) - 1)
     return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
 
 
@@ -143,18 +145,19 @@ def _skip_access_log(connection, log, reason, *, failed=False):
 
 def _progress(inode, offset):
     return {
-        "path": str(ACCESS_LOG_PATH), "inode": inode, "offset": offset,
-        "updated": activity_time.utc_stamp(),
+        "path": str(paths().access_log), "inode": inode, "offset": offset,
+        "updated": clock.utc_stamp(),
     }
 
 
 def _parse_batch(lines, clients, foreign_clients, config, routes, counts):
     events = []
     for raw in lines:
-        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-        event = parser.parse_access_line(line, clients)
+        line = raw.decode("utf-8", errors="replace")
+        record = parse_access_line(line, preserve_format=True)
+        event = activity_clients.activity_event(record, clients)
         if not event:
-            counts.skip(parser.parse_access_line(line, foreign_clients) if foreign_clients else None)
+            counts.skip(activity_clients.activity_event(record, foreign_clients) if foreign_clients else None)
             continue
         activity_bypass.append_bypass_risk(event, config=config, enabled_routes=routes)
         events.append(event)
@@ -192,7 +195,7 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
         "alerts_enabled": settings.alerts_enabled(),
         "window_state": windows,
         "risk_limits": settings.risk_limits(),
-        "display_tz": core_time.manager_timezone()[0],
+        "display_tz": clock.manager_timezone().tz,
     }
     for number, lines in enumerate(batched(BytesIO(data), BATCH_SIZE), start=1):
         start = offset
@@ -226,16 +229,17 @@ def _finish_sync(connection, detail_mode):
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         removed = repository.prune_activity(
-            metadata, retention_days, activity_time.today_utc_date(), activity_time.utc_now(), connection=connection,
+            metadata, retention_days, clock.today_utc_date(), clock.utc_now_seconds(), connection=connection,
         )
         metadata.update(enabled=detail_mode != DETAIL_MODE_OFF, retentionDays=retention_days,
-                        lastSync=activity_time.utc_stamp())
+                        lastSync=clock.utc_stamp())
         repository.save_source_metadata(connection, metadata)
     return removed
 
 
 def _sync(connection, log):
-    config = repository.load_json(CONFIG_PATH, {})
+    access_log = paths().access_log
+    config = repository.load_json(paths().config, {})
     clients = known_clients(connection, config=config)
     foreign_clients = config_only_clients(config, clients)
     if not clients and not foreign_clients:
@@ -244,9 +248,9 @@ def _sync(connection, log):
     with database.report_errors(message="SQLite activity state cannot be read"):
         state = sqlite_activity.get_access_log_state(connection)
     try:
-        tail = raw_logs.read_access_tail(ACCESS_LOG_PATH, state)
+        tail = raw_logs.read_access_tail(access_log, state)
     except FileNotFoundError:
-        return _skip_access_log(connection, log, f"Access log not found: {ACCESS_LOG_PATH}; skipping access log parsing.")
+        return _skip_access_log(connection, log, f"Access log not found: {access_log}; skipping access log parsing.")
     except OSError as exc:
         return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
 

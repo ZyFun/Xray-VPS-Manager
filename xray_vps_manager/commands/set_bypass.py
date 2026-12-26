@@ -4,7 +4,7 @@
 import sys
 from functools import cache, partial
 
-from xray_vps_manager.activity import parser as activity_parser
+from xray_vps_manager.activity import geoip as activity_geoip
 from xray_vps_manager.commands.presenters import (
     bypass_errors, print_added_bypass, print_bypass_conflict, print_bypass_details, print_bypass_table,
     print_geoip_region_table,
@@ -50,7 +50,7 @@ def search_geoip_region(geoip_codes) -> str:
 
 def choose_geoip_region() -> str:
     presets = list(GEOIP_REGION_PRESETS.items())
-    geoip_codes = cache(activity_parser.read_geoip_codes)
+    geoip_codes = cache(activity_geoip.read_geoip_codes)
     while True:
         print("Choose GeoIP region for this bypass route.")
         print_geoip_region_table(presets, search=True)

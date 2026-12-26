@@ -271,8 +271,8 @@ class ActivityRawLogsTests(unittest.TestCase):
             self.assertEqual(
                 raw_logs.raw_log_timestamp_range(access_log),
                 (
-                    raw_logs.activity_time.access_time_to_iso("2026/06/12 07:00:00"),
-                    raw_logs.activity_time.access_time_to_iso("2026/06/13 08:00:00"),
+                    raw_logs.clock.xray_access_time_to_iso("2026/06/12 07:00:00"),
+                    raw_logs.clock.xray_access_time_to_iso("2026/06/13 08:00:00"),
                 ),
             )
 

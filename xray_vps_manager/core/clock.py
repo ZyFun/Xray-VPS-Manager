@@ -43,6 +43,11 @@ def frozen(moment: datetime, *, local_timezone: tzinfo | None = None) -> Iterato
         _moment.reset(token)
 
 
+def utc_now_seconds() -> datetime:
+    """Время для журнала и сроков блокировки с точностью до секунды."""
+    return now().replace(microsecond=0)
+
+
 def utc_stamp() -> str:
     return now().strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -149,8 +154,28 @@ def manager_timezone(env: Mapping[str, str] | None = None) -> ManagerTimezone:
     return ManagerTimezone(server_local_timezone(), '', 'server local time', True)
 
 
+def activity_display_timezone() -> tuple[tzinfo, str]:
+    result = manager_timezone()
+    label = result.label
+    if not result.name:
+        local_name = now().astimezone(result.tz).tzname()
+        if local_name:
+            label += f" ({local_name})"
+    return result.tz, label
+
+
 def today(tz: tzinfo) -> date:
     return now().astimezone(tz).date()
+
+
+def today_utc_date() -> date:
+    return today(timezone.utc)
+
+
+def date_range_from_days(days: int | str) -> tuple[date, date]:
+    """Включительный период по UTC. Календарная зона активности меняется в VIREI-171."""
+    end = today_utc_date()
+    return end - timedelta(days=max(1, int(days)) - 1), end
 
 
 def iter_dates(start: date, end: date) -> Iterator[date]:

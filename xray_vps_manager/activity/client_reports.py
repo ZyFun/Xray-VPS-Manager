@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from xray_vps_manager.core import clock
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.activity import settings as activity_settings
-from xray_vps_manager.activity import time as activity_time
 from xray_vps_manager.clients import credentials as client_credentials
 from xray_vps_manager.clients import repository as client_repository
+from xray_vps_manager.core import clock
 
 
 UNKNOWN_CONNECTION = "-"
@@ -19,7 +17,7 @@ COUNTER_GROWTH_FIELDS = ("totalEvents", "uniqueHosts", "uniquePorts")
 
 
 def iter_events(name, start, end):
-    yield from activity_repository.iter_events_for_read(name, start, end, activity_time.parse_time)
+    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time)
 
 
 def known_clients_for_reports(start=None, end=None):
@@ -71,13 +69,13 @@ def credential_rows(
 
 def client_report(name: str, days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = activity_time.date_range_from_days(days)
+    start, end = clock.date_range_from_days(days)
     exceptions = activity_exceptions.exception_items_for_read()
     period_events = list(iter_events(name, start, end))
     known_connections = known_credential_connections(name)
     rows = []
     total_events = 0
-    for day in activity_time.iter_dates(start, end):
+    for day in clock.iter_dates(start, end):
         aggregate = activity_reports.aggregate_events(
             [event for event in period_events if str(event.get("time") or "").startswith(day.isoformat())],
             exceptions=exceptions,
@@ -108,7 +106,7 @@ def client_report(name: str, days_value: str = "7") -> dict:
 
 def suspicious_report(days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = activity_time.date_range_from_days(days)
+    start, end = clock.date_range_from_days(days)
     start_iso = f"{start.isoformat()}T00:00:00Z"
     end_iso = f"{(end + timedelta(days=1)).isoformat()}T00:00:00Z"
     exceptions = activity_exceptions.exception_items_for_read()
@@ -253,18 +251,8 @@ def counter_growth_rows(counter_rows: list[dict], limit: int = 50) -> list[dict]
     return growth_rows[: max(1, int(limit or 50))]
 
 
-def activity_display_timezone():
-    result = clock.manager_timezone(activity_settings.server_env_values())
-    label = result.label
-    if not result.name:
-        local_name = clock.now().astimezone(result.tz).tzname()
-        if local_name:
-            label += f" ({local_name})"
-    return result.tz, label
-
-
 def format_event_time(value, tzinfo):
-    moment = activity_time.parse_time(value)
+    moment = clock.parse_time(value)
     if not moment:
         return value or "-"
     return moment.astimezone(tzinfo).strftime("%Y-%m-%d %H:%M:%S")
@@ -272,8 +260,8 @@ def format_event_time(value, tzinfo):
 
 def geoip_risk_details(days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = activity_time.date_range_from_days(days)
-    display_tz, display_tz_label = activity_display_timezone()
+    start, end = clock.date_range_from_days(days)
+    display_tz, display_tz_label = clock.activity_display_timezone()
     exceptions = activity_exceptions.exception_items_for_read()
 
     start_iso = f"{start.isoformat()}T00:00:00Z"
