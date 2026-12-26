@@ -36,6 +36,10 @@ from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
 MENU_UPDATED = "2026-12-08 21:14 UTC"
+WARP_SERVER_HINT = (
+    "Без каскада WARP можно включить на этом сервере.\n"
+    "Чтобы сохранить выбор страны в каскаде, включайте WARP на исходящем сервере."
+)
 
 
 class RestartMenu(Exception):
@@ -1145,13 +1149,16 @@ def print_section_title(title):
     print(f"Раздел: {title}")
 
 
-def menu_loop(title, rows, handlers, back_label="Назад"):
+def menu_loop(title, rows, handlers, back_label="Назад", *, hint=""):
     while True:
         print()
         print_menu_header()
         print()
         print_section_title(title)
         print()
+        if hint:
+            print(hint)
+            print()
         print_menu_table(rows)
         choice = input("Выбор: ").strip()
         if not sys.stdin.isatty():
@@ -1187,7 +1194,7 @@ def open_reality_menu():
 
 
 def open_cascade_menu():
-    menu_loop("Каскад", cascade_menu_actions(), cascade_menu_handlers())
+    menu_loop("Каскад", cascade_menu_actions(), cascade_menu_handlers(), hint=WARP_SERVER_HINT)
 
 
 def open_routing_menu():
@@ -1207,7 +1214,15 @@ def open_geoip_bypass_menu():
 
 
 def open_warp_menu():
-    menu_loop("WARP", warp_menu_actions(), warp_menu_handlers())
+    menu_loop(
+        "WARP", warp_menu_actions(), warp_menu_handlers(),
+        hint=(
+            f"{WARP_SERVER_HINT}\n"
+            "Сайты, к которым трафик идёт через WARP, видят IP Cloudflare.\n\n"
+            "Внимание! На входящем сервере WARP заменит активный каскад для обычного трафика.\n"
+            "Клиенты не смогут выбирать страну до восстановления каскада."
+        ),
+    )
 
 
 def open_caddy_menu():
