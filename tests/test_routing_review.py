@@ -189,7 +189,7 @@ class RoutingReviewTests(TestCase):
             f"2026/10/06 13:00:00 accepted tcp:example.com:443 [vless-reality -> {tag}] email: alice",
             preserve_format=True,
         )
-        inbound, outbound = record.original.first_route
+        inbound, outbound = record.inbound, record.outbound
         self.assertEqual((inbound, outbound), ("vless-reality", tag))
         event = {"outbound": outbound}
         self.assertEqual(activity_clients.event_risks(event), ["xray-geoip:RU"])

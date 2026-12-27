@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from datetime import timedelta
+from itertools import groupby
 from typing import Any, Callable, Iterable
 
 from xray_vps_manager.core.errors import StateError
@@ -147,27 +148,78 @@ def event_id_exists(connection: sqlite3.Connection, event_id: int) -> bool:
     return connection.execute("SELECT 1 FROM activity_events WHERE id = ?", (event_id,)).fetchone() is not None
 
 
-def event_exists(connection: sqlite3.Connection, event: dict[str, Any]) -> bool:
-    row = connection.execute(
+def prepare_backfill(connection: sqlite3.Connection) -> None:
+    """Буфер конкретного соединения. В основной базе таблицы не создаются."""
+    connection.execute("""
+        CREATE TEMP TABLE backfill_events (
+            seq INTEGER PRIMARY KEY, event_time TEXT, client_name TEXT, target TEXT,
+            source TEXT, outbound TEXT, payload TEXT,
+            UNIQUE(event_time, client_name, target, source, outbound)
+        )
+    """)
+    connection.execute("""
+        CREATE TEMP TABLE backfill_aliases (
+            seq INTEGER, previous_key TEXT, PRIMARY KEY(seq, previous_key)
+        ) WITHOUT ROWID
+    """)
+    connection.execute("CREATE TEMP TABLE backfill_missing (seq INTEGER PRIMARY KEY)")
+
+
+def stage_backfill_event(
+    connection: sqlite3.Connection, event: dict[str, Any], *, apply: bool, previous_key: tuple | None,
+) -> bool:
+    """Совпадающие копии в разных файлах имеют один ключ и позицию первой строки."""
+    key = (event["time"], event["client"], event["target"], event["source"], event["outbound"])
+    cursor = connection.execute(
         """
-        SELECT 1
-        FROM activity_events
-        WHERE event_time = ?
-          AND client_name = ?
-          AND COALESCE(source, '') = ?
-          AND COALESCE(target, '') = ?
-          AND COALESCE(outbound, '') = ?
-        LIMIT 1
+        INSERT INTO temp.backfill_events(event_time, client_name, target, source, outbound, payload)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
         """,
-        (
-            event.get("time") or event.get("event_time") or "",
-            event.get("client") or event.get("client_name") or "",
-            event.get("source") or "",
-            event.get("target") or "",
-            event.get("outbound") or "",
-        ),
-    ).fetchone()
-    return row is not None
+        (*key, encode_json(event) if apply else None),
+    )
+    if previous_key is not None:
+        connection.execute("""
+            INSERT OR IGNORE INTO temp.backfill_aliases
+            SELECT seq, ? FROM temp.backfill_events
+            WHERE event_time = ? AND client_name = ? AND target = ? AND source = ? AND outbound = ?
+        """, (encode_json(previous_key), *key))
+    return cursor.rowcount == 1
+
+
+def backfill_groups(connection: sqlite3.Connection):
+    """Сопоставлять нужно даже несмежные строки из разных файлов одного прогона."""
+    rows = connection.execute("""
+        SELECT event_time, client_name, seq, target, source, outbound, previous_key
+        FROM temp.backfill_events LEFT JOIN temp.backfill_aliases USING (seq)
+        ORDER BY event_time, client_name, seq
+    """)
+    for key, group in groupby(rows, key=lambda row: row[:2]):
+        candidates = {}
+        aliases = {}
+        for row in group:
+            candidates[row[2]] = row[3:6]
+            if row[6]:
+                aliases.setdefault(row[2], []).append(tuple(decode_json(row[6])))
+        history = connection.execute(
+            """
+            SELECT COALESCE(target, ''), COALESCE(source, ''), COALESCE(outbound, ''),
+                   COALESCE(status, ''), COALESCE(inbound, '')
+            FROM activity_events
+            WHERE event_time = ? AND client_name = ?
+            """, key,
+        )
+        yield candidates, [tuple(row) for row in history], aliases
+
+
+def mark_missing_events(connection: sqlite3.Connection, positions: Iterable[int]) -> None:
+    connection.executemany("INSERT INTO temp.backfill_missing VALUES (?)", ((seq,) for seq in positions))
+
+
+def missing_events(connection: sqlite3.Connection):
+    for row in connection.execute("""
+        SELECT payload FROM temp.backfill_missing JOIN temp.backfill_events USING (seq) ORDER BY seq
+    """):
+        yield decode_json(row[0])
 
 
 def _event_from_row(connection: sqlite3.Connection, row, *, risks: list[str] | None = None) -> dict[str, Any]:

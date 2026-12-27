@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
@@ -17,7 +18,7 @@ from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
 from xray_vps_manager.db.repositories import clients as sqlite_clients
-from xray_vps_manager.xray.accesslog import parse_access_line
+from xray_vps_manager.xray.accesslog import AccessEvent, parse_access_line
 
 
 def access_log_files(path: Path | None = None) -> list[Path]:
@@ -69,6 +70,7 @@ def iter_backfill_events(
     start: date,
     end: date,
     scan_stats: list[dict[str, Any]] | None = None,
+    with_record: bool = False,
 ):
     for path in files:
         file_stats: dict[str, Any] = {
@@ -93,10 +95,102 @@ def iter_backfill_events(
                     if not _event_in_range(event, start, end):
                         continue
                     file_stats["matchedEvents"] += 1
-                    yield path, event
+                    yield (path, event, record) if with_record else (path, event)
         except OSError as exc:
             file_stats["error"] = str(exc)
             continue
+
+
+type _Key = tuple[str, str, str]  # цель, источник, выход
+type _History = tuple[str, str, str, str, str]  # ключ, статус и вход
+
+
+def _previous_key(record: AccessEvent) -> _History | None:
+    """Исключение только для формы, которую мог породить прежний парсер."""
+    previous = record.previous_route
+    if previous is None:
+        return None
+    # Вход и статус уточняют старый ключ, чтобы не принять
+    # обычное обращение к этому адресу за дубль.
+    return previous.target, previous.source, previous.outbound, record.status, previous.inbound
+
+
+def _history_source(source: str) -> str:
+    # До B7.2 в БД попадало всё до первого буквального пробела,
+    # в том числе from и следующие за адресом поля через табуляцию.
+    parts = source.split(maxsplit=2)
+    if len(parts) > 1:
+        if parts[0] == "from" and ":" in parts[1]:
+            return parts[1]
+        # Адрес заканчивается на любом пробельном символе. Следующим
+        # мог быть даже фрагмент тега, когда статуса и цели нет.
+        if " " not in source and ":" in parts[0]:
+            return parts[0]
+    return source
+
+
+def _missing_positions(
+    candidates: dict[int, _Key], history: list[_History], aliases: dict[int, list[_History]],
+) -> list[int]:
+    """Одна группа (секунда, клиент). Порядок кандидатов — порядок чтения."""
+    if not history:
+        return list(candidates)
+
+    free = Counter((target, _history_source(source), out, status, inbound)
+                   for target, source, out, status, inbound in history)
+    by_key = defaultdict(list)
+    for row in free:
+        by_key[row[:3]].append(row)
+
+    # Точные совпадения закрепляем до рассмотрения неполных записей
+    # и старых ключей. Они могут относиться даже к другой цели.
+    options = {}
+    pending = []
+    for seq, key in candidates.items():
+        if key in by_key:
+            options[seq] = by_key[key]
+            continue
+        target, source, outbound = key
+        choices = [row for row in aliases.get(seq, ()) if row in free]
+        for partial in ((target, source, ""), (target, "", outbound), (target, "", "")):
+            choices.extend(by_key.get(partial, ()))
+        pending.append((seq, choices))
+    options.update(pending)
+
+    # Можно сменить назначение старой строки, но нельзя вытеснить
+    # более раннее событие или отдать его единственную точную пару.
+    assigned: dict[_History, set[int]] = defaultdict(set)
+    owners: dict[int, _History] = {}
+    missing = []
+    for seq in options:
+        queue = deque([seq])
+        previous = {}
+        while queue:
+            current = queue.popleft()
+            for slot in options[current]:
+                if slot in previous:
+                    continue
+                previous[slot] = current
+                if free[slot]:
+                    break
+                queue.extend(assigned.get(slot, ()))
+            else:
+                continue
+            free[slot] -= 1
+            while True:
+                current = previous[slot]
+                if len(options[current]) > 1:
+                    assigned[slot].add(current)
+                old = owners.get(current)
+                owners[current] = slot
+                if old is None:
+                    break
+                slot = old
+                assigned[slot].remove(current)
+            break
+        else:
+            missing.append(seq)
+    return missing
 
 
 def run_backfill(
@@ -127,23 +221,26 @@ def run_backfill(
     if not files:
         return stats
 
-    with database.session(database.database_path()) as connection:
+    with (
+        database.report_errors(message="Activity backfill failed"),
+        database.session(database.database_path()) as connection,
+    ):
         known_client_names = set(sqlite_clients.list_clients(connection))
         retention_start = _retention_start()
         file_stats: list[dict[str, Any]] = []
         config = activity_bypass.load_config()
         enabled_bypass_routes = sqlite_bypass.list_enabled_routes(connection)
-        if apply:
-            # Начинаем запись при первом подходящем событии, после чтения архива.
-            database.enable_wal(connection)
         with database.transaction(connection):
-            for _path, event in iter_backfill_events(
+            # Временные данные живут только до закрытия этого соединения.
+            sqlite_activity.prepare_backfill(connection)
+            for _path, event, record in iter_backfill_events(
                 files,
                 clients,
                 client_name=client_name,
                 start=start,
                 end=end,
                 scan_stats=file_stats,
+                with_record=True,
             ):
                 activity_bypass.append_bypass_risk(event, config=config, enabled_routes=enabled_bypass_routes, record_tag=False)
                 stats["matched"] += 1
@@ -156,10 +253,22 @@ def run_backfill(
                 if event.get("client") not in known_client_names:
                     stats["unknownClients"] += 1
                     continue
-                if sqlite_activity.event_exists(connection, event):
+                if not sqlite_activity.stage_backfill_event(
+                    connection, event, apply=apply, previous_key=_previous_key(record),
+                ):
                     stats["duplicates"] += 1
-                    continue
-                if apply:
+
+        # Чтение архивов не удерживает блокировку записи основной базы.
+        # Сравнение и вставка опираются на один снимок даже при других писателях.
+        transaction = database.write_transaction if apply else database.transaction
+        with transaction(connection):
+            for candidates, history, aliases in sqlite_activity.backfill_groups(connection):
+                missing = _missing_positions(candidates, history, aliases)
+                stats["duplicates"] += len(candidates) - len(missing)
+                if apply and missing:
+                    sqlite_activity.mark_missing_events(connection, missing)
+            if apply:
+                for event in sqlite_activity.missing_events(connection):
                     sqlite_activity.add_event(connection, event)
                     stats["inserted"] += 1
         stats["fileStats"] = file_stats
