@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 
 from xray_vps_manager.commands.presenters import menu_error_boundary
+from xray_vps_manager.core import process
+from xray_vps_manager.core.errors import LockTimeout
+from xray_vps_manager.core.locks import LOCK_TIMEOUT_MESSAGE
 from xray_vps_manager.core.terminal import table_border, table_row
 from xray_vps_manager.routing import geoip_warning
 from xray_vps_manager.xray.bypass import geoip_warning_tag
@@ -101,6 +105,18 @@ def set_detail_mode_selected(call: CommandRunner) -> None:
     call(["xray-activity", "detail-mode", "selected"])
 
 
+def _activity_lock_timed_out(result) -> bool:
+    # До переноса меню на прямые вызовы сценариев код 1 общий у разных ошибок CLI.
+    return result.returncode == LockTimeout.exit_code and result.stderr.startswith(f"ERROR: {LOCK_TIMEOUT_MESSAGE}")
+
+
+def _first_step_timed_out(command: list[str]) -> bool:
+    result = process.run(command, timeout=None)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    return _activity_lock_timed_out(result)
+
+
 def choose_detail_clients(choose_client: ClientChooser, call: CommandRunner) -> None:
     selected: list[str] = []
     while True:
@@ -115,7 +131,8 @@ def choose_detail_clients(choose_client: ClientChooser, call: CommandRunner) -> 
     if not selected:
         print("Список выбранных клиентов не изменён.")
         return
-    call(["xray-activity", "detail-clients", "set", *selected])
+    if _first_step_timed_out(["xray-activity", "detail-clients", "set", *selected]):
+        return
     call(["xray-activity", "detail-mode", "selected"])
 
 
@@ -285,7 +302,8 @@ def activity_backfill_from_menu(choose_client: ClientChooser, call: CommandRunne
     if not start or not end:
         print("Действие отменено.")
         return
-    call(["xray-activity", "backfill", target, start, end, "--dry-run"])
+    if _first_step_timed_out(["xray-activity", "backfill", target, start, end, "--dry-run"]):
+        return
     if confirm("Импортировать найденные события в detailed activity?"):
         call(["xray-activity", "backfill", target, start, end, "--apply", "--yes"])
 
@@ -298,21 +316,26 @@ def activity_geoip_risk_details(call: CommandRunner) -> None:
     call(["xray-activity", "geoip-risks", ask_activity_days(7)])
 
 
-def activity_retention_value() -> str:
-    result = subprocess.run(
-        ["xray-activity", "retention"],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    output = result.stdout + result.stderr
+def _read_activity_setting(command: str) -> str | None:
+    result = process.run(["xray-activity", command], timeout=None)
+    if _activity_lock_timed_out(result):
+        sys.stderr.write(result.stderr)
+        return None
+    return result.stdout + result.stderr
+
+
+def activity_retention_value() -> str | None:
+    output = _read_activity_setting("retention")
+    if output is None:
+        return None
     match = re.search(r"(\d+)\s+days", output)
     return match.group(1) if match else "365"
 
 
 def update_activity_retention(call: CommandRunner) -> None:
     current = activity_retention_value()
+    if current is None:
+        return
     print("ACTIVITY_RETENTION_DAYS: сколько дней хранить детальные события журнала активности.")
     print("По умолчанию 365 дней. Допустимый диапазон: 1-3650 дней.")
     print("Старые события старше нового срока будут удалены сразу после изменения.")
@@ -325,6 +348,8 @@ def update_activity_retention(call: CommandRunner) -> None:
 
 def cleanup_activity_data(call: CommandRunner, confirm: Callable[[str], bool]) -> None:
     current = activity_retention_value()
+    if current is None:
+        return
     print("Очистка detailed activity: применяет retention, удаляет старые события и сжимает manager.db через VACUUM.")
     print("Перед очисткой будет создан SQLite backup, writer-сервисы и timer-ы менеджера будут временно остановлены и запущены обратно.")
     print("Xray Core не перезапускается, VPN-соединения не должны прерываться.")
@@ -338,21 +363,16 @@ def cleanup_activity_data(call: CommandRunner, confirm: Callable[[str], bool]) -
     call(["xray-activity", "cleanup", value, "--yes"])
 
 
-def activity_risk_limit_values() -> dict[str, str]:
+def activity_risk_limit_values() -> dict[str, str] | None:
+    output = _read_activity_setting("risk-limits")
+    if output is None:
+        return None
     defaults = {
         "burst_events": "1000",
         "burst_window": "15",
         "unique_hosts": "500",
         "unique_ports": "20",
     }
-    result = subprocess.run(
-        ["xray-activity", "risk-limits"],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    output = result.stdout + result.stderr
     patterns = {
         "burst_events": r"\|\s*Burst events\s*\|\s*([0-9]+)\s*\|",
         "burst_window": r"\|\s*Burst window\s*\|\s*([0-9]+)\s+minutes\s*\|",
@@ -368,6 +388,8 @@ def activity_risk_limit_values() -> dict[str, str]:
 
 def update_activity_risk_limits(call: CommandRunner) -> None:
     current = activity_risk_limit_values()
+    if current is None:
+        return
     print("Лимиты suspicious определяют, когда клиент попадёт в отчёт подозрительной активности.")
     print("По умолчанию burst = 1000 событий за 15 минут, чтобы обычный стриминг не попадал в false positive.")
     print("Нажми Enter на любом пункте, чтобы оставить текущее значение.")

@@ -9,6 +9,8 @@ from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
 from xray_vps_manager.core import clock
+from xray_vps_manager.core.errors import ValidationError
+from xray_vps_manager.core.locks import activity_lock
 from xray_vps_manager.core.paths import paths
 
 
@@ -42,7 +44,14 @@ def prune_activity(db: dict, force: bool = False) -> int:
     )
 
 
+@activity_lock(purpose="retention")
+def change_retention(days: int, *, progress) -> tuple[int, int]:
+    progress(f"Activity retention will be set to {days} days. Pruning old activity events...")
+    return set_retention_days(str(days))
+
+
 def set_retention_days(value: str) -> tuple[int, int]:
+    """Вызывается под блокировкой change_retention или cleanup_activity_data."""
     days = settings.parse_retention_days(value)
     env = settings.with_activity_defaults(settings.server_env_values())
     env["ACTIVITY_RETENTION_DAYS"] = str(days)
@@ -65,6 +74,7 @@ def _cutoff_for_retention(days: int):
     return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
 
 
+@activity_lock(purpose="alert-retention")
 def set_alert_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("ACTIVITY_ALERT_RETENTION_DAYS", str(days))
@@ -72,11 +82,13 @@ def set_alert_retention_days(value: str) -> tuple[int, int]:
     return days, removed
 
 
+@activity_lock(purpose="alert-detection")
 def set_alert_detection_enabled(value: bool) -> bool:
     _set_env_value("ACTIVITY_ALERTS_ENABLED", "true" if value else "false")
     return value
 
 
+@activity_lock(purpose="error-retention")
 def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("XRAY_ERROR_EVENT_RETENTION_DAYS", str(days))
@@ -84,6 +96,7 @@ def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     return days, removed
 
 
+@activity_lock(purpose="raw-log-retention")
 def set_raw_log_retention_days(kind: str, value: str) -> int:
     days = settings.parse_retention_days(value)
     if kind == "access":
@@ -101,6 +114,18 @@ def set_raw_log_rotate_time(value: str) -> str:
         raise ValueError("Rotate time must be in HH:MM format.")
     _set_env_value("XRAY_RAW_LOG_ROTATE_TIME", parsed)
     return parsed
+
+
+@activity_lock(purpose="risk-limits")
+def risk_limits(*values, progress=None):
+    if values:
+        try:
+            set_risk_limits(*values)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if progress:
+            progress("Activity suspicious limits updated.")
+    return risk_limit_rows()
 
 
 def set_risk_limits(
@@ -127,6 +152,7 @@ def risk_limit_rows() -> list[list[object]]:
     ]
 
 
+@activity_lock(purpose="enable")
 def enable_activity() -> list[str]:
     repository.ensure_dirs()
     set_enabled(True)
@@ -146,6 +172,7 @@ def enable_activity() -> list[str]:
     return messages
 
 
+@activity_lock(purpose="disable")
 def disable_activity() -> list[str]:
     set_enabled(False)
     repository.set_detail_mode_for_write(DETAIL_MODE_OFF)

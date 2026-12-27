@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import sys
@@ -60,7 +61,10 @@ def acquire_flock(fd: int, timeout: float) -> None:
 
 
 @contextmanager
-def hold_file_lock(path: Path, timeout: float, purpose: str = "", message: str = LOCK_TIMEOUT_MESSAGE) -> Iterator[None]:
+def hold_file_lock(
+    path: Path, timeout: float, purpose: str = "", message: str = LOCK_TIMEOUT_MESSAGE,
+    *, allow_missing_holder_on_enospc: bool = False,
+) -> Iterator[None]:
     """Hold an exclusive flock on ``path`` and record the holder in it while the body runs."""
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, LOCK_FILE_MODE)
     try:
@@ -71,7 +75,13 @@ def hold_file_lock(path: Path, timeout: float, purpose: str = "", message: str =
                 raise
             text = exc.message.replace(LOCK_TIMEOUT_MESSAGE, message, 1)
             raise LockTimeout(text, hint=exc.hint) from None
-        write_lock_holder(fd, lock_holder_line(purpose))
+        line = lock_holder_line(purpose)
+        try:
+            write_lock_holder(fd, line)
+        except OSError as exc:
+            # Для освобождения места достаточно уже взятого flock без подписи владельца.
+            if not allow_missing_holder_on_enospc or exc.errno != errno.ENOSPC:
+                raise
         try:
             yield
         finally:
@@ -107,9 +117,12 @@ def manager_lock(timeout: float = DEFAULT_TIMEOUT, *, purpose: str = "", path: P
 
 
 @contextmanager
-def activity_lock(timeout: float = DEFAULT_TIMEOUT, *, purpose: str = "") -> Iterator[None]:
+def activity_lock(
+    timeout: float = DEFAULT_TIMEOUT, *, purpose: str = "", allow_missing_holder_on_enospc: bool = False,
+) -> Iterator[None]:
     """Блокировка парсера. Вложенность при удалении клиента: manager → activity."""
-    with hold_file_lock(paths.paths().activity_lock, timeout, purpose):
+    with hold_file_lock(paths.paths().activity_lock, timeout, purpose,
+                        allow_missing_holder_on_enospc=allow_missing_holder_on_enospc):
         yield
 
 
