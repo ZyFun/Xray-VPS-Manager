@@ -174,6 +174,25 @@ class ActivityBackfillTests(TestCase):
         self.check_import(3, [(B, "blocked")])
         self.assertEqual(json.loads(self.rows()[-1][-1])["target"], TARGET)
 
+    def test_previous_target_keeps_raw_whitespace_inside_route(self):
+        # До B7.2 при отсутствии статуса целью становился первый адрес,
+        # а целый блок без -> сохранялся во входном теге вместе с табуляцией.
+        cases = ((A, "in\t>>\tblocked"), (B, "in\t==>\tblocked"), (C, "in >> blocked"))
+        with database.write_session() as conn:
+            for target, inbound in cases:
+                activity.add_event(conn, {
+                    "time": "2026-10-06T11:01:02Z", "client": "alice", "target": target,
+                    "source": "", "status": "", "inbound": inbound, "outbound": "",
+                })
+        self.archive(
+            f"2026/10/06 14:01:02 from {A} {TARGET} [in\t>>\tblocked] email: alice\n",
+            f"2026/10/06 14:01:02 from  {B}\t{TARGET} [in\t==>\tblocked]\treason email: alice\n",
+            f"2026/10/06 14:01:02 from {C} {TARGET} [in\t>>\tblocked] email: alice\n",
+        )
+        # У C старый вход со стандартными пробелами относится к другой строке.
+        self.check_import(2, [(C, "blocked")])
+        self.assertEqual(json.loads(self.rows()[-1][-1])["risks"], ["blocked"])
+
     def test_two_network_addresses_without_from_or_status_keep_geoip(self):
         text = f"2026/10/06 14:01:02 {A} {TARGET} [in -> geoip-warning-DE] email: alice\n"
         with database.write_session() as conn:

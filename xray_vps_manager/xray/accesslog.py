@@ -92,21 +92,22 @@ def _email_marker(body: str, preserve_format: bool) -> re.Match | None:
     return result
 
 
-def _route(details: str, preserve_format: bool, *, keep_first: bool) -> tuple[str, str, str, str]:
+def _route(details: str, *, raw_details: str | None, keep_first: bool) -> tuple[str, str, str, str]:
     # Xray пишет маршрут после цели, до текста причины. Скобки адресов
     # не относятся к маршруту. Из соседних блоков нужен последний.
     first = route = ""
     offset = 0
     while block := _ROUTE_BLOCK_RE.match(details, offset):
         route = block[1].strip()
-        if offset == 0 and preserve_format:
-            first = route
+        if offset == 0 and raw_details is not None:
+            # Старый вход мог содержать весь блок с исходной табуляцией.
+            first = raw_details[block.start(1):block.end(1)].strip()
         offset = block.end()
     if not keep_first and first == route:
         first = ""
     if detour := _ROUTE_RE.fullmatch(route):
         return detour["inbound"].strip(), detour["outbound"].strip(), detour["separator"], first
-    if preserve_format and "->" in route:
+    if raw_details is not None and "->" in route:
         # Старые записи активности встречаются и без пробелов вокруг стрелок.
         return route.partition("->")[0].strip(), route.rpartition("->")[2].strip(), "->", first
     return "", route, "", first
@@ -144,9 +145,11 @@ def parse_access_line(line: str, *, preserve_format: bool = False) -> AccessEven
     marker = _email_marker(body, preserve_format)
     email = body[marker.end():].strip() if marker else ""
     text = body[:marker.start() - 1] if marker else body
+    raw_text = None
     if preserve_format:
         # Допуск журнала не меняет отбор трафика и поиск email.
-        text = _NON_SPACE_GAP_RE.sub(" ", text.strip())
+        raw_text = text.strip()
+        text = _NON_SPACE_GAP_RE.sub(" ", raw_text)
         if text.startswith("from  "):
             text = "from " + text[5:].lstrip()
     fields = _BODY_RE.fullmatch(text)
@@ -211,7 +214,10 @@ def parse_access_line(line: str, *, preserve_format: bool = False) -> AccessEven
         ):
             return None
 
-    inbound, outbound, separator, first = _route(details, preserve_format, keep_first=bool(previous_target))
+    # В хвосте строки замена пробельных символов сохраняет длину.
+    # Отсчёт с конца не зависит от количества пробелов после from.
+    raw_details = raw_text[len(raw_text) - len(details):] if raw_text is not None else None
+    inbound, outbound, separator, first = _route(details, raw_details=raw_details, keep_first=bool(previous_target))
     previous_route = None
     # Отдельный ключ нужен только при смене цели или если первый из
     # нескольких блоков задавал известный выход. Пустые поля уже совместимы.
