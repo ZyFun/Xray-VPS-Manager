@@ -28,34 +28,29 @@ def event_risks(event: dict) -> list[str]:
 
 
 def activity_event(record: AccessEvent | None, clients: dict) -> dict | None:
-    """До VIREI-168 сохраняем прежние поля события для sync и backfill."""
-    if record is None or record.original is None:
+    """Привязать разобранную запись Xray к известному клиенту и его подключению."""
+    if record is None or not record.email:
         return None
-    original = record.original
-    email = original.first_email
+    email = record.email
     name = name_before_created(email)
     client_info = clients.get(email) or clients.get(name)
     if not client_info:
         return None
 
-    source = original.first_token
-    if ":" not in source or source.startswith(("accepted", "rejected", "tcp:", "udp:")):
-        source = ""
-    inbound, outbound = original.first_route
-    network, host, port = parse_target(original.network_target)
+    network, host, port = parse_target(record.target)
     event = {
         "time": clock.xray_access_time_to_iso(record.time),
         "client": client_info.get("client") or name,
         "email": email,
         "connection": client_info.get("connection", ""),
-        "source": source,
-        "status": original.network_status,
+        "source": record.source,
+        "status": record.status,
         "network": network,
-        "target": original.network_target,
+        "target": record.target,
         "host": host,
         "port": port,
-        "inbound": inbound,
-        "outbound": outbound,
+        "inbound": record.inbound,
+        "outbound": record.outbound,
     }
     risks = event_risks(event)
     if risks:

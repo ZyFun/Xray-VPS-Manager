@@ -1,4 +1,4 @@
-"""R7.3. Совместимость журнала активности и трафика до VIREI-168."""
+"""R7.3 и B7.2. Общие поля Xray при разном отборе строк активности и трафика."""
 
 from datetime import date
 import json
@@ -45,32 +45,40 @@ class ActivityAccessLogTests(TestCase):
         self.assertEqual((event["client"], event["connection"]), ("alice", "third"))
         self.assertIsNone(self.event_for("missing", clients))
 
-    def test_same_normalized_source_different_first_token(self):
+    def test_source_with_and_without_from(self):
+        """B7.2 исправляет XR-REV-005. Префикс from больше не скрывает адрес."""
         address = "192.0.2.1:1000"
         tag = geoip.client_warning_tag("DE", "direct")
-        for prefix, expected in (("from ", ""), ("", address)):
+        for prefix in ("from ", ""):
             line = f"{TIME} {prefix}{address} accepted tcp:host.example:25 [in -> {tag}] email: alice"
             self.assertEqual(accesslog.parse_access_line(line).source, address)
             self.assertEqual(activity_event(accesslog.parse_access_line(line, preserve_format=True), CLIENTS), {
                 "time": "2026-10-06T11:01:02Z", "email": "alice", "client": "alice", "connection": "main",
-                "source": expected, "status": "accepted", "network": "tcp", "target": "tcp:host.example:25",
+                "source": address, "status": "accepted", "network": "tcp", "target": "tcp:host.example:25",
                 "host": "host.example", "port": "25", "inbound": "in", "outbound": tag,
                 "risks": ["smtp", "xray-geoip:DE"],
             })
 
-    def test_original_fields_and_traffic_filter(self):
+    def test_activity_fields_and_traffic_filter(self):
+        """B7.2 исправляет теги и источник, сохраняя расширенный формат активности."""
         for text, email, source, status, target, inbound, outbound in (
             (" unknown email: alice", "alice", "", "", "", "", ""),
-            ("  udp:x:53 [solo] email: alice", "alice", "", "", "udp:x:53", "solo", ""),
+            ("  udp:x:53 [solo] email: alice", "alice", "", "", "udp:x:53", "", "solo"),
             ("\taccepted tcp:x:1 email: alice", "", "", "accepted", "tcp:x:1", "", ""),
             (" accepted tcp:x:1\temail: alice", "", "", "accepted", "tcp:x:1", "", ""),
             (" accepted tcp:x:1 email:\talice", "", "", "accepted", "tcp:x:1", "", ""),
+            (" from tcp:[2001:db8::1]:1 rejected  udp:x:2 [in -> blocked] reason email: alice",
+             "alice", "tcp:[2001:db8::1]:1", "rejected", "udp:x:2", "in", "blocked"),
+            ("\tfrom\tudp:[2001:db8::1]:1 accepted\tudp:x:2 [in ==> blocked]\temail:\talice",
+             "", "udp:[2001:db8::1]:1", "accepted", "udp:x:2", "in", "blocked"),
+            (" accepted tcp:x:1 [in >> direct] read tcp [2001:db8::2]:443: timeout email: alice",
+             "alice", "", "accepted", "tcp:x:1", "in", "direct"),
             (" from\tx:1 rejected\tudp:x:2 [a->blocked] email:  alice",
-             "alice", "from\tx:1", "rejected", "udp:x:2", "a", "blocked"),
+             "alice", "x:1", "rejected", "udp:x:2", "a", "blocked"),
             (" tcp:s:1 accepted   udp:x:2 [a  >>   b] email: alice",
-             "alice", "", "accepted", "udp:x:2", "a  >>   b", ""),
+             "alice", "tcp:s:1", "accepted", "udp:x:2", "a", "b"),
             (" accepted tcp:x:1 [a ==> b] [c -> d] email: alice",
-             "alice", "", "accepted", "tcp:x:1", "a ==> b", ""),
+             "alice", "", "accepted", "tcp:x:1", "c", "d"),
             (" accepted tcp:x:1 [a->b->blocked] email: alice",
              "alice", "", "accepted", "tcp:x:1", "a", "blocked"),
         ):
