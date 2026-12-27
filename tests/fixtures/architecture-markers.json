@@ -28,13 +28,6 @@
     "count": 1
   },
   {
-    "module": "commands.activity",
-    "scope": "main",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='LOCK_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='w')], keywords=[])",
-    "count": 1
-  },
-  {
     "module": "commands.backup",
     "scope": "<module>",
     "category": "/usr/local/",
@@ -179,34 +172,6 @@
     "scope": "<module>",
     "category": "subprocess",
     "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_retention_value",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='PIPE', ctx=Load())",
-    "count": 2
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_retention_value",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_risk_limit_values",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='PIPE', ctx=Load())",
-    "count": 2
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_risk_limit_values",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
     "count": 1
   },
   {

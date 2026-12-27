@@ -12,9 +12,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from xray_vps_manager.activity import repository
+from xray_vps_manager.activity import client_reports, reports, repository, settings
 from xray_vps_manager.core import clock
+from xray_vps_manager.core.errors import ValidationError
+from xray_vps_manager.core.locks import activity_lock
 from xray_vps_manager.core.paths import paths
+
+
+@activity_lock(purpose="export")
+def export_client(name, start, end, *, progress=None) -> Path:
+    events = list(client_reports.iter_events(name, start, end))
+    archive = create_client_export(name, start, end, events, reports.aggregate_events(events))
+    if progress:
+        progress(f"Export created: {archive}")
+        progress(f"Events: {len(events)}")
+        progress(f"Size: {reports.format_size(archive.stat().st_size)}")
+    return archive
 
 
 def create_client_export(name: str, start, end, events: list[dict], aggregate: dict) -> Path:
@@ -79,6 +92,31 @@ def resolve_export_archive(value: str) -> Path:
     return archive
 
 
+def _checked_archive(value):
+    try:
+        return resolve_export_archive(value)
+    except FileNotFoundError:
+        raise ValidationError(f"Activity export archive not found: {value}") from None
+    except PermissionError as exc:
+        raise ValidationError(f"Refusing to use an archive outside {paths().export_dir}: {exc}") from exc
+    except ValueError:
+        raise ValidationError("Refusing to use a file that does not look like a .tar.gz activity export.") from None
+
+
+@activity_lock(purpose="download-command")
+def download_source(value, ssh_target):
+    archive = _checked_archive(value)
+    if not ssh_target:
+        server_addr = (settings.server_env_values().get("SERVER_ADDR") or os.environ.get("SERVER_ADDR", "")).strip()
+        ssh_target = default_ssh_target(server_addr)
+    return archive, ssh_target
+
+
+@activity_lock(purpose="export-list", allow_missing_holder_on_enospc=True)
+def list_exports():
+    return export_archive_rows(reports.format_size)
+
+
 def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
     export_dir = paths().export_dir
     rows = []
@@ -118,8 +156,9 @@ def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
     return rows
 
 
+@activity_lock(purpose="export-delete", allow_missing_holder_on_enospc=True)
 def delete_export(value: str) -> tuple[Path, int]:
-    archive = resolve_export_archive(value)
+    archive = _checked_archive(value)
     size = archive.stat().st_size
     archive.unlink()
     return archive, size
@@ -138,6 +177,13 @@ def export_archives() -> list[Path]:
         except OSError:
             continue
     return archives
+
+
+@activity_lock(purpose="export-delete-all", allow_missing_holder_on_enospc=True)
+def remove_exports():
+    if not paths().export_dir.exists() or not export_archives():
+        return None
+    return delete_all_exports()
 
 
 def delete_all_exports() -> tuple[int, int, list[str]]:

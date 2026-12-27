@@ -6,10 +6,11 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
+from xray_vps_manager.activity import controls
 from xray_vps_manager.activity.rotation import raw_log_on_calendar, rotation_calendar
 from xray_vps_manager.core import process, systemd
-from xray_vps_manager.core.errors import ExternalCommandError, StateError
-from xray_vps_manager.core.locks import manager_lock
+from xray_vps_manager.core.errors import ExternalCommandError, StateError, ValidationError
+from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.settings import read_env
 from xray_vps_manager.system import units
@@ -39,6 +40,19 @@ def raw_log_service_unit() -> str:
 
 def raw_log_timer_unit(env: dict[str, str] | None = None) -> str:
     return units.unit_text("xray-raw-log-rotate.timer", on_calendar=raw_log_on_calendar(env))
+
+
+@activity_lock(purpose="raw-log-timer-sync")
+def configure_raw_log_timer(*, value=None, run_systemctl=True, progress=None, on_warning=None):
+    """Настройка времени и запись обоих units используют одно состояние server.env."""
+    if value is not None:
+        try:
+            parsed = controls.set_raw_log_rotate_time(value)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if progress:
+            progress(f"Raw Xray log rotate time set to {parsed}.")
+    return sync_raw_log_timer(run_systemctl=run_systemctl, on_warning=on_warning)
 
 
 def sync_raw_log_timer(*, run_systemctl: bool = True, service_path: Path | None = None,

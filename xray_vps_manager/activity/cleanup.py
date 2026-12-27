@@ -12,6 +12,8 @@ from xray_vps_manager.activity import controls
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.core import clock
+from xray_vps_manager.core.errors import ValidationError
+from xray_vps_manager.core.locks import activity_lock
 from xray_vps_manager.core.paths import MANAGER_DB_PATH
 from xray_vps_manager.core.systemd import (
     WRITER_STOP_UNITS,
@@ -137,6 +139,7 @@ def _apply_retention(days: int, *, db_path: str | Path = MANAGER_DB_PATH) -> tup
     return days, removed
 
 
+@activity_lock(purpose="cleanup")
 def cleanup_activity_data(
     *,
     retention_days: int | None = None,
@@ -146,7 +149,10 @@ def cleanup_activity_data(
     runner: Runner | None = None,
     log: Logger | None = None,
 ) -> CleanupResult:
-    days = retention_days or settings.retention_days()
+    try:
+        days = retention_days or settings.retention_days()
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     before = database_stats(db_path, retention_days=days)
     # До остановки units, бэкапа и retention: при нехватке места база не меняется.
     database.ensure_free_space(
