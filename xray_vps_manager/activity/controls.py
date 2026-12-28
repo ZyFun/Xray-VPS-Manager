@@ -51,7 +51,7 @@ def change_retention(days: int, *, progress) -> tuple[int, int]:
 
 
 def set_retention_days(value: str) -> tuple[int, int]:
-    """Вызывается под блокировкой change_retention или cleanup_activity_data."""
+    """Сохраняет постоянный срок под блокировкой change_retention."""
     days = settings.parse_retention_days(value)
     env = settings.with_activity_defaults(settings.server_env_values())
     env["ACTIVITY_RETENTION_DAYS"] = str(days)

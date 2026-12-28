@@ -62,7 +62,34 @@ class ActivityMenuT7Tests(unittest.TestCase):
             "xray-activity retention", "xray-activity cleanup 14 --yes",
         ], {EXPORT: ARCHIVE + "\n", "xray-activity retention": "Activity retention: 365 days\n"})
         self.assertIn("Импортировать найденные события", output)
+        self.assertIn("Постоянный срок хранения не изменится", output)
         self.assertIn("Запустить очистку и сжатие SQLite сейчас?", output)
+
+    def test_cleanup_uses_current_days_on_enter_and_respects_cancellation(self):
+        output = self.menu("Подробная активность", ["2", "8", "7", "n", "8", "", "y"], [
+            "xray-activity retention", "xray-activity retention", "xray-activity cleanup 30 --yes",
+        ], {"xray-activity retention": "Activity retention: 30 days\n"})
+        self.assertIn("Действие отменено.", output)
+        self.assertIn("Сколько дней оставить при этой очистке [30]", output)
+
+    def test_cleanup_stops_before_input_if_retention_cannot_be_read(self):
+        command = ("xray-activity", "retention")
+        self.processes.script({VERSION: self.processes.ok("Xray 26.1.1\n")})
+        for reply in (
+            self.processes.result(1, "", "read failed\n"),
+            self.processes.result(1, "Activity retention: 30 days\n", "read failed\n"),
+            self.processes.ok("Unexpected value: 14 days\n"),
+            self.processes.result(0, "", "Activity retention: 365 days\n"),
+        ):
+            with self.subTest(reply=reply):
+                self.processes.script({command: reply})
+                start = len(self.processes.calls)
+                result = self.box.run_menu(["4", "2", "8", "0", "0", "0"])
+                self.assertEqual(result.exit_code, 0)
+                self.assertIn("Не удалось прочитать срок хранения", result.stderr)
+                self.assertNotIn("Сколько дней оставить", result.stdout)
+                self.assertNotIn("Запустить очистку", result.stdout)
+                self.assertEqual([c for c in self.processes.calls[start:] if c != VERSION], [command])
 
     def test_alerts_and_exceptions(self):
         output = self.menu("Предупреждения активности", [

@@ -278,8 +278,8 @@ class ActivityT7Tests(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(self.box.db_rows(*COUNTERS), before)
 
-    def test_cleanup_persists_days_and_backs_up_before_pruning(self):
-        """Текущее поведение, баг XR-REV-061. Разовая очистка меняет постоянный срок."""
+    def test_cleanup_keeps_retention_and_backs_up_before_pruning(self):
+        """B7.8 исправляет XR-REV-061. Срок 14 дней действует только для очистки, постоянный остаётся 365."""
         old = LINES[0].replace(b"2026/10/06", b"2026/06/06")
         self.sync(old + ACCESS)
         self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "365")
@@ -302,13 +302,18 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertIn("Quick check before VACUUM | ok", out)
         self.assertIn("Pruned old activity events | 1 ", out)
         self.assertNotIn("server.env", out)
-        self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "14")
+        self.assertIn("Retention setting unchanged (365 days)", out)
+        self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "365")
         backup, = self.paths.db_backup_dir.glob("manager-pre-cleanup-*.db")
         with closing(sqlite3.connect(backup)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity_events").fetchone(), (6,))
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
         self.assertEqual(self.sql("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(self.sql("PRAGMA foreign_key_check"), [])
+        self.assertEqual(self.cli("retention"), "Activity retention: 365 days\n")
+        self.assertIn("Detailed retention | 365 days", " ".join(self.cli("status").split()))
+        self.assertIn("0 parsed, 0 detailed, 0 counter updates", self.cli("sync"))
+        self.check_offset(len(old + ACCESS))
         self.assertEqual(self.box.db_rows(*COUNTERS), counters)
 
     def test_status_limits_alerts_errors_and_counter_reports(self):

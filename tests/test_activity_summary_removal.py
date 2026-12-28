@@ -2,7 +2,7 @@
 
 Характеризация: вывод отчётов активности и `xray-activity status` на фикстуре access.log после
 прогона sync с подробным журналом — ожидания не меняются после правки. Регрессия: прогон sync,
-`save_activity_db` (его вызывают `controls`, `cleanup`, `sync`) не пишут строку `activity.summary`
+`cleanup` и `save_activity_db` не пишут строку `activity.summary`
 и удаляют накопленную, повторный прогон её не создаёт.
 """
 
@@ -163,7 +163,7 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         self.assertIsNone(self.summary_row())
 
     def test_save_activity_db_does_not_write_summary_and_removes_old_one(self) -> None:
-        """`controls` (срок хранения, вкл/выкл журнала) и `cleanup` сохраняют состояние тем же вызовом."""
+        """`controls` сохраняет состояние при изменении срока хранения и включении журнала."""
         self.seed_summary()
         db = {"version": 1, "enabled": True, "retentionDays": 90, "clients": OLD_SUMMARY, "accessLog": {"offset": 5}}
 
@@ -179,7 +179,7 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         with ExitStack() as stack:
             self.sync_patches(stack)
             writes = self.recorded_summary_writes(
-                lambda: activity_cleanup._apply_retention(30, db_path=self.db_path)
+                lambda: activity_cleanup._apply_retention(30, configured_days=365, db_path=self.db_path)
             )
 
         self.assertEqual(writes, [])

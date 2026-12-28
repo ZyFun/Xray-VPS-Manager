@@ -84,7 +84,7 @@ class ActivityMenuTimeoutTests(unittest.TestCase):
         for action in ("7", "8"):
             with self.subTest(action=action):
                 self.check_timeout(["2", action], ["retention"], "ACTIVITY_RETENTION_DAYS [",
-                                   "Сколько дней хранить detailed activity", "Запустить очистку")
+                                   "Сколько дней оставить при этой очистке", "Запустить очистку")
 
     def test_timeout_setting_clients_stops_before_switching_mode(self):
         self.check_timeout(["2", "3", "1", "n"], ["detail-clients", "set", "alice"])
