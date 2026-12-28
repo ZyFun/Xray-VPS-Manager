@@ -8,7 +8,6 @@ from pathlib import Path
 import time
 from typing import Callable
 
-from xray_vps_manager.activity import controls
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.core import clock
@@ -26,6 +25,7 @@ from xray_vps_manager.core.systemd import (
     stop_writer_units,
 )
 from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity as sqlite_activity
 
 # Pre-cleanup бэкап (1×) и VACUUM в WAL: временная копия и копия в `-wal` (2×).
 CLEANUP_FREE_SPACE_FACTOR = 3
@@ -50,6 +50,7 @@ class CleanupStats:
 @dataclass(frozen=True)
 class CleanupResult:
     retention_days: int
+    configured_retention_days: int
     removed_events: int
     backup_path: Path | None
     quick_check: str
@@ -121,22 +122,24 @@ def vacuum_database(db_path: str | Path = MANAGER_DB_PATH) -> float:
     return time.monotonic() - start
 
 
-def _apply_retention(days: int, *, db_path: str | Path = MANAGER_DB_PATH) -> tuple[int, int]:
-    path = Path(db_path)
-    if path == MANAGER_DB_PATH:
-        return controls.set_retention_days(str(days))
-    db = repository.load_activity_db(days, settings.activity_enabled(), db_path=path)
-    db["retentionDays"] = days
-    removed = repository.prune_activity(
-        db,
-        days,
-        clock.today_utc_date(),
-        clock.utc_now_seconds(),
-        force=True,
-        db_path=path,
-    )
-    repository.save_activity_db(db, db_path=path)
-    return days, removed
+def _apply_retention(days: int, *, configured_days: int, db_path: str | Path) -> int:
+    """Разовый срок определяет только границу удаления. В метаданных остаётся настройка."""
+    with database.report_errors(), database.write_session(db_path) as connection:
+        metadata = sqlite_activity.get_source_metadata(connection)
+        metadata["retentionDays"] = configured_days
+        if "enabled" not in metadata:
+            metadata["enabled"] = settings.activity_enabled()
+        # Более длинный срок не заменяет плановую очистку. Оставляем её lastPrune прежним.
+        removed = repository.prune_activity(
+            metadata.copy() if days > configured_days else metadata,
+            retention_days=days,
+            today=clock.today_utc_date(),
+            now=clock.utc_now_seconds(),
+            force=True,
+            connection=connection,
+        )
+        repository.save_source_metadata(connection, metadata)
+        return removed
 
 
 @activity_lock(purpose="cleanup")
@@ -150,7 +153,8 @@ def cleanup_activity_data(
     log: Logger | None = None,
 ) -> CleanupResult:
     try:
-        days = retention_days or settings.retention_days()
+        configured_days = settings.retention_days()
+        days = settings.parse_retention_days(str(configured_days if retention_days is None else retention_days))
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     before = database_stats(db_path, retention_days=days)
@@ -168,8 +172,8 @@ def cleanup_activity_data(
         log("Creating SQLite backup before cleanup...")
         backup_path = database.backup_database(db_path, backup_dir=backup_dir, label="pre-cleanup")
 
-        log(f"Applying detailed activity retention: {days} days...")
-        actual_days, removed = _apply_retention(days, db_path=db_path)
+        log(f"Applying one-time detailed activity retention: {days} days...")
+        removed = _apply_retention(days, configured_days=configured_days, db_path=db_path)
 
         log("Running SQLite quick_check before VACUUM...")
         check = quick_check(db_path)
@@ -178,9 +182,10 @@ def cleanup_activity_data(
 
         log("Compacting manager.db with VACUUM and truncating manager.db-wal...")
         vacuum_seconds = vacuum_database(db_path)
-        after = database_stats(db_path, retention_days=actual_days)
+        after = database_stats(db_path, retention_days=days)
         return CleanupResult(
-            retention_days=actual_days,
+            retention_days=days,
+            configured_retention_days=configured_days,
             removed_events=removed,
             backup_path=backup_path,
             quick_check=check,

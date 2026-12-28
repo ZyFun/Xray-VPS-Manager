@@ -39,8 +39,10 @@ class ActivitySettingsLockingTests(unittest.TestCase):
                 self.assertNotIn('Traceback', result.stderr)
 
     def test_cleanup_retention_path_does_not_acquire_manager_lock(self):
+        """После XR-REV-061 cleanup не пишет настройки и не ждёт занятого manager.lock."""
         with Sandbox() as box, occupied_manager_lock(box):
-            days, removed = cleanup._apply_retention(30)
-            self.assertEqual(days, 30)
-            self.assertEqual(removed, 0)
-            self.assertEqual(box.env()['ACTIVITY_RETENTION_DAYS'], '30')
+            before = box.paths.server_env.read_bytes()
+            result = cleanup.cleanup_activity_data(retention_days=30, run_systemctl=False)
+            self.assertEqual(result.retention_days, 30)
+            self.assertEqual(result.removed_events, 0)
+            self.assertEqual(box.paths.server_env.read_bytes(), before)

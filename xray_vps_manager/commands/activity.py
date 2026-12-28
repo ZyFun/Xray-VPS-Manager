@@ -139,7 +139,7 @@ def cleanup_activity_data(value=None, confirmed=False):
     print_table(
         ["ITEM", "VALUE"],
         [
-            ["Retention", f"{result.retention_days} days"],
+            ["One-time retention", f"{result.retention_days} days"],
             ["Pruned old activity events", result.removed_events],
             ["Backup", str(result.backup_path or "-")],
             ["Quick check before VACUUM", result.quick_check],
@@ -155,6 +155,7 @@ def cleanup_activity_data(value=None, confirmed=False):
             ["Restarted units", ", ".join(result.restarted_units) or "-"],
         ],
     )
+    print(f"Retention setting unchanged ({result.configured_retention_days} days)")
 
 
 def set_alert_retention_days(value):
@@ -983,6 +984,8 @@ def usage():
   xray-activity retention-overview
   xray-activity retention [DAYS]
   xray-activity cleanup [DAYS] --yes
+      Prune detailed events once and compact SQLite. Omit DAYS to use the current setting.
+      Only retention DAYS changes the saved retention period.
   xray-activity alert-retention [DAYS]
   xray-activity error-retention [DAYS]
   xray-activity raw-log-retention access|error [DAYS]

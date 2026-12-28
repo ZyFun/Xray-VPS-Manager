@@ -316,20 +316,25 @@ def activity_geoip_risk_details(call: CommandRunner) -> None:
     call(["xray-activity", "geoip-risks", ask_activity_days(7)])
 
 
-def _read_activity_setting(command: str) -> str | None:
+def _read_activity_setting(command: str) -> subprocess.CompletedProcess[str] | None:
     result = process.run(["xray-activity", command], timeout=None)
     if _activity_lock_timed_out(result):
         sys.stderr.write(result.stderr)
         return None
-    return result.stdout + result.stderr
+    return result
 
 
 def activity_retention_value() -> str | None:
-    output = _read_activity_setting("retention")
-    if output is None:
+    result = _read_activity_setting("retention")
+    if result is None:
         return None
-    match = re.search(r"(\d+)\s+days", output)
-    return match.group(1) if match else "365"
+    match = re.fullmatch(r"Activity retention: ([1-9][0-9]*) days", result.stdout.strip())
+    if result.returncode or not match:
+        print("Не удалось прочитать срок хранения подробных событий.", file=sys.stderr)
+        if result.returncode and result.stderr:
+            sys.stderr.write(result.stderr)
+        return None
+    return match.group(1)
 
 
 def update_activity_retention(call: CommandRunner) -> None:
@@ -350,10 +355,11 @@ def cleanup_activity_data(call: CommandRunner, confirm: Callable[[str], bool]) -
     current = activity_retention_value()
     if current is None:
         return
-    print("Очистка detailed activity: применяет retention, удаляет старые события и сжимает manager.db через VACUUM.")
-    print("Перед очисткой будет создан SQLite backup, writer-сервисы и timer-ы менеджера будут временно остановлены и запущены обратно.")
+    print("Разовая очистка удалит старые подробные события и сожмёт manager.db через VACUUM.")
+    print("Постоянный срок хранения не изменится. Допустимый диапазон от 1 до 3650 дней.")
+    print("Перед удалением менеджер приостановит запись и создаст резервную копию SQLite.")
     print("Xray Core не перезапускается, VPN-соединения не должны прерываться.")
-    value = input(f"Сколько дней хранить detailed activity [{current}] (Enter - текущий срок): ").strip() or current
+    value = input(f"Сколько дней оставить при этой очистке [{current}] (Enter - текущий срок): ").strip() or current
     if not re.fullmatch(r"[0-9]+", value):
         print("Срок хранения должен быть числом.")
         return
@@ -364,9 +370,10 @@ def cleanup_activity_data(call: CommandRunner, confirm: Callable[[str], bool]) -
 
 
 def activity_risk_limit_values() -> dict[str, str] | None:
-    output = _read_activity_setting("risk-limits")
-    if output is None:
+    result = _read_activity_setting("risk-limits")
+    if result is None:
         return None
+    output = result.stdout + result.stderr
     defaults = {
         "burst_events": "1000",
         "burst_window": "15",
