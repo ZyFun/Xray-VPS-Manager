@@ -4,10 +4,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.support.sandbox import Sandbox
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import settings as activity_settings
 from xray_vps_manager.core.errors import StateError
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import clients as sqlite_clients
@@ -364,8 +366,12 @@ class ActivityRepositoryWriteTests(unittest.TestCase):
                 connection.close()
 
     def test_prune_activity_removes_old_sqlite_events(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            db_path = Path(tmp_dir) / "manager.db"
+        with Sandbox(now="2026-06-12T08:00:00Z") as box:
+            self.assertEqual(paths().server_env, box.paths.server_env)
+            self.assertTrue(paths().server_env.is_relative_to(box.root))
+            box.paths.server_env.write_text("MANAGER_TIMEZONE=UTC\nACTIVITY_COUNTER_RETENTION_DAYS=90\n")
+            # Проверяем и явный db_path, отличный от основной базы песочницы.
+            db_path = box.root / "prune.db"
             self.make_sqlite_db(db_path)
             connection = database.open_database(db_path)
             try:

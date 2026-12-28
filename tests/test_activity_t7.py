@@ -259,20 +259,20 @@ class ActivityT7Tests(unittest.TestCase):
         for table in (*COUNTERS, "activity_alert_events", "file_offsets"):
             self.assertEqual(self.sql(f"SELECT * FROM {table}"), [])
 
-    def test_retention_keeps_old_counters_and_uniques(self):
-        """Текущее поведение, баг XR-REV-007. Счётчики старше 90 дней остаются после очистки."""
+    def test_retention_prunes_old_counters_and_uniques(self):
+        """B7.3 исправляет XR-REV-007. Sync удаляет из обеих таблиц записи старше 90 дней.
+        Изменение срока подробных событий не сокращает срок счётчиков.
+        """
         old = LINES[0].replace(b"2026/10/06", b"2026/06/06")
-        self.sync(old + ACCESS)
-        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(6,)])
-        self.assertEqual(self.sql(
-            "SELECT bucket_type, total_events FROM activity_client_counters WHERE bucket_start < '2026-07-01' "
-            "ORDER BY bucket_type"
-        ), [("day", 1), ("hour", 1)])
-        self.assertEqual(self.sql(
-            "SELECT count(*) FROM activity_client_counter_uniques WHERE bucket_start < '2026-07-01'"
-        ), [(4,)])
+        boundary = LINES[0].replace(b"2026/10/06", b"2026/07/08")
+        self.sync(old + boundary + ACCESS)
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(7,)])
+        for table in COUNTERS:
+            self.assertEqual(self.sql(
+                f"SELECT DISTINCT bucket_type, substr(bucket_start, 1, 10) FROM {table} ORDER BY 1, 2"
+            ), [(kind, day) for kind in ("day", "hour") for day in ("2026-07-08", DAY)])
         before = self.box.db_rows(*COUNTERS)
-        self.assertIn("Pruned old activity events: 1", self.cli("retention", "14"))
+        self.assertIn("Pruned old activity events: 2", self.cli("retention", "14"))
         self.assertEqual(self.cli("retention"), "Activity retention: 14 days\n")
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
         self.cli("sync")
@@ -317,6 +317,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.db_rows(*COUNTERS), counters)
 
     def test_status_limits_alerts_errors_and_counter_reports(self):
+        """B7.3 добавляет срок счётчиков в status и retention-overview (XR-REV-007)."""
         # Две строки по разные стороны полуночи UTC и повтор предупреждения (ID 4).
         self.paths.error_log.write_bytes(
             b"2026/09/30 02:59:59 [Warning] app/proxyman: old warning\n"
@@ -333,6 +334,7 @@ class ActivityT7Tests(unittest.TestCase):
         status = self.cli("status")
         for label, value in (
             ("Detailed mode", "all"), ("Detailed retention", "365 days"), ("Alert-log", "enabled"),
+            ("Counter retention", "90 days"),
             ("Suspicious burst", "3 events / 5 min"), ("Last sync", "2026-10-06T12:00:00Z"),
         ):
             self.assertIn(f"{label} | {value} ", " ".join(status.split()))

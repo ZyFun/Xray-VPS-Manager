@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+import threading
 
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
-from xray_vps_manager.core import clock
-from xray_vps_manager.core.errors import ValidationError
-from xray_vps_manager.core.locks import activity_lock
+from xray_vps_manager.core import clock, process, settings as core_settings
+from xray_vps_manager.core.compensation import compensate
+from xray_vps_manager.core.errors import ConflictError, ValidationError
+from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity as sqlite_activity
 
 
 def load_activity_db() -> dict:
@@ -34,14 +39,36 @@ def set_enabled(value: bool) -> None:
     settings.write_server_env(env)
 
 
-def prune_activity(db: dict, force: bool = False) -> int:
-    return repository.prune_activity(
-        db,
-        settings.retention_days(),
-        clock.today_utc_date(),
-        clock.utc_now_seconds(),
-        force=force,
-    )
+@contextmanager
+def _retention_change(key: str, days: int):
+    """Блокировки уже взяты сценарием. Сбой замены файла откатывает DELETE."""
+    def restore():
+        if core_settings.env_bytes() != original:
+            core_settings.replace_env_if_unchanged(original, expected=updated)
+
+    with database.report_errors(message="Activity retention update failed"), ExitStack() as commit:
+        original = core_settings.env_bytes()
+        env = settings.with_activity_defaults(settings.server_env_values())
+        env[key] = str(days)
+        updated = core_settings.env_text(env).encode()
+        replacing = False
+        try:
+            with database.write_session() as connection:
+                yield connection, env
+                if threading.current_thread() is threading.main_thread():
+                    commit.enter_context(process.cancellation_signals())
+                replacing = True
+                core_settings.replace_env_if_unchanged(updated, expected=original)
+                # После успешного COMMIT отмена уже не должна возвращать старый файл.
+                # Доставляем сигнал за пределами обработчика компенсации.
+                commit.enter_context(process.defer_cancellation())
+        except ConflictError:
+            # Файл уже изменён другим писателем. Наша замена не начиналась.
+            raise
+        except BaseException as exc:
+            if replacing:  # Возможен поздний отказ после rename или при COMMIT SQLite.
+                compensate(exc, [("server.env", restore)])
+            raise
 
 
 @activity_lock(purpose="retention")
@@ -53,13 +80,29 @@ def change_retention(days: int, *, progress) -> tuple[int, int]:
 def set_retention_days(value: str) -> tuple[int, int]:
     """Сохраняет постоянный срок под блокировкой change_retention."""
     days = settings.parse_retention_days(value)
-    env = settings.with_activity_defaults(settings.server_env_values())
-    env["ACTIVITY_RETENTION_DAYS"] = str(days)
-    settings.write_server_env(env)
-    db = load_activity_db()
-    db["retentionDays"] = days
-    removed = prune_activity(db, force=True)
-    repository.save_activity_db(db)
+    with _retention_change("ACTIVITY_RETENTION_DAYS", days) as (connection, env):
+        metadata = sqlite_activity.get_source_metadata(connection)
+        metadata.update(retentionDays=days, enabled=settings.activity_enabled(env))
+        removed = repository.prune_activity(
+            metadata, days, clock.today_utc_date(), clock.utc_now_seconds(), force=True, connection=connection,
+        )
+        repository.save_source_metadata(connection, metadata)
+    return days, removed
+
+
+def set_counter_retention_days(value: str) -> tuple[int, int]:
+    try:
+        days = settings.parse_retention_days(value)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    with (
+        manager_lock(purpose="counter-retention"),
+        activity_lock(purpose="counter-retention"),
+        _retention_change("ACTIVITY_COUNTER_RETENTION_DAYS", days) as (connection, env),
+    ):
+        removed = repository.prune_client_counters(
+            connection, clock.utc_now_seconds(), days, clock.manager_timezone(env).tz,
+        )
     return days, removed
 
 

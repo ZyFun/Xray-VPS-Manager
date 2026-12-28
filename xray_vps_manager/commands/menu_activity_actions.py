@@ -7,7 +7,9 @@ import subprocess
 import sys
 from collections.abc import Callable
 
-from xray_vps_manager.commands.presenters import menu_error_boundary
+from xray_vps_manager.activity import controls, service
+from xray_vps_manager.commands.menu_io import ask
+from xray_vps_manager.commands.presenters import menu_error_boundary, print_counter_retention
 from xray_vps_manager.core import process
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.core.locks import LOCK_TIMEOUT_MESSAGE
@@ -236,6 +238,18 @@ def update_activity_alert_retention(call: CommandRunner) -> None:
     call(["xray-activity", "alert-retention", value])
 
 
+def update_activity_counter_retention() -> None:
+    with menu_error_boundary():
+        current = service.counter_retention_days()
+        print("Срок хранения часовых и дневных счётчиков от 1 до 3650 дней.")
+        print("Старые счётчики и уникальные значения будут удалены сразу. Подробные события и оповещения сохранятся.")
+        value = ask(f"ACTIVITY_COUNTER_RETENTION_DAYS [{current}] (Enter - оставить без изменений): ")
+        if not value:
+            print("Изменение отменено.")
+            return
+        print_counter_retention(*controls.set_counter_retention_days(value))
+
+
 def update_xray_error_retention(call: CommandRunner) -> None:
     print("XRAY_ERROR_EVENT_RETENTION_DAYS: сколько дней хранить нормализованные ошибки Xray/manager.")
     print("По умолчанию 180 дней.")
@@ -344,6 +358,7 @@ def update_activity_retention(call: CommandRunner) -> None:
     print("ACTIVITY_RETENTION_DAYS: сколько дней хранить детальные события журнала активности.")
     print("По умолчанию 365 дней. Допустимый диапазон: 1-3650 дней.")
     print("Старые события старше нового срока будут удалены сразу после изменения.")
+    print("Счётчики очищаются по собственному сроку хранения.")
     value = input(f"ACTIVITY_RETENTION_DAYS [{current}] (Enter - оставить без изменений): ").strip()
     if not value:
         print("Изменение отменено.")
@@ -356,6 +371,7 @@ def cleanup_activity_data(call: CommandRunner, confirm: Callable[[str], bool]) -
     if current is None:
         return
     print("Разовая очистка удалит старые подробные события и сожмёт manager.db через VACUUM.")
+    print("Введённый срок относится только к подробным событиям. Счётчики очищаются по собственному сроку.")
     print("Постоянный срок хранения не изменится. Допустимый диапазон от 1 до 3650 дней.")
     print("Перед удалением менеджер приостановит запись и создаст резервную копию SQLite.")
     print("Xray Core не перезапускается, VPN-соединения не должны прерываться.")

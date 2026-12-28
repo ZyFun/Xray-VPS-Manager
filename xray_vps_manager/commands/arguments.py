@@ -90,7 +90,7 @@ CLIENT = table([
 ])
 ACTIVITY = table([
     ('status enable disable sync geoip-status retention-overview raw-logs bypass-status block-sync', Form()),
-    ('detail-mode alert-detection counters-today counters-week counters-growth errors-summary suspicious geoip-risks bypass-events retention alert-retention error-retention raw-log-rotate-time geo-list', Form(0, 1)),
+    ('detail-mode alert-detection counters-today counters-week counters-growth errors-summary suspicious geoip-risks bypass-events retention alert-retention counter-retention error-retention raw-log-rotate-time geo-list', Form(0, 1)),
     ('alerts errors', Form(0, 2)),
     ('counters errors-days', Form(0, 3)),
     ('error-detail exception-delete block-delete export-delete delete-export', Form(1, 1)),

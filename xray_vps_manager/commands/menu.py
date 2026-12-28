@@ -455,6 +455,7 @@ def activity_counters_menu_actions():
         ("3", "Почасовая статистика клиента"),
         ("4", "Дневная статистика клиента"),
         ("5", "Клиенты с ростом total/unique hosts/unique ports"),
+        ("6", "Срок хранения счётчиков"),
         ("0", "Назад"),
     ]
 
@@ -1050,6 +1051,7 @@ def activity_counters_menu_handlers():
             "Клиенты с ростом total/unique hosts/unique ports",
             lambda: menu_activity_actions.show_activity_counter_growth(call),
         ),
+        "6": ("Срок хранения счётчиков", menu_activity_actions.update_activity_counter_retention),
     }
 
 

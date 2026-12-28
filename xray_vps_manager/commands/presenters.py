@@ -10,6 +10,11 @@ from xray_vps_manager.runner import fail
 from xray_vps_manager.xray import bypass as bypass_config
 
 
+def print_counter_retention(days: int, removed: int) -> None:
+    print(f"Activity counter retention set to {days} days.")
+    print(f"Pruned old activity counters: {removed}")
+
+
 def apply_error_text(error: ApplyConfigError) -> str:
     text = f"New config failed: {error.detail or error.message}."
     if error.restored:
