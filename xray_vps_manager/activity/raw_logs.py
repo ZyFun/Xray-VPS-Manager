@@ -6,35 +6,92 @@ import gzip
 import os
 import re
 import shutil
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import partial
+from io import BytesIO
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.access_log_files import prepare_traffic_archive_removal, retain_traffic_archive
+from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.locks import traffic_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.xray.accesslog import RAW_LOG_TIME_RE
 
+ACCESS_LOG_CHUNK_SIZE = 64 * 1024
 ERROR_LOG_OFFSET_NAME = "xray-error-log"
 XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
 )
 
 
-def read_access_tail(path: Path, state: dict) -> tuple[int, int, bytes]:
-    """Вернуть inode, начальное смещение и завершённые строки того же открытого файла."""
-    with path.open("rb") as handle:
-        stat = os.fstat(handle.fileno())
-        offset = int(state.get("offset") or 0)
-        if state.get("inode") != stat.st_ino or not 0 <= offset <= stat.st_size:
-            offset = 0
-        handle.seek(offset)
-        data = handle.read()
-    return stat.st_ino, offset, data[:data.rfind(b"\n") + 1]
+class AccessLogReadError(StateError):
+    """Ошибка открытия, чтения или закрытия журнала."""
+
+
+class AccessLogTruncated(AccessLogReadError):
+    """Размер открытого журнала при преждевременном конце файла."""
+
+    def __init__(self, size: int):
+        super().__init__("access log truncated during read")
+        self.size = size
+
+
+def _complete_lines(handle: BinaryIO, remaining: int) -> Iterator[bytes]:
+    """До границы прогона сохраняем между порциями только незавершённую строку."""
+    pending = bytearray()
+    while remaining:
+        try:
+            chunk = handle.read(min(ACCESS_LOG_CHUNK_SIZE, remaining))
+            if not chunk:
+                raise AccessLogTruncated(os.fstat(handle.fileno()).st_size)
+        except OSError as exc:
+            raise AccessLogReadError(str(exc)) from exc
+        remaining -= len(chunk)
+        for part in BytesIO(chunk):
+            if not part.endswith(b"\n"):
+                pending.extend(part)
+            elif pending:
+                pending.extend(part)
+                yield bytes(pending)
+                pending.clear()
+            else:
+                yield part
+
+
+def _close_access_log(handle: BinaryIO, exc_type, _exc, _traceback) -> None:
+    """Обработчик ExitStack сохраняет исходную ошибку чтения или записи батча."""
+    try:
+        handle.close()
+    except OSError as error:
+        if exc_type is None:
+            raise AccessLogReadError(str(error)) from error
+
+
+@contextmanager
+def read_access_tail(path: Path, state: dict) -> Iterator[tuple[int, int, Iterator[bytes]] | None]:
+    """Читать один открытый inode до исходного размера. Дописанное останется следующему запуску."""
+    with ExitStack() as stack:
+        try:
+            # Не читать наперёд за пределами порции, в том числе перед усечением файла.
+            handle = path.open("rb", buffering=0)
+            stack.push(partial(_close_access_log, handle))
+            stat = os.fstat(handle.fileno())
+            offset = int(state.get("offset") or 0)
+            if state.get("inode") != stat.st_ino or not 0 <= offset <= stat.st_size:
+                offset = 0
+            handle.seek(offset)
+        except FileNotFoundError:
+            yield None
+            return
+        except OSError as exc:
+            raise AccessLogReadError(str(exc)) from exc
+        yield stat.st_ino, offset, _complete_lines(handle, stat.st_size - offset)
 
 
 def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[str]:
