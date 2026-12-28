@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 from itertools import batched
 from typing import Callable
 
@@ -176,14 +175,31 @@ def _write_events(connection, events, options, counts):
         counts.processed += 1
 
 
+def _reset_access_position(connection, inode):
+    with database.write_transaction(connection):
+        sqlite_activity.upsert_access_log_state(connection, _progress(inode, 0))
+
+
+def _next_batch(batches, connection, inode, offset):
+    try:
+        return next(batches, ())
+    except raw_logs.AccessLogTruncated as exc:
+        # Сбрасываем только утраченную позицию, пока файл не успел вырасти к следующему запуску.
+        if exc.size < offset:
+            _reset_access_position(connection, inode)
+        raise
+
+
 def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts) -> bool:
-    inode, offset, data = tail
+    inode, offset, stream = tail
     same_file = state.get("inode") == inode
-    # После усечения файл может снова вырасти за прежний offset до повтора сбойного батча.
-    if (same_file and state.get("offset") != offset) or (not same_file and not data):
-        with database.write_transaction(connection):
-            sqlite_activity.upsert_access_log_state(connection, _progress(inode, offset))
-    if not data:
+    if same_file and state.get("offset") != offset:
+        _reset_access_position(connection, inode)
+    batches = batched(stream, BATCH_SIZE)
+    lines = _next_batch(batches, connection, inode, offset)
+    if not lines:
+        if not same_file:
+            _reset_access_position(connection, inode)
         return True
 
     routes = activity_bypass.load_enabled_routes(connection)
@@ -197,7 +213,9 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
         "risk_limits": settings.risk_limits(),
         "display_tz": clock.manager_timezone().tz,
     }
-    for number, lines in enumerate(batched(BytesIO(data), BATCH_SIZE), start=1):
+    number = 0
+    while lines:
+        number += 1
         start = offset
         offset += sum(map(len, lines))
         batch = _Counts()
@@ -220,6 +238,7 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
                 log(f"Activity pipeline write failed {position}: {exc}")
             return False
         counts.include(batch)
+        lines = _next_batch(batches, connection, inode, offset)
     return True
 
 
@@ -237,6 +256,14 @@ def _finish_sync(connection, detail_mode):
     return removed
 
 
+def _capture_status(connection):
+    legacy_enabled = settings.activity_enabled()
+    try:
+        return repository.detail_capture_status_for_read(connection=connection, legacy_enabled=legacy_enabled)
+    except SQLiteReadUnavailable:
+        return {"mode": "all" if legacy_enabled else DETAIL_MODE_OFF, "selectedClients": []}
+
+
 def _sync(connection, log):
     access_log = paths().access_log
     config = repository.load_json(paths().config, {})
@@ -247,25 +274,17 @@ def _sync(connection, log):
 
     with database.report_errors(message="SQLite activity state cannot be read"):
         state = sqlite_activity.get_access_log_state(connection)
-    try:
-        tail = raw_logs.read_access_tail(access_log, state)
-    except FileNotFoundError:
-        return _skip_access_log(connection, log, f"Access log not found: {access_log}; skipping access log parsing.")
-    except OSError as exc:
-        return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
-
-    legacy_enabled = settings.activity_enabled()
-    try:
-        capture_status = repository.detail_capture_status_for_read(
-            connection=connection, legacy_enabled=legacy_enabled,
-        )
-    except SQLiteReadUnavailable:
-        capture_status = {"mode": "all" if legacy_enabled else DETAIL_MODE_OFF, "selectedClients": []}
-
     counts = _Counts()
     try:
-        if not _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts):
-            return 1
+        with raw_logs.read_access_tail(access_log, state) as tail:
+            if tail is None:
+                reason = f"Access log not found: {access_log}; skipping access log parsing."
+                return _skip_access_log(connection, log, reason)
+            capture_status = _capture_status(connection)
+            if not _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts):
+                return 1
+    except raw_logs.AccessLogReadError as exc:
+        return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
     finally:
         # Повтор уже не прочитает пропущенные строки из зафиксированных батчей.
         counts.warn_skipped_clients(log)
