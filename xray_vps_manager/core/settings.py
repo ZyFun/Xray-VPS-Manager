@@ -37,6 +37,7 @@ ORDERED_ENV_KEYS = [
     "ACTIVITY_XRAY_GEOIP_WARNING_CODE",
     "ACTIVITY_ALERTS_ENABLED",
     "ACTIVITY_ALERT_RETENTION_DAYS",
+    "ACTIVITY_COUNTER_RETENTION_DAYS",
     "XRAY_ERROR_EVENT_RETENTION_DAYS",
     "XRAY_ACCESS_LOG_RETENTION_DAYS",
     "XRAY_ERROR_LOG_RETENTION_DAYS",
@@ -222,8 +223,17 @@ def _require_snapshot(current: bytes | None, expected: bytes | None) -> None:
         raise ConflictError("Файл server.env изменился перед записью. Повторите операцию.")
 
 
+def replace_env_if_unchanged(data: bytes | None, *, expected: bytes | None) -> None:
+    """У писателя под отдельной блокировкой должен быть собственный временный файл."""
+    _replace_env(data, before_replace=lambda: _require_snapshot(env_bytes(), expected), unique_staging=True)
+
+
 def restore_env(data: bytes | None, *, before_replace: Callable[[], None] | None = None) -> None:
     """Атомарно вернуть server.env после поздней ошибки сценария."""
+    _replace_env(data, before_replace=before_replace, unique_staging=False)
+
+
+def _replace_env(data: bytes | None, *, before_replace: Callable[[], None] | None, unique_staging: bool) -> None:
     from xray_vps_manager.core.fs import replace_file
 
     path = paths().server_env
@@ -239,7 +249,7 @@ def restore_env(data: bytes | None, *, before_replace: Callable[[], None] | None
         if before_replace is not None:
             before_replace()
 
-    replace_file(path, data, prepare=prepare)
+    replace_file(path, data, prepare=prepare, unique_staging=unique_staging)
 
 
 def update_env(

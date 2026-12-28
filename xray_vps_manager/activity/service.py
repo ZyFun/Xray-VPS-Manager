@@ -41,6 +41,7 @@ delete_all_exceptions = activity_lock(purpose="exception-delete-all")(exception_
 alerts_enabled = activity_lock(purpose="alert-detection")(settings.alerts_enabled)
 retention_days = activity_lock(purpose="retention")(settings.retention_days)
 alert_retention_days = activity_lock(purpose="alert-retention")(settings.alert_retention_days)
+counter_retention_days = activity_lock(purpose="counter-retention")(settings.counter_retention_days)
 error_retention_days = activity_lock(purpose="error-retention")(settings.xray_error_event_retention_days)
 raw_log_rotate_time = activity_lock(purpose="raw-log-rotate-time")(settings.raw_log_rotate_time)
 
@@ -55,7 +56,8 @@ def raw_log_retention(kind):
 @activity_lock(purpose="retention-overview")
 def retention_overview():
     return (
-        settings.retention_days(), settings.alert_retention_days(), settings.xray_error_event_retention_days(),
+        settings.retention_days(), settings.alert_retention_days(), settings.counter_retention_days(),
+        settings.xray_error_event_retention_days(),
         settings.xray_access_log_retention_days(), settings.xray_error_log_retention_days(),
     )
 

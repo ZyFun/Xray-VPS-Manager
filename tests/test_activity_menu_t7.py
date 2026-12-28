@@ -117,6 +117,14 @@ class ActivityMenuT7Tests(unittest.TestCase):
             "xray-activity counters-growth 50",
         ])
 
+    def test_counter_retention_and_cancel(self):
+        """B7.3 исправляет XR-REV-007. Пункт 6 читает и меняет срок напрямую через сценарий."""
+        output = self.menu("Лёгкая статистика клиентов", ["4", "6", "45", "6", ""], [])
+        self.assertIn("ACTIVITY_COUNTER_RETENTION_DAYS [90]", output)
+        self.assertIn("ACTIVITY_COUNTER_RETENTION_DAYS [45]", output)
+        self.assertIn("Изменение отменено.", output)
+        self.assertEqual(self.box.env()["ACTIVITY_COUNTER_RETENTION_DAYS"], "45")
+
     def test_errors(self):
         self.menu("Ошибки Xray", ["5", "1", "2", "3", "4", "12", "5", "30"], [
             "xray-activity errors-summary 7", "xray-activity errors-days 7 50",

@@ -6,10 +6,11 @@ import json
 import os
 import shutil
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Callable, Iterable
 
+from xray_vps_manager.activity import settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
 from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
 from xray_vps_manager.core.paths import paths
@@ -91,7 +92,7 @@ def load_activity_db_from_sqlite(
         "retentionDays": retention_days,
         "enabled": enabled,
     }
-    for key in ("lastSync", "lastPrune"):
+    for key in ("lastSync", "lastPrune", "lastCounterPrune"):
         if metadata.get(key):
             db[key] = metadata[key]
     if with_alert_windows:
@@ -160,23 +161,53 @@ def should_store_detail_event(event: dict, mode: str, selected_clients: Iterable
     return False
 
 
+def prune_client_counters(connection, now: datetime, days: int, display_tz: tzinfo) -> int:
+    # Дневной ключ — YYYY-MM-DD, часовой начинается с той же локальной даты.
+    cutoff = now.astimezone(display_tz).date() - timedelta(days=days)
+    return sqlite_activity.delete_client_counters_before(connection, cutoff.isoformat())
+
+
+def _prune_due(last: str | None, now: datetime) -> bool:
+    previous = parse_time(last)
+    return previous is None or now - previous >= timedelta(hours=20)
+
+
 def prune_activity(
     db: dict,
     retention_days: int,
     today: date,
-    now,
+    now: datetime,
     force: bool = False,
     *,
+    counters_only: bool = False,
+    display_tz: tzinfo | None = None,
     db_path: str | Path | None = None,
     connection=None,
 ) -> int:
-    last_prune = parse_time(db.get("lastPrune", ""))
-    if not force and last_prune and now - last_prune < timedelta(hours=20):
+    # Обычно оба срока обслуживаются вместе. При пропуске access.log нельзя
+    # сдвигать очистку подробных событий или повторять сканирование счётчиков.
+    last = db.get("lastPrune")
+    details_due = not counters_only and (force or _prune_due(last, now))
+    counters_due = force or _prune_due(db.get("lastCounterPrune", last), now)
+    if not (details_due or counters_due):
         return 0
-    cutoff_date = today - timedelta(days=retention_days - 1)
-    cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-    removed = prune_sqlite_activity_for_write(cutoff_dt, db_path=db_path, strict=True, connection=connection)
-    db["lastPrune"] = utc_stamp()
+    removed = 0
+    with _maintenance_transaction(connection, db_path) as connection:
+        if details_due:
+            cutoff_date = today - timedelta(days=retention_days - 1)
+            cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
+            removed = prune_sqlite_activity_for_write(cutoff_dt, strict=True, connection=connection)
+        if counters_due:
+            env = settings.server_env_values()
+            if display_tz is None:
+                display_tz = manager_timezone(env).tz
+            prune_client_counters(connection, now, settings.counter_retention_days(env), display_tz)
+    if details_due:
+        db["lastPrune"] = utc_stamp()
+    if details_due and counters_due:
+        db.pop("lastCounterPrune", None)
+    elif counters_due:
+        db["lastCounterPrune"] = utc_stamp()
     return removed
 
 
@@ -532,6 +563,8 @@ def save_source_metadata(connection, db: dict) -> None:
         "lastSync": db.get("lastSync"),
         "lastPrune": db.get("lastPrune"),
     }
+    if db.get("lastCounterPrune"):
+        metadata["lastCounterPrune"] = db["lastCounterPrune"]
     # Накопленную сводку удаляем здесь же: после первого сохранения это пустая операция.
     sqlite_activity.delete_summary(connection)
     sqlite_activity.set_source_metadata(connection, metadata)

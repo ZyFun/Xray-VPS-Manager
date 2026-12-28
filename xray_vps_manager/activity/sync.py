@@ -139,6 +139,15 @@ def _skip_access_log(connection, log, reason, *, failed=False):
     log(reason)
     maintenance = run_independent_maintenance(log, connection)
     log_maintenance_result(log, maintenance)
+    with database.write_transaction(connection):
+        metadata = sqlite_activity.get_source_metadata(connection)
+        previous = metadata.get("lastCounterPrune")
+        repository.prune_activity(
+            metadata, settings.retention_days(), clock.today_utc_date(), clock.utc_now_seconds(),
+            counters_only=True, connection=connection,
+        )
+        if metadata.get("lastCounterPrune") != previous:
+            sqlite_activity.set_source_metadata(connection, metadata)
     return 1 if failed else maintenance_exit_code(maintenance)
 
 
@@ -190,7 +199,7 @@ def _next_batch(batches, connection, inode, offset):
         raise
 
 
-def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts) -> bool:
+def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts, display_tz) -> bool:
     inode, offset, stream = tail
     same_file = state.get("inode") == inode
     if same_file and state.get("offset") != offset:
@@ -211,7 +220,7 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
         "alerts_enabled": settings.alerts_enabled(),
         "window_state": windows,
         "risk_limits": settings.risk_limits(),
-        "display_tz": clock.manager_timezone().tz,
+        "display_tz": display_tz,
     }
     number = 0
     while lines:
@@ -242,13 +251,14 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
     return True
 
 
-def _finish_sync(connection, detail_mode):
+def _finish_sync(connection, detail_mode, display_tz):
     """Обслуживание и отметка успешного прогона не меняют уже зафиксированный offset."""
     retention_days = settings.retention_days()
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         removed = repository.prune_activity(
-            metadata, retention_days, clock.today_utc_date(), clock.utc_now_seconds(), connection=connection,
+            metadata, retention_days, clock.today_utc_date(), clock.utc_now_seconds(),
+            connection=connection, display_tz=display_tz,
         )
         metadata.update(enabled=detail_mode != DETAIL_MODE_OFF, retentionDays=retention_days,
                         lastSync=clock.utc_stamp())
@@ -281,7 +291,10 @@ def _sync(connection, log):
                 reason = f"Access log not found: {access_log}; skipping access log parsing."
                 return _skip_access_log(connection, log, reason)
             capture_status = _capture_status(connection)
-            if not _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts):
+            display_tz = clock.manager_timezone().tz
+            if not _write_batches(
+                connection, tail, state, clients, foreign_clients, config, capture_status, log, counts, display_tz,
+            ):
                 return 1
     except raw_logs.AccessLogReadError as exc:
         return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
@@ -290,7 +303,7 @@ def _sync(connection, log):
         counts.warn_skipped_clients(log)
 
     with database.report_errors(message="Activity maintenance failed after access log sync"):
-        removed = _finish_sync(connection, capture_status["mode"])
+        removed = _finish_sync(connection, capture_status["mode"], display_tz)
         maintenance = run_independent_maintenance(log, connection)
     log(
         "Activity sync saved: "

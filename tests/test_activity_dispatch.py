@@ -279,6 +279,7 @@ class ActivityDispatchTests(unittest.TestCase):
             for command, code in (
                 ("detail-clients", 0), ("detail-mode all", 0), ("enable", 0), ("disable", 0),
                 ("retention 14", 0), ("cleanup 7 --yes", 0), ("raw-log-rotate-time 04:00", 0),
+                ("counter-retention", 0),
                 ("risk-limits set 10 5 50 20", 0), ("export-delete-all --yes", 0),
                 ("exception-delete absent.example", 1), ("raw-log-rotate-time invalid", 1),
                 ("backfill missing 2026-10-06 2026-10-06 --dry-run", 1),
@@ -289,6 +290,16 @@ class ActivityDispatchTests(unittest.TestCase):
                     self.assertEqual(result.exit_code, code, result.stderr)
                     self.assertEqual(events, [("enter", "activity.lock"), ("exit", "activity.lock")])
                     self.assertTrue(free_lock(box.paths.activity_lock))
+
+    def test_counter_retention_writer_locks_manager_before_activity(self):
+        """169-SR-002. Только запись срока счётчиков требует обеих блокировок."""
+        with Sandbox() as box, trace_locks() as events:
+            result = box.run_cli("activity", "counter-retention", "7")
+            self.assertEqual((result.exit_code, result.stderr), (0, ""))
+            self.assertEqual(events, [
+                ("enter", "manager.lock"), ("enter", "activity.lock"),
+                ("exit", "activity.lock"), ("exit", "manager.lock"),
+            ])
 
     def test_sync_reconciles_once_after_unlock_even_for_nonzero_return(self):
         with Sandbox() as box:

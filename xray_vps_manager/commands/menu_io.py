@@ -58,6 +58,10 @@ runpy.run_path(executable, run_name="__main__")
 """
 
 
+def ask(prompt: str, default: str = "") -> str:
+    return input(prompt).strip() or default
+
+
 class _InputWithoutReadAhead(io.RawIOBase):
     def __init__(self, descriptor: int, encoding: str, resumed_encoding: str | None) -> None:
         super().__init__()

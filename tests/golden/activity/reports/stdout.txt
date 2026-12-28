@@ -132,6 +132,7 @@ $ xray-activity retention-overview
 +-------------------+-----------+
 | Detailed activity | 365 days  |
 | Alert-log         | 90 days   |
+| Activity counters | 90 days   |
 | Xray error events | 180 days  |
 | Raw access.log    | 180 days  |
 | Raw error.log     | 180 days  |

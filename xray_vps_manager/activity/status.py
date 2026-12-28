@@ -93,6 +93,7 @@ def status_rows() -> tuple[list[list[object]], list[str]]:
         ["Alert-log", "enabled" if settings.alerts_enabled() else "disabled"],
         ["Alert retention", f"{settings.alert_retention_days()} days"],
         ["Lightweight counters", "enabled"],
+        ["Counter retention", f"{settings.counter_retention_days()} days"],
         ["Xray error event retention", f"{settings.xray_error_event_retention_days()} days"],
         ["Raw access.log retention", f"{settings.xray_access_log_retention_days()} days"],
         ["Raw error.log retention", f"{settings.xray_error_log_retention_days()} days"],

@@ -22,6 +22,7 @@ from xray_vps_manager.activity import rotation as activity_rotation
 from xray_vps_manager.activity import reports as activity_reports
 from xray_vps_manager.activity import service
 from xray_vps_manager.activity import settings as activity_settings
+from xray_vps_manager.commands.presenters import print_counter_retention
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.errors import ConflictError, LockTimeout, ManagerError, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.terminal import print_table
@@ -167,6 +168,10 @@ def set_alert_retention_days(value):
     print(f"Pruned old alert events: {removed}")
 
 
+def set_counter_retention_days(value):
+    print_counter_retention(*activity_controls.set_counter_retention_days(value))
+
+
 def set_alert_detection(value):
     normalized = str(value or "").strip().lower()
     if normalized not in ("on", "off", "true", "false", "1", "0", "yes", "no"):
@@ -241,12 +246,13 @@ def print_geoip_status():
 
 
 def print_retention_overview():
-    detail, alert, error, raw_access, raw_error = service.retention_overview()
+    detail, alert, counter, error, raw_access, raw_error = service.retention_overview()
     print_table(
         ["LOG", "RETENTION"],
         [
             ["Detailed activity", f"{detail} days"],
             ["Alert-log", f"{alert} days"],
+            ["Activity counters", f"{counter} days"],
             ["Xray error events", f"{error} days"],
             ["Raw access.log", f"{raw_access} days"],
             ["Raw error.log", f"{raw_error} days"],
@@ -985,8 +991,9 @@ def usage():
   xray-activity retention [DAYS]
   xray-activity cleanup [DAYS] --yes
       Prune detailed events once and compact SQLite. Omit DAYS to use the current setting.
-      Only retention DAYS changes the saved retention period.
+      Counters use their own saved retention. Cleanup leaves both settings unchanged.
   xray-activity alert-retention [DAYS]
+  xray-activity counter-retention [DAYS]
   xray-activity error-retention [DAYS]
   xray-activity raw-log-retention access|error [DAYS]
   xray-activity raw-log-rotate-time [HH:MM]
@@ -1093,6 +1100,7 @@ ACTIONS = {
     "retention": _retention("Activity retention", service.retention_days, set_retention_days),
     "cleanup": _confirmed(cleanup_activity_data),
     "alert-retention": _retention("Activity alert-log retention", service.alert_retention_days, set_alert_retention_days),
+    "counter-retention": _retention("Activity counter retention", service.counter_retention_days, set_counter_retention_days),
     "error-retention": _retention("Xray error event retention", service.error_retention_days, set_error_event_retention_days),
     "raw-log-retention": raw_log_retention,
     "raw-log-rotate-time": raw_log_rotate_time,
