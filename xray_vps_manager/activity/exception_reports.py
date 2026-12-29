@@ -8,8 +8,8 @@ from xray_vps_manager.activity import reports as activity_reports
 from xray_vps_manager.core import clock
 
 
-def iter_events(name, start, end):
-    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time)
+def iter_events(name, start, end, display_tz=None):
+    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time, display_tz=display_tz)
 
 
 # Прежние точки входа команд. Транзакциями владеет фасад исключений.
@@ -25,12 +25,13 @@ def list_exception_rows() -> list[dict]:
 
 def exception_candidate_rows(days_value: str = "7") -> list[dict]:
     days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
-    clients = activity_client_names_for_reports(start, end)
+    display_tz = clock.manager_timezone().tz
+    start, end = clock.date_range_from_days(days, display_tz)
+    clients = activity_client_names_for_reports(start, end, display_tz)
     exceptions = activity_exceptions.exception_items_for_read()
     candidates = {}
     for name in sorted(clients):
-        for event in iter_events(name, start, end):
+        for event in iter_events(name, start, end, display_tz):
             if activity_exceptions.event_exception(event, exceptions):
                 continue
             risks = activity_reports.risk_names_for_event(event)
@@ -69,5 +70,5 @@ def exception_candidate_rows(days_value: str = "7") -> list[dict]:
     return sorted(candidates.values(), key=lambda row: (row["events"], row["value"]), reverse=True)
 
 
-def activity_client_names_for_reports(start=None, end=None):
-    return {name: {} for name in activity_repository.event_client_names_for_read(start, end)}
+def activity_client_names_for_reports(start=None, end=None, display_tz=None):
+    return {name: {} for name in activity_repository.event_client_names_for_read(start, end, display_tz=display_tz)}

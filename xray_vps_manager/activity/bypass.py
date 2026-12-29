@@ -159,11 +159,11 @@ def event_rows(days_value: str = "7") -> dict[str, Any]:
         days = max(1, int(days_value or "7"))
     except ValueError:
         days = 7
-    start, end = clock.date_range_from_days(days)
-    start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end)
+    start, end, display_tz, label = clock.activity_report_period(days)
+    start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end, display_tz)
     with _report_snapshot() as (connection, version):
         rows = _event_rows_from_snapshot(connection, version, start_iso, end_iso)
-    return {"start": start, "end": end, "rows": rows}
+    return {"start": start, "end": end, "timezoneLabel": label, "rows": rows}
 
 
 def _event_rows_from_snapshot(connection, version, start, end):

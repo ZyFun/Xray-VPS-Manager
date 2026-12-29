@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from collections import defaultdict
 
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
@@ -16,12 +16,12 @@ UNKNOWN_CONNECTION = "-"
 COUNTER_GROWTH_FIELDS = ("totalEvents", "uniqueHosts", "uniquePorts")
 
 
-def iter_events(name, start, end):
-    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time)
+def iter_events(name, start, end, display_tz=None):
+    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time, display_tz=display_tz)
 
 
-def known_clients_for_reports(start=None, end=None):
-    return {name: {} for name in activity_repository.event_client_names_for_read(start, end)}
+def known_clients_for_reports(start=None, end=None, display_tz=None):
+    return {name: {} for name in activity_repository.event_client_names_for_read(start, end, display_tz=display_tz)}
 
 
 def known_credential_connections(name: str) -> list[str]:
@@ -69,17 +69,20 @@ def credential_rows(
 
 def client_report(name: str, days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
+    start, end, display_tz, label = clock.activity_report_period(days)
     exceptions = activity_exceptions.exception_items_for_read()
-    period_events = list(iter_events(name, start, end))
+    by_day = defaultdict(list)
+    period_events = []
+    for event in iter_events(name, start, end, display_tz):
+        moment = clock.parse_time(event.get("time"))
+        if moment is not None:
+            by_day[moment.astimezone(display_tz).date()].append(event)
+            period_events.append(event)
     known_connections = known_credential_connections(name)
     rows = []
     total_events = 0
     for day in clock.iter_dates(start, end):
-        aggregate = activity_reports.aggregate_events(
-            [event for event in period_events if str(event.get("time") or "").startswith(day.isoformat())],
-            exceptions=exceptions,
-        )
+        aggregate = activity_reports.aggregate_events(by_day[day], exceptions=exceptions)
         total_events += aggregate["events"]
         rows.append(
             [
@@ -96,6 +99,7 @@ def client_report(name: str, days_value: str = "7") -> dict:
         )
     return {
         "name": name,
+        "timezoneLabel": label,
         "start": start,
         "end": end,
         "rows": rows,
@@ -106,9 +110,8 @@ def client_report(name: str, days_value: str = "7") -> dict:
 
 def suspicious_report(days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
-    start_iso = f"{start.isoformat()}T00:00:00Z"
-    end_iso = f"{(end + timedelta(days=1)).isoformat()}T00:00:00Z"
+    start, end, display_tz, label = clock.activity_report_period(days)
+    start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end, display_tz)
     exceptions = activity_exceptions.exception_items_for_read()
     events = activity_repository.alert_events_for_read(start=start_iso, end=end_iso, limit=10000)
     grouped: dict[str, dict] = {}
@@ -151,6 +154,7 @@ def suspicious_report(days_value: str = "7") -> dict:
     return {
         "start": start,
         "end": end,
+        "timezoneLabel": label,
         "rows": rows,
     }
 
@@ -260,12 +264,10 @@ def format_event_time(value, tzinfo):
 
 def geoip_risk_details(days_value: str = "7") -> dict:
     days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
-    display_tz, display_tz_label = clock.activity_display_timezone()
+    start, end, display_tz, display_tz_label = clock.activity_report_period(days)
     exceptions = activity_exceptions.exception_items_for_read()
 
-    start_iso = f"{start.isoformat()}T00:00:00Z"
-    end_iso = f"{(end + timedelta(days=1)).isoformat()}T00:00:00Z"
+    start_iso, end_iso = activity_repository.sqlite_date_bounds(start, end, display_tz)
     alert_events = activity_repository.alert_events_for_read(
         risk_prefix="xray-geoip:",
         start=start_iso,
@@ -303,11 +305,11 @@ def geoip_risk_details(days_value: str = "7") -> dict:
             ],
         }
 
-    clients = known_clients_for_reports(start, end)
+    clients = known_clients_for_reports(start, end, display_tz)
     client_rows = []
     for name in sorted(clients):
         rows = []
-        for event in iter_events(name, start, end):
+        for event in iter_events(name, start, end, display_tz):
             if activity_exceptions.event_exception(event, exceptions):
                 continue
             risks = activity_reports.geoip_risks_for_event(event)

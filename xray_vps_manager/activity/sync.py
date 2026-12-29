@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from itertools import batched
 from typing import Callable
 
@@ -72,18 +71,15 @@ def initialize_access_offset(db: dict) -> None:
         })
 
 
-def retention_cutoff(days: int):
-    cutoff_date = clock.today_utc_date() - timedelta(days=max(1, int(days)) - 1)
-    return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-
-
-def run_independent_maintenance(log: LogFunc, connection=None) -> dict[str, int]:
+def run_independent_maintenance(log: LogFunc, connection=None, *, display_tz=None) -> dict[str, int]:
+    display_tz = display_tz or clock.manager_timezone().tz
+    today = clock.today(display_tz)
     removed_alerts = repository.prune_alerts_for_write(
-        retention_cutoff(settings.alert_retention_days()), connection=connection
+        repository.retention_cutoff(settings.alert_retention_days(), display_tz, today), connection=connection
     )
     error_sync_result = raw_logs.sync_error_log(log, connection=connection)
     removed_errors = repository.prune_xray_errors_for_write(
-        retention_cutoff(settings.xray_error_event_retention_days()), connection=connection
+        repository.retention_cutoff(settings.xray_error_event_retention_days(), display_tz, today), connection=connection
     )
     return {
         "removed_alerts": removed_alerts,
@@ -137,14 +133,15 @@ class _Counts:
 
 def _skip_access_log(connection, log, reason, *, failed=False):
     log(reason)
-    maintenance = run_independent_maintenance(log, connection)
+    display_tz = clock.manager_timezone().tz
+    maintenance = run_independent_maintenance(log, connection, display_tz=display_tz)
     log_maintenance_result(log, maintenance)
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         previous = metadata.get("lastCounterPrune")
         repository.prune_activity(
-            metadata, settings.retention_days(), clock.today_utc_date(), clock.utc_now_seconds(),
-            counters_only=True, connection=connection,
+            metadata, settings.retention_days(), clock.today(display_tz), clock.utc_now_seconds(),
+            counters_only=True, connection=connection, display_tz=display_tz,
         )
         if metadata.get("lastCounterPrune") != previous:
             sqlite_activity.set_source_metadata(connection, metadata)
@@ -257,7 +254,7 @@ def _finish_sync(connection, detail_mode, display_tz):
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         removed = repository.prune_activity(
-            metadata, retention_days, clock.today_utc_date(), clock.utc_now_seconds(),
+            metadata, retention_days, clock.today(display_tz), clock.utc_now_seconds(),
             connection=connection, display_tz=display_tz,
         )
         metadata.update(enabled=detail_mode != DETAIL_MODE_OFF, retentionDays=retention_days,
@@ -304,7 +301,7 @@ def _sync(connection, log):
 
     with database.report_errors(message="Activity maintenance failed after access log sync"):
         removed = _finish_sync(connection, capture_status["mode"], display_tz)
-        maintenance = run_independent_maintenance(log, connection)
+        maintenance = run_independent_maintenance(log, connection, display_tz=display_tz)
     log(
         "Activity sync saved: "
         f"{counts.processed} parsed, {counts.detailed} detailed, {counts.processed} counter updates, "

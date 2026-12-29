@@ -60,6 +60,8 @@ def sync_activity():
 def print_backfill_stats(stats, applied=False):
     print(f"Target: {stats.get('target') or '-'}")
     print(f"Period: {stats.get('start') or '-'} .. {stats.get('end') or '-'}")
+    if stats.get("timezoneLabel"):
+        print(f"Timezone: {stats['timezoneLabel']}")
     print(f"Mode: {'apply' if applied else 'dry-run'}")
     print(f"Files: {len(stats.get('files') or [])}")
     for path in stats.get("files") or []:
@@ -323,7 +325,7 @@ def detail_clients(command="list", *names):
 def report_client(name, days_value="7"):
     report = service.client_report(name, days_value)
     print(f"Activity report for client: {report['name']}")
-    print(f"Period: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"Period: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     print_table(["DATE", "EVENTS", "HOSTS", "PORTS", "OUTBOUNDS", "RISKS", "BYPASS", "EXCEPTIONS", "TOP HOSTS"], report["rows"])
     credential_rows = report.get("credentialRows") or []
     if len([row for row in credential_rows if row and row[0] != "TOTAL"]) > 1:
@@ -338,7 +340,7 @@ def report_client(name, days_value="7"):
 
 def suspicious(days_value="7"):
     report = service.suspicious_report(days_value)
-    print(f"Suspicious activity report: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"Suspicious activity report: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     if not report["rows"]:
         print("No suspicious activity found by current rules.")
         return
@@ -347,7 +349,7 @@ def suspicious(days_value="7"):
 
 def geoip_risk_details(days_value="7"):
     report = service.geoip_risk_details(days_value)
-    print(f"GeoIP risk details: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"GeoIP risk details: {report['start'].isoformat()} - {report['end'].isoformat()}")
     print(f"Timezone: {report['timezoneLabel']}")
     for client in report["clients"]:
         print()
@@ -367,7 +369,7 @@ def bypass_status():
 
 def bypass_events(days_value="7"):
     report = service.bypass_events(days_value)
-    print(f"GeoIP bypass events: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"GeoIP bypass events: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     rows = report.get("rows") or []
     if not rows:
         print("No GeoIP bypass events found.")

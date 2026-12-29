@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from datetime import timedelta
+from datetime import timedelta, timezone, tzinfo
 from itertools import groupby
 from typing import Any, Callable, Iterable
 
@@ -288,9 +288,16 @@ def _risk_severity(risk: str) -> str:
     return "info"
 
 
-def _alert_dedupe_key(event: dict[str, Any], risk: str) -> str:
+def _alert_dedupe_key(event: dict[str, Any], risk: str, display_tz: tzinfo) -> str:
     event_time = _event_time(event)
     hour = event_time[:13] if len(event_time) >= 13 else event_time
+    # Сохраняем прежний ключ для часов UTC, целиком попадающих в один местный день.
+    moment = _parse_event_time(event_time)
+    if moment is not None:
+        first = moment.replace(minute=0, second=0, microsecond=0)
+        last = first.replace(minute=59, second=59)
+        if first.astimezone(display_tz).date() != last.astimezone(display_tz).date():
+            hour += "|" + moment.astimezone(display_tz).date().isoformat()
     payload = "|".join(
         [
             hour,
@@ -315,9 +322,10 @@ def add_alert_event(
     severity: str | None = None,
     raw_ref_event_id: int | None = None,
     extra: dict[str, Any] | None = None,
+    display_tz: tzinfo = timezone.utc,
 ) -> int:
     event_time = _event_time(event)
-    dedupe_key = _alert_dedupe_key(event, risk)
+    dedupe_key = _alert_dedupe_key(event, risk, display_tz)
     normalized_severity = severity if severity in {"info", "warning", "critical"} else _risk_severity(risk)
     count = _event_count(event)
     extra_json = dict(extra or {})
@@ -390,12 +398,13 @@ def add_alerts_for_event(
     event: dict[str, Any],
     *,
     raw_ref_event_id: int | None = None,
+    display_tz: tzinfo = timezone.utc,
 ) -> list[int]:
     ids = []
     for risk in _event_risks_value(event):
         if str(risk).startswith("xray-bypass:"):
             continue
-        ids.append(add_alert_event(connection, event, risk, raw_ref_event_id=raw_ref_event_id))
+        ids.append(add_alert_event(connection, event, risk, raw_ref_event_id=raw_ref_event_id, display_tz=display_tz))
     return ids
 
 
@@ -515,6 +524,7 @@ def add_window_alerts_for_event(
                 connection,
                 _window_event(event, "burst", len(event_times)),
                 "burst",
+                display_tz=display_tz,
                 severity="warning",
                 extra={"windowMinutes": burst_window_minutes, "eventsInWindow": len(event_times)},
             )
@@ -544,6 +554,7 @@ def add_window_alerts_for_event(
                 connection,
                 _window_event(event, "unique-hosts", len(hosts)),
                 "unique-hosts",
+                display_tz=display_tz,
                 severity="warning",
                 extra={"uniqueHosts": len(hosts), "bucketStart": day_bucket},
             )
@@ -555,6 +566,7 @@ def add_window_alerts_for_event(
                 connection,
                 _window_event(event, "unique-ports", len(ports)),
                 "unique-ports",
+                display_tz=display_tz,
                 severity="warning",
                 extra={"uniquePorts": len(ports), "bucketStart": day_bucket},
             )
@@ -1128,19 +1140,23 @@ def iter_bypass_alerts(connection: sqlite3.Connection, start: str, end: str,
     connection.create_function("bypass_warning_region", 1, region_for_warning, deterministic=True)
     rows = connection.execute(
         """
-        SELECT alert.*, saved.risk AS linked_risk, detail.event_time AS linked_time
+        SELECT alert.*, NULL AS linked_risk, NULL AS linked_time
         FROM activity_alert_events AS alert
-        LEFT JOIN activity_events AS detail ON detail.id = alert.raw_ref_event_id
-        LEFT JOIN activity_event_risks AS saved
+        WHERE alert.event_time >= :start AND alert.event_time < :end AND alert.risk GLOB 'xray-geoip:*'
+          AND (CASE WHEN json_valid(alert.extra_json) THEN json_extract(alert.extra_json, '$.bypassTag') END) != ''
+        UNION ALL
+        SELECT alert.*, saved.risk AS linked_risk, detail.event_time AS linked_time
+        FROM activity_events AS detail
+        JOIN activity_alert_events AS alert ON alert.raw_ref_event_id = detail.id
+        JOIN activity_event_risks AS saved
             ON saved.event_id = detail.id AND saved.risk = 'xray-bypass:' || bypass_warning_region(alert.outbound)
-        WHERE alert.event_time >= ? AND alert.event_time < ? AND alert.risk GLOB 'xray-geoip:*'
-          AND (saved.risk IS NOT NULL OR
-               CASE WHEN json_valid(alert.extra_json) THEN json_extract(alert.extra_json, '$.bypassTag') END != '')
-        """, (start, end),
+        WHERE detail.event_time >= :start AND detail.event_time < :end AND alert.risk GLOB 'xray-geoip:*'
+          AND (CASE WHEN json_valid(alert.extra_json) THEN json_type(alert.extra_json, '$.bypassTag') END) IS NULL
+        """, {"start": start, "end": end},
     )
     for row in rows:
         event = _alert_from_row(row)
-        if "bypassTag" not in event and row["linked_risk"]:
+        if row["linked_risk"]:
             # Ссылка одного почасового агрегата удостоверяет лишь одно обращение.
             event["risks"].append(row["linked_risk"])
             event["event_count"] = 1

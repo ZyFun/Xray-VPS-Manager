@@ -4,6 +4,7 @@ import shlex
 import unittest
 
 from tests.support.sandbox import Sandbox
+from xray_vps_manager.core import clock
 
 
 VERSION = ("/usr/local/bin/xray", "version")
@@ -158,6 +159,14 @@ class ActivityMenuT7Tests(unittest.TestCase):
             "xray-activity blocklist --plain": f"7\tone.example\tdomain\talice\t{STAMP}\tforever\tactive\t\ttest\n",
         })
         self.assertIn("Добавить из GeoIP RU", output)
+
+    def test_export_defaults_to_seven_manager_days_after_local_midnight(self):
+        command = "xray-activity export alice 2026-10-01 2026-10-07 --path-only"
+        with clock.frozen(clock.parse_time("2026-10-06T23:30:00Z")):
+            output = self.menu("Экспорт activity", ["8", "1", *EXPORT_INPUT], [command, DOWNLOAD],
+                               {command: ARCHIVE + "\n"})
+        self.assertIn("START_DATE [2026-10-01]", output)
+        self.assertIn("END_DATE [2026-10-07]", output)
 
     def test_export_selection_confirmations_and_cancellation(self):
         output = self.menu("Экспорт activity", [

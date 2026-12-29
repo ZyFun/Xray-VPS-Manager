@@ -12,6 +12,7 @@ from typing import Callable, Iterable
 
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -172,6 +173,12 @@ def _prune_due(last: str | None, now: datetime) -> bool:
     return previous is None or now - previous >= timedelta(hours=20)
 
 
+def retention_cutoff(days: int, display_tz: tzinfo, today: date | None = None) -> datetime:
+    """Начало первого сохраняемого дня событий в UTC. У счётчиков свой срок."""
+    first = (today or clock.today(display_tz)) - timedelta(days=max(1, days) - 1)
+    return clock.local_midnight(first, display_tz).astimezone(timezone.utc)
+
+
 def prune_activity(
     db: dict,
     retention_days: int,
@@ -193,14 +200,13 @@ def prune_activity(
         return 0
     removed = 0
     with _maintenance_transaction(connection, db_path) as connection:
+        env = settings.server_env_values()
+        if display_tz is None:
+            display_tz = manager_timezone(env).tz
         if details_due:
-            cutoff_date = today - timedelta(days=retention_days - 1)
-            cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
+            cutoff_dt = retention_cutoff(retention_days, display_tz, today)
             removed = prune_sqlite_activity_for_write(cutoff_dt, strict=True, connection=connection)
         if counters_due:
-            env = settings.server_env_values()
-            if display_tz is None:
-                display_tz = manager_timezone(env).tz
             prune_client_counters(connection, now, settings.counter_retention_days(env), display_tz)
     if details_due:
         db["lastPrune"] = utc_stamp()
@@ -211,9 +217,11 @@ def prune_activity(
     return removed
 
 
-def sqlite_date_bounds(start: date, end: date) -> tuple[str, str]:
-    start_dt = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
-    end_dt = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+def sqlite_date_bounds(start: date, end: date, display_tz: tzinfo | None = None) -> tuple[str, str]:
+    """Полуоткрытый интервал для event_time. У местных полуночей могут быть разные смещения."""
+    tz = display_tz or manager_timezone().tz
+    start_dt = clock.local_midnight(start, tz).astimezone(timezone.utc)
+    end_dt = clock.local_midnight(end + timedelta(days=1), tz).astimezone(timezone.utc)
     return start_dt.isoformat().replace("+00:00", "Z"), end_dt.isoformat().replace("+00:00", "Z")
 
 
@@ -223,11 +231,12 @@ def iter_events_for_read(
     end: date,
     time_parser: Callable[[str | None], datetime | None],
     *,
+    display_tz: tzinfo | None = None,
     db_path: str | Path | None = None,
 ) -> Iterable[dict]:
     try:
         with database.session(database.database_path(db_path)) as connection:
-            start_key, end_key = sqlite_date_bounds(start, end)
+            start_key, end_key = sqlite_date_bounds(start, end, display_tz)
             yield from sqlite_activity.iter_events(
                 connection,
                 client_name=name,
@@ -244,6 +253,7 @@ def event_client_names_for_read(
     start: date | None = None,
     end: date | None = None,
     *,
+    display_tz: tzinfo | None = None,
     db_path: str | Path | None = None,
 ) -> list[str]:
     try:
@@ -251,7 +261,7 @@ def event_client_names_for_read(
             start_key = None
             end_key = None
             if start is not None and end is not None:
-                start_key, end_key = sqlite_date_bounds(start, end)
+                start_key, end_key = sqlite_date_bounds(start, end, display_tz)
             return sqlite_activity.list_event_clients(connection, start=start_key, end=end_key)
     except SQLiteReadUnavailable:
         raise
@@ -495,6 +505,7 @@ def record_pipeline_event(
                 connection,
                 event,
                 raw_ref_event_id=detail_event_id,
+                display_tz=display_tz,
             )
         )
         if risk_limits is None:

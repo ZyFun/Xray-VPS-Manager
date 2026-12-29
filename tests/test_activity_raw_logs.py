@@ -3,7 +3,7 @@ import tempfile
 import gzip
 import sys
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import date
+from datetime import date, timezone
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -299,8 +299,9 @@ class ActivityRawLogsTests(unittest.TestCase):
         self.assertEqual(event["message"], "Xray 26.3.27 started")
 
     def test_backfill_iter_events_filters_client_and_date(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            access_log = Path(tmp_dir) / "access.log"
+        with Sandbox(tz="UTC") as box:
+            box.paths.server_env.write_text("MANAGER_TIMEZONE=UTC\n")
+            access_log = box.paths.access_log
             access_log.write_text(
                 "2026/06/12 08:00:00 accepted tcp:example.ru:443 "
                 "[vless-reality -> geoip-warning-RU] email: alice|created=2026-06-12T07:01:00Z\n"
@@ -380,12 +381,14 @@ class ActivityRawLogsTests(unittest.TestCase):
             backfill._event_before_retention(
                 {"time": "2026-06-09T23:59:59Z"},
                 retention_start,
+                timezone.utc,
             )
         )
         self.assertFalse(
             backfill._event_before_retention(
                 {"time": "2026-06-10T00:00:00Z"},
                 retention_start,
+                timezone.utc,
             )
         )
 
