@@ -4,6 +4,7 @@ import subprocess
 import sys
 import traceback
 
+from xray_vps_manager.activity.blocklist import candidate_region
 from xray_vps_manager.commands import (
     menu_activity_actions,
     menu_activity_blocklist_actions,
@@ -495,10 +496,11 @@ def activity_exception_menu_actions():
     ]
 
 
-def activity_blocklist_menu_actions():
+def activity_blocklist_menu_actions(region=""):
+    region = candidate_region(region)
     return [
         ("1", "Показать блокировки"),
-        ("2", "Добавить из GeoIP RU"),
+        ("2", f"Добавить из GeoIP {region}"),
         ("3", "Добавить вручную"),
         ("4", "Удалить блокировку"),
         ("5", "Статистика срабатываний"),
@@ -1099,15 +1101,17 @@ def activity_exception_menu_handlers():
     }
 
 
-def activity_blocklist_menu_handlers():
+def activity_blocklist_menu_handlers(region=""):
+    region = candidate_region(region)
     return {
         "1": ("Показать блокировки", lambda: menu_activity_blocklist_actions.show_activity_blocklist(call)),
         "2": (
-            "Добавить из GeoIP RU",
-            lambda: menu_activity_blocklist_actions.add_block_from_geoip_ru(
+            f"Добавить из GeoIP {region}",
+            lambda: menu_activity_blocklist_actions.add_block_from_geoip(
                 menu_client_actions.choose_client,
                 call,
                 menu_activity_actions.ask_activity_days,
+                region,
             ),
         ),
         "3": ("Добавить вручную", lambda: menu_activity_blocklist_actions.add_block_manual(call)),
@@ -1308,7 +1312,8 @@ def open_activity_exception_menu():
 
 
 def open_activity_blocklist_menu():
-    menu_loop("Блокировки IP/доменов", activity_blocklist_menu_actions(), activity_blocklist_menu_handlers())
+    region = candidate_region()
+    menu_loop("Блокировки IP/доменов", activity_blocklist_menu_actions(region), activity_blocklist_menu_handlers(region))
 
 
 def open_activity_export_menu():

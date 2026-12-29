@@ -6,6 +6,7 @@ import re
 import subprocess
 from collections.abc import Callable
 
+from xray_vps_manager.activity.blocklist import candidate_region
 from xray_vps_manager.core.terminal import table_border, table_row
 from xray_vps_manager.db import database as sqlite_database
 from xray_vps_manager.db.repositories import bypass as sqlite_bypass
@@ -107,9 +108,9 @@ def choose_block(action: str) -> dict[str, str] | None:
         print("Неизвестная блокировка. Выбери номер из списка или 0 для возврата.")
 
 
-def candidate_rows(client_name: str, days: str, region: str = "RU") -> list[dict[str, str]]:
+def candidate_rows(client_name: str, days: str, region: str = "") -> list[dict[str, str]]:
     result = subprocess.run(
-        ["xray-activity", "block-candidates", client_name, days, region, "--plain"],
+        ["xray-activity", "block-candidates", client_name, days, candidate_region(region), "--plain"],
         check=False,
         text=True,
         stdout=subprocess.PIPE,
@@ -184,20 +185,21 @@ def print_candidate_table(rows: list[dict[str, str]]) -> None:
     print(border)
 
 
-def choose_candidate_from_geoip_ru(
+def choose_candidate_from_geoip(
     choose_client: ClientChooser,
     ask_activity_days: DaysPrompt,
+    region: str,
 ) -> tuple[str, dict[str, str] | None]:
-    print_geoip_blocklist_warning("RU")
-    client_name = choose_client("добавления блокировки из GeoIP RU", "all")
+    print_geoip_blocklist_warning(region)
+    client_name = choose_client(f"добавления блокировки из GeoIP {region}", "all")
     if not client_name:
         return "", None
     days = ask_activity_days(7)
-    rows = candidate_rows(client_name, days, "RU")
+    rows = candidate_rows(client_name, days, region)
     if not rows:
-        print("Кандидаты GeoIP RU для этого клиента не найдены.")
+        print(f"Кандидаты GeoIP {region} для этого клиента не найдены.")
         return client_name, None
-    print("Выбери IP или домен из GeoIP RU-событий клиента.")
+    print(f"Выбери IP или домен из GeoIP {region}-событий клиента.")
     print("Блокировка будет глобальной: она сработает для всех клиентов.")
     displayed = rows[:50]
     print_candidate_table(displayed)
@@ -233,12 +235,13 @@ def ask_block_comment() -> str:
     return input("Комментарий (можно оставить пустым): ").strip()
 
 
-def add_block_from_geoip_ru(
+def add_block_from_geoip(
     choose_client: ClientChooser,
     call: CommandRunner,
     ask_activity_days: DaysPrompt,
+    region: str,
 ) -> None:
-    client_name, row = choose_candidate_from_geoip_ru(choose_client, ask_activity_days)
+    client_name, row = choose_candidate_from_geoip(choose_client, ask_activity_days, region)
     if not client_name or not row:
         print("Действие отменено.")
         return
