@@ -1,3 +1,3 @@
 """Xray VPS Manager package."""
 
-__version__ = "3.3.6"
+__version__ = "3.4.0"
