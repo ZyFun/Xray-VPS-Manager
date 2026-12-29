@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections import Counter
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterable
 
-from xray_vps_manager.activity import settings
+from xray_vps_manager.activity import reports, settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
@@ -254,6 +256,7 @@ def event_client_names_for_read(
     end: date | None = None,
     *,
     display_tz: tzinfo | None = None,
+    include_alerts: bool = False,
     db_path: str | Path | None = None,
 ) -> list[str]:
     try:
@@ -262,7 +265,9 @@ def event_client_names_for_read(
             end_key = None
             if start is not None and end is not None:
                 start_key, end_key = sqlite_date_bounds(start, end, display_tz)
-            return sqlite_activity.list_event_clients(connection, start=start_key, end=end_key)
+            return sqlite_activity.list_event_clients(
+                connection, start=start_key, end=end_key, include_alerts=include_alerts,
+            )
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
@@ -341,9 +346,11 @@ def geoip_alerts_after_for_read(
 def alert_events_for_read(
     *,
     risk_prefix: str | None = None,
+    risk: str | None = None,
     client_name: str | None = None,
     start: str | None = None,
     end: str | None = None,
+    before: tuple[str, int] | None = None,
     limit: int = 100,
     db_path: str | Path | None = None,
 ) -> list[dict]:
@@ -352,15 +359,79 @@ def alert_events_for_read(
             return sqlite_activity.list_alert_events(
                 connection,
                 risk_prefix=risk_prefix,
+                risk=risk,
                 client_name=client_name,
                 start=start,
                 end=end,
+                before=before,
                 limit=limit,
             )
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
         raise SQLiteReadUnavailable(f"SQLite activity alerts cannot be read: {exc}") from exc
+
+
+def candidate_events_for_read(
+    days_value: str, *, client_name: str | None = None, region: str = "",
+) -> Iterable[tuple[dict, dict[str, int]]]:
+    """Выбрать один журнал на клиента за период. Вернуть событие и счётчики предупреждений."""
+    start, end, tz, _ = clock.activity_report_period(int(days_value or "7", 10))
+    names = [client_name] if client_name is not None else event_client_names_for_read(
+        start, end, display_tz=tz, include_alerts=True,
+    )
+    start_key, end_key = sqlite_date_bounds(start, end, tz)
+    for name in names:
+        if not name:
+            continue
+        has_details = False
+        for event in iter_events_for_read(name, start, end, clock.parse_time, display_tz=tz):
+            has_details = True
+            saved = event.get("risks") or []
+            # Не восстанавливаем предупреждение по outbound поверх явной старой метки bypass.
+            risks = saved if any(r.startswith("xray-bypass:") for r in saved) else reports.risk_names_for_event(event)
+            warnings = {risk: 1 for risk in risks if not risk.startswith("xray-bypass:")}
+            if warnings:
+                yield event, warnings
+        if has_details:
+            continue
+
+        alerts = _candidate_alert_rows(name, start_key, end_key, region)
+        for _, hour in groupby(alerts, key=lambda alert: alert["time"][:13]):
+            yield from _candidate_alerts(hour)
+
+
+def _candidate_alert_rows(name: str, start: str, end: str, region: str) -> Iterable[dict]:
+    # Порядок совпадает с ORDER BY. Одного времени недостаточно на границе страниц.
+    before = None
+    page_size = 256
+    while True:
+        page = alert_events_for_read(
+            client_name=name, start=start, end=end, before=before, limit=page_size,
+            risk=f"xray-geoip:{region}" if region else None,
+        )
+        yield from page
+        if len(page) < page_size:
+            return
+        before = page[-1]["time"], page[-1]["id"]
+
+
+def _candidate_alerts(alerts: Iterable[dict]) -> Iterable[tuple[dict, dict[str, int]]]:
+    # Один запрос даёт строку на каждый риск. Внутри часа UTC GeoIP дополнительно
+    # разделён по bypassTag, а другие риски того же адреса и порта остаются общими.
+    groups: dict[tuple, tuple[dict, Counter]] = {}
+    for alert in alerts:
+        risk = alert["risk"]
+        # У порогов счётчик относится ко всему окну клиента, а не к последнему адресу.
+        if not risk or risk.startswith("xray-bypass:") or risk in {"burst", "unique-hosts", "unique-ports"}:
+            continue
+        key = (alert["connection"], alert["host"], alert["port"], alert["outbound"])
+        if key not in groups:
+            # SQL возвращает последнюю запись первой. ID alert-log не ссылается на activity_events.
+            groups[key] = dict(alert, id=None), Counter()
+        _, counts = groups[key]
+        counts[risk] += alert["event_count"]
+    yield from groups.values()
 
 
 def mark_alerts_admin_notified_for_write(

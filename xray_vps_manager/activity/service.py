@@ -30,7 +30,6 @@ error_event = activity_lock(purpose="error-detail")(repository.xray_error_event_
 raw_log_rows = activity_lock(purpose="raw-logs")(rotation.raw_log_rows)
 raw_log_archive_rows = activity_lock(purpose="raw-log-archives")(raw_logs.raw_log_archive_rows)
 list_block_rows = activity_lock(purpose="blocklist")(blocklist.list_block_rows)
-block_candidate_rows = activity_lock(purpose="block-candidates")(blocklist.block_candidate_rows)
 block_stats_rows = activity_lock(purpose="block-stats")(blocklist.block_stats_rows)
 list_exception_rows = activity_lock(purpose="exceptions")(exception_reports.list_exception_rows)
 exception_candidate_rows = activity_lock(purpose="exception-candidates")(exception_reports.exception_candidate_rows)
@@ -60,6 +59,16 @@ def retention_overview():
         settings.xray_error_event_retention_days(),
         settings.xray_access_log_retention_days(), settings.xray_error_log_retention_days(),
     )
+
+
+@activity_lock(purpose="block-candidates")
+def block_candidate_report(client_name: str, days_value: str = "7", region: str = ""):
+    region = blocklist.candidate_region(region)
+    return region, blocklist.block_candidate_rows(client_name, days_value, region)
+
+
+def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "") -> list[dict]:
+    return block_candidate_report(client_name, days_value, region)[1]
 
 
 @activity_lock(purpose="geoip-status")

@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
-from xray_vps_manager.activity import reports as activity_reports
+from xray_vps_manager.activity import bypass, settings
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity.exceptions import EXCEPTION_VALUE_RE
 from xray_vps_manager.core import clock
@@ -237,22 +237,29 @@ def record_blocked_event_hit(connection, event: dict) -> dict | None:
     return None
 
 
-def event_has_geoip_region(event: dict, region: str) -> bool:
-    expected = region.upper()
-    for risk in activity_reports.geoip_risks_for_event(event):
-        if risk.split(":", 1)[1].upper() == expected:
-            return True
-    return False
+def candidate_region(region: str = "") -> str:
+    if code := region.strip().upper() or settings.xray_geoip_warning_code():
+        return code
+    regions = {route["regionCode"] for route in bypass.load_enabled_routes().values() if route.get("regionCode")}
+    # Без однозначной настройки сохраняем прежний выбор для исторических данных.
+    return regions.pop() if len(regions) == 1 else "RU"
 
 
-def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "RU") -> list[dict]:
-    days = int(days_value or "7", 10)
-    display_tz = clock.manager_timezone().tz
-    start, end = clock.date_range_from_days(days, display_tz)
-    active_values = {item["value"] for item in active_block_items()}
+def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "") -> list[dict]:
+    region = candidate_region(region)
+    active = active_block_items()
+    blocked = {item["value"] for item in active}
+    covering = {
+        "domain": [item for item in active if item.get("kind") in ("domain", "mask")],
+        "ip": [item for item in active if item.get("kind") == "cidr"],
+    }
     candidates: dict[str, dict] = {}
-    for event in activity_repository.iter_events_for_read(client_name, start, end, clock.parse_time, display_tz=display_tz):
-        if not event_has_geoip_region(event, region):
+    for event, risks in activity_repository.candidate_events_for_read(days_value, client_name=client_name, region=region):
+        count = max(
+            (n for risk, n in risks.items() if risk.startswith("xray-geoip:") and risk.split(":", 1)[1].upper() == region),
+            default=0,
+        )
+        if not count:
             continue
         host = event.get("host") or ""
         if not host:
@@ -261,7 +268,10 @@ def block_candidate_rows(client_name: str, days_value: str = "7", region: str = 
             value, kind = classify_block_value(host, fatal=False)
         except ValueError:
             continue
-        if value in active_values:
+        if value in blocked:
+            continue
+        if value not in candidates and any(block_matches_host(item, value) for item in covering.get(kind, ())):
+            blocked.add(value)
             continue
         row = candidates.setdefault(
             value,
@@ -272,17 +282,17 @@ def block_candidate_rows(client_name: str, days_value: str = "7", region: str = 
                 "ports": {},
                 "lastSeen": "",
                 "sampleTarget": event.get("target") or host,
-                "sourceEventId": int(event.get("id") or 0),
+                "sourceEventId": event["id"],
             },
         )
-        row["events"] += 1
+        row["events"] += count
         if event.get("port"):
             port = str(event.get("port"))
-            row["ports"][port] = row["ports"].get(port, 0) + 1
+            row["ports"][port] = row["ports"].get(port, 0) + count
         if event.get("time", "") > row["lastSeen"]:
             row["lastSeen"] = event.get("time", "")
             row["sampleTarget"] = event.get("target") or host
-            row["sourceEventId"] = int(event.get("id") or 0)
+            row["sourceEventId"] = event["id"]
     return sorted(candidates.values(), key=lambda row: (row["events"], row["value"]), reverse=True)
 
 

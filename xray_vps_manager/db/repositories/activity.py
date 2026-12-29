@@ -651,9 +651,11 @@ def list_alert_events(
     connection: sqlite3.Connection,
     *,
     risk_prefix: str | None = None,
+    risk: str | None = None,
     client_name: str | None = None,
     start: str | None = None,
     end: str | None = None,
+    before: tuple[str, int] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     clauses = []
@@ -661,6 +663,9 @@ def list_alert_events(
     if risk_prefix:
         clauses.append("risk LIKE ?")
         params.append(f"{risk_prefix}%")
+    if risk:
+        clauses.append("risk = ? COLLATE NOCASE")
+        params.append(risk)
     if client_name:
         clauses.append("client_name = ?")
         params.append(client_name)
@@ -670,6 +675,9 @@ def list_alert_events(
     if end:
         clauses.append("event_time < ?")
         params.append(end)
+    if before is not None:
+        clauses.append("(event_time, id) < (?, ?)")
+        params.extend(before)
     params.append(max(1, int(limit or 100)))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     rows = connection.execute(
@@ -1270,6 +1278,7 @@ def list_event_clients(
     *,
     start: str | None = None,
     end: str | None = None,
+    include_alerts: bool = False,
 ) -> list[str]:
     clauses = ["client_name != ''"]
     params: list[Any] = []
@@ -1279,15 +1288,12 @@ def list_event_clients(
     if end:
         clauses.append("event_time < ?")
         params.append(end)
-    rows = connection.execute(
-        f"""
-        SELECT DISTINCT client_name
-        FROM activity_events
-        WHERE {" AND ".join(clauses)}
-        ORDER BY client_name
-        """,
-        params,
-    ).fetchall()
+    where = " AND ".join(clauses)
+    query = f"SELECT DISTINCT client_name FROM activity_events WHERE {where}"
+    if include_alerts:
+        query += f" UNION SELECT client_name FROM activity_alert_events WHERE {where}"
+        params *= 2
+    rows = connection.execute(query + " ORDER BY client_name", params).fetchall()
     return [row["client_name"] for row in rows]
 
 

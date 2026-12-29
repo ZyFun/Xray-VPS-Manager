@@ -514,8 +514,8 @@ def list_blocklist(plain=False):
     )
 
 
-def print_block_candidates(client_name, days_value="7", region="RU", plain=False):
-    rows = service.block_candidate_rows(client_name, days_value, region)
+def print_block_candidates(client_name, days_value="7", region="", plain=False):
+    region, rows = service.block_candidate_report(client_name, days_value, region)
     if plain:
         for row in rows:
             print("\t".join([
@@ -525,11 +525,11 @@ def print_block_candidates(client_name, days_value="7", region="RU", plain=False
                 activity_reports.top_items(row["ports"], limit=5),
                 row["lastSeen"],
                 row["sampleTarget"],
-                str(row["sourceEventId"]),
+                str(row["sourceEventId"] or ""),
             ]))
         return
     if not rows:
-        print(f"No GeoIP {region.upper()} candidates found for client: {client_name}")
+        print(f"No GeoIP {region} candidates found for client: {client_name}")
         return
     print_table(
         ["VALUE", "KIND", "EVENTS", "PORTS", "LAST SEEN"],

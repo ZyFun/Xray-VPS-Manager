@@ -365,17 +365,31 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT host FROM activity_alert_events"), [("203.0.113.7",)])
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(3,)])
 
-    def test_alert_only_geoip_has_no_block_or_exception_candidates(self):
-        """Текущее поведение, баг XR-REV-041. Для кандидатов недостаточно alert-log."""
+    def test_alert_only_geoip_supplies_block_and_exception_candidates(self):
+        """B7.6 исправляет XR-REV-041. При выключенной детализации оба списка берутся из alert-log."""
         self.cli("detail-mode", "off")
         self.access.write_bytes(ACCESS)
         self.assertIn("0 detailed, 5 counter updates, 3 alerts", self.cli("sync"))
         report = self.cli("geoip-risks", "7")
         self.assertIn("one.example", report)
         self.assertIn("geoip-warning-DE", report)
-        for region in ("RU", "DE"):
-            self.assertEqual(self.cli("block-candidates", "alice", "7", region, "--plain"), "")
-        self.assertEqual(self.cli("exception-candidates", "7", "--plain"), "")
+        ru = self.cli("block-candidates", "alice", "7", "RU", "--plain").splitlines()
+        self.assertCountEqual([line.split("\t")[0] for line in ru], ["one.example", "203.0.113.7"])
+        de = self.cli("block-candidates", "alice", "7", "DE", "--plain").splitlines()
+        self.assertEqual(len(de), 1)
+        values = de[0].split("\t")
+        self.assertEqual(values[:4], ["other.example", "domain", "1", "8443(1)"])
+        self.assertEqual(values[6:], [""])  # ID предупреждения нельзя передать как ID подробной записи.
+        candidates = self.cli("exception-candidates", "7", "--plain").splitlines()
+        self.assertCountEqual([line.split("\t")[0] for line in candidates],
+                              ["one.example", "203.0.113.7", "other.example"])
+        self.cli("exception-add", "*.example")
+        self.assertEqual(self.cli("exception-candidates", "7", "--plain").split("\t")[0], "203.0.113.7")
+        with runtime(self.box):
+            self.cli("block-add", values[0], "alice", "forever", "test", values[6])
+            self.assertEqual(self.sql("SELECT source_client_name, source_event_id FROM activity_blocklist"),
+                             [("alice", None)])
+            self.assertEqual(self.cli("block-candidates", "alice", "7", "DE", "--plain"), "")
 
     def test_exceptions_filter_reports_without_deleting_events(self):
         self.sync()
@@ -420,13 +434,17 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertIn("203.0.113.0/24\tcidr", rows)
 
     def test_legacy_bypass_only_candidate(self):
-        """Текущее поведение, баг XR-REV-068. Историческая запись только с bypass попадает в кандидаты."""
+        """B7.6 исправляет XR-REV-068 d. Одна метка bypass не повод для исключения или блокировки."""
         self.sync(LINES[2])
         # Формат старой записи без bypassTag. Современный sync сохраняет и GeoIP, и bypass.
         self.sql("""UPDATE activity_events SET raw_json=json_set(raw_json, '$.risks', json_array('xray-bypass:RU'))""")
         self.sql("INSERT INTO activity_event_risks(event_id, risk) VALUES (1, 'xray-bypass:RU')")
         candidates = self.cli("exception-candidates", "7", "--plain")
-        self.assertIn("dns.example\tdomain\t1\talice(1)\txray-bypass:RU(1)", candidates)
+        self.assertEqual(candidates, "")
+        self.assertEqual(self.cli("block-candidates", "alice", "7", "RU", "--plain"), "")
+        self.sql("INSERT INTO activity_event_risks(event_id, risk) VALUES (1, 'blocked')")
+        self.assertIn("dns.example\tdomain\t1\talice(1)\tblocked(1)\t",
+                      self.cli("exception-candidates", "7", "--plain"))
         self.cli("exception-add", "dns.example")
         self.assertEqual(self.cli("exception-candidates", "7", "--plain"), "")
 
