@@ -356,7 +356,6 @@ class ActivityDispatchTests(unittest.TestCase):
                 self.assertTrue(free_lock(box.paths.activity_lock))
                 return apply_config(*args, **kwargs)
 
-            box.processes.script({"systemctl try-restart xray.service": box.processes.ok()})
             with mock.patch.object(blocklist, "apply_xray_config", side_effect=apply) as applied:
                 for command in ("block-add sample.example alice forever test", "block-sync", "block-delete 1", "rotate-raw-logs"):
                     with self.subTest(command=command):

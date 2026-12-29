@@ -210,38 +210,28 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.paths.config.read_bytes(), config)
         self.assertEqual(self.box.processes.calls, [])
 
-    def test_rotation_drains_renames_compresses_then_restarts_once(self):
-        """Текущее поведение, баг XR-REV-018. Плановая ротация вызывает try-restart."""
+    def test_rotation_drains_and_compresses_without_restarting(self):
+        """XR-REV-018 исправлен. Оба открытых файла остаются у Xray без try-restart."""
         self.prepare()
         self.access.write_bytes(ACCESS)
         self.paths.error_log.write_bytes(ERROR)
         logs = [(path, path.stat().st_ino, path.read_bytes()) for path in (self.access, self.paths.error_log)]
-        access_inode = self.access.stat().st_ino
-        command = ("systemctl", "try-restart", "xray.service")
-
-        def at_restart(argv, **kwargs):
-            self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
-            self.assertEqual(self.sql("SELECT message FROM xray_error_events"), [("fixture warning",)])
-            retained, = self.access.parent.glob(".access.log.traffic-*.open")
-            self.assertEqual(retained.stat().st_ino, access_inode)
-            for path, inode, raw in logs:
-                self.assertIn((inode, len(raw)), self.sql("SELECT inode, offset FROM file_offsets WHERE path=?", str(path)))
-                self.assertNotEqual(path.stat().st_ino, inode)
-                self.assertEqual(path.read_bytes(), b"")
-                archive, = path.parent.glob(f"{path.name}.*.gz")
-                self.assertEqual(gzip.decompress(archive.read_bytes()), raw)
-            return self.box.processes.ok()
-
-        self.box.processes.script({command: at_restart})
         result = self.cli("rotate-raw-logs", "--due")
         self.assertLess(result.index("5 parsed"), result.index("Rotated raw logs: 2 files"))
-        self.assertIn("Xray try-restart completed.", result)
-        sealed, = self.access.parent.glob(".access.log.traffic-*.sealed")
-        self.assertEqual(sealed.stat().st_ino, access_inode)
-        self.assertEqual(sealed.read_bytes(), ACCESS)
+        self.assertNotIn("restart", result.lower())
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
+        self.assertEqual(self.sql("SELECT message FROM xray_error_events"), [("fixture warning",)])
+        for path, inode, raw in logs:
+            self.assertIn((inode, len(raw)), self.sql("SELECT inode, offset FROM file_offsets WHERE path=?", str(path)))
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(path.read_bytes(), b"")
+            archive, = path.parent.glob(f"{path.name}.*.gz")
+            self.assertEqual(gzip.decompress(archive.read_bytes()), raw)
+        reference, = self.access.parent.glob(".access.log.traffic-*.indexed")
+        self.assertTrue(reference.with_suffix(".index").exists())
         self.assertFalse(list(self.access.parent.glob(".access.log.traffic-*.open")))
         self.assertIn("not due yet", self.cli("rotate-raw-logs", "--due"))
-        self.assertEqual(self.box.processes.calls, [command])
+        self.assertEqual(self.box.processes.calls, [])
         self.assertIn("Duplicates: 5", self.cli("backfill", "all", DAY, DAY, "--apply", "--yes"))
 
     def test_backfill_and_report_use_utc_day(self):

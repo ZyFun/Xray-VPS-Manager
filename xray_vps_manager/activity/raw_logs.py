@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import os
 import re
-import shutil
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
@@ -14,8 +13,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Callable
 
-from xray_vps_manager.core import clock
-from xray_vps_manager.core.access_log_files import prepare_traffic_archive_removal, retain_traffic_archive
+from xray_vps_manager.core import clock, copytruncate
+from xray_vps_manager.core.access_log_files import discard_unrenamed_references, prepare_traffic_archive_removal
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.locks import traffic_lock
 from xray_vps_manager.core.paths import paths
@@ -83,7 +82,8 @@ def read_access_tail(path: Path, state: dict) -> Iterator[tuple[int, int, Iterat
             stack.push(partial(_close_access_log, handle))
             stat = os.fstat(handle.fileno())
             offset = int(state.get("offset") or 0)
-            if state.get("inode") != stat.st_ino or not 0 <= offset <= stat.st_size:
+            generation = copytruncate.active_generation(path, stat)
+            if state.get("inode") != generation or not 0 <= offset <= stat.st_size:
                 offset = 0
             handle.seek(offset)
         except FileNotFoundError:
@@ -91,7 +91,7 @@ def read_access_tail(path: Path, state: dict) -> Iterator[tuple[int, int, Iterat
             return
         except OSError as exc:
             raise AccessLogReadError(str(exc)) from exc
-        yield stat.st_ino, offset, _complete_lines(handle, stat.st_size - offset)
+        yield generation, offset, _complete_lines(handle, stat.st_size - offset)
 
 
 def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[str]:
@@ -186,9 +186,10 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
         session = nullcontext(connection) if connection is not None else database.session(database.database_path())
         with session as connection:
             state = _load_error_offset(connection)
+            generation = copytruncate.active_generation(error_log, stat)
             previous_inode = state.get("inode")
             previous_offset = int(state.get("offset") or 0)
-            offset = previous_offset if previous_inode == stat.st_ino and stat.st_size >= previous_offset else 0
+            offset = previous_offset if previous_inode == generation and stat.st_size >= previous_offset else 0
             with error_log.open("rb") as handle:
                 handle.seek(offset)
                 data = handle.read()
@@ -207,7 +208,7 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
                     connection,
                     {
                         "path": str(error_log),
-                        "inode": stat.st_ino,
+                        "inode": generation,
                         "offset": new_offset,
                         "updated": clock.utc_stamp(),
                     },
@@ -221,39 +222,21 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
 
 def _ensure_log_file(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.touch(exist_ok=True)
-    try:
-        shutil.chown(path, user="xray", group="xray")
-    except (LookupError, PermissionError):
-        pass
-    path.chmod(0o644)
-
-
-def _compress(path: Path) -> Path:
-    gz_path = path.with_suffix(path.suffix + ".gz")
-    with path.open("rb") as source, gzip.open(gz_path, "wb") as target:
-        shutil.copyfileobj(source, target)
-    path.unlink()
-    return gz_path
+    if path.exists():
+        return
+    owner = path.parent.stat()
+    with path.open("xb") as handle:
+        os.fchown(handle.fileno(), owner.st_uid, owner.st_gid)
+        os.fchmod(handle.fileno(), 0o644)
 
 
 def rotate_file(path: Path, stamp: str) -> Path | None:
     access = path == paths().access_log
-    guard = traffic_lock(purpose="rotate-access-log") if access else nullcontext()
-    with guard:
-        _ensure_log_file(path)
-        if path.stat().st_size == 0:
-            return None
-        rotated = path.with_name(f"{path.name}.{stamp}")
-        retained = retain_traffic_archive(path, stamp) if access else None
-        try:
-            path.rename(rotated)
-        except OSError:
-            if retained is not None:
-                retained.unlink()
-            raise
-        _ensure_log_file(path)
-    return _compress(rotated)
+    _ensure_log_file(path)
+    if access:
+        with traffic_lock(purpose="rotate-access-log"):
+            discard_unrenamed_references(path)
+    return copytruncate.rotate(path, stamp, indexed=access)
 
 
 def _rotated_files(path: Path) -> list[Path]:
@@ -331,6 +314,7 @@ def prune_rotated_logs(path: Path, retention_days: int, now: datetime | None = N
     access = path == paths().access_log
     guard = traffic_lock(purpose="prune-access-archives") if access else nullcontext()
     with guard:
+        copytruncate.require_stable(path)
         for item in _rotated_files(path):
             try:
                 if not item.is_file() or item.stat().st_mtime >= cutoff:

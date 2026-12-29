@@ -5,18 +5,20 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
+from xray_vps_manager.core import copytruncate
 from xray_vps_manager.core.fs import LineBatch, complete_line_batch, read_line_batch, remove_path
-from xray_vps_manager.core.indexed_gzip import IndexedGzip, publish_indexed_gzip, release_raw_contents, write_indexed_gzip
+from xray_vps_manager.core.indexed_gzip import BLOCK_SIZE, IndexedGzip, publish_indexed_gzip, release_raw_contents, write_indexed_gzip
 from xray_vps_manager.core.locks import traffic_lock
 
 
 TRAFFIC_LOG_READ_LIMIT = 1024 * 1024
 _ARCHIVE_OPEN = ".open"
 _ARCHIVE_SEALED = ".sealed"
+_ARCHIVE_INDEXED = ".indexed"
 
 
 def traffic_archives(path: Path) -> list[Path]:
-    pattern = re.compile(rf"\.{re.escape(path.name)}\.traffic-\d{{8}}-\d{{12}}Z\.(open|sealed)")
+    pattern = re.compile(rf"\.{re.escape(path.name)}\.traffic-\d{{8}}-\d{{12}}Z\.(open|sealed|indexed)")
     return sorted(item for item in path.parent.glob(f".{path.name}.traffic-*") if pattern.fullmatch(item.name))
 
 
@@ -41,32 +43,42 @@ def _unrenamed_references(path: Path, archives: list[Path]) -> set[Path]:
 
 
 def rotated_traffic_archives(path: Path) -> list[Path]:
-    """Архивы, для которых исходный журнал уже переименован."""
+    """Завершённые поколения и прежние архивы после rename."""
+    copytruncate.require_stable(path)
     archives = traffic_archives(path)
     unrenamed = _unrenamed_references(path, archives)
     return [archive for archive in archives if archive not in unrenamed]
 
 
-def next_traffic_archive_stamp(path: Path, now: datetime) -> str:
+def next_traffic_archive_stamp(path: Path, now: datetime, *others: Path) -> str:
     """Выбрать имя позже любого ожидающего архива, в том числе после перевода часов."""
-    stamp_format = "%Y%m%d-%H%M%S%fZ"
-    archives = traffic_archives(path)
-    if archives:
-        latest = datetime.strptime(archives[-1].stem.rsplit(".traffic-", 1)[1], stamp_format).replace(tzinfo=now.tzinfo)
+    stamp_format = copytruncate.STAMP_FORMAT
+    stamps = [item.stem.rsplit(".traffic-", 1)[1] for item in traffic_archives(path)]
+    for log in (path, *others):
+        if record := copytruncate.last_rotation(log):
+            stamps.append(record.stamp)
+    if stamps:
+        latest = datetime.strptime(max(stamps), stamp_format).replace(tzinfo=now.tzinfo)
         now = max(now, latest + timedelta(microseconds=1))
     while True:
         stamp = now.strftime(stamp_format)
-        if not any(path.with_name(f"{path.name}.{stamp}{suffix}").exists() for suffix in ("", ".gz")):
+        names = [log.with_name(f"{log.name}.{stamp}{suffix}") for log in (path, *others) for suffix in ("", ".gz")]
+        names.append(copytruncate.reference_path(path, stamp).with_suffix(".index"))
+        if not any(item.exists() or item.is_symlink() for item in names):
             return stamp
         now += timedelta(microseconds=1)
+
+
+def discard_unrenamed_references(path: Path) -> None:
+    for reference in _unrenamed_references(path, traffic_archives(path)):
+        reference.unlink(missing_ok=True)
 
 
 def retain_traffic_archive(path: Path, stamp: str) -> Path:
     """Сохранить inode при штатной ротации до дочитывания трафиком."""
     # Ротация держит traffic.lock. Если она прервалась до rename, сам журнал
     # остался на месте и его прежние временные ссылки можно безопасно убрать.
-    for reference in _unrenamed_references(path, traffic_archives(path)):
-        reference.unlink(missing_ok=True)
+    discard_unrenamed_references(path)
     archive = path.with_name(f".{path.name}.traffic-{stamp}{_ARCHIVE_OPEN}")
     archive.hardlink_to(path)
     return archive
@@ -97,10 +109,16 @@ def prepare_traffic_archive_removal(path: Path, archive: Path, cutoff: float) ->
     prefix = f".{path.name}.traffic-{stamp}"
     if path.with_name(prefix + _ARCHIVE_OPEN).exists():
         return False
+    indexed = path.with_name(prefix + _ARCHIVE_INDEXED)
+    if indexed.exists():
+        remove_traffic_archive(indexed)
+        return True
     reference = path.with_name(prefix + _ARCHIVE_SEALED)
     try:
         info = reference.stat()
     except FileNotFoundError:
+        # После прерывания remove_traffic_archive указатель мог уже исчезнуть.
+        reference.with_suffix(".index").unlink(missing_ok=True)
         return True
     # После сбоя рестарта Xray мог дописать данные уже после создания gzip.
     if info.st_size and info.st_mtime >= cutoff:
@@ -191,6 +209,24 @@ def _traffic_file_info(path: Path, candidate: Path) -> tuple[int, int, IndexedGz
         return None
     size = info.st_size
     index = candidate.with_suffix(".index")
+    if candidate == path:
+        return copytruncate.active_generation(path, info), size, None
+    if candidate.suffix == _ARCHIVE_INDEXED:
+        record = copytruncate.Generation.read(candidate)
+        compressed = _indexed_archive_path(path, candidate)
+        try:
+            archived = IndexedGzip.from_index(compressed, index)
+            index_inode = index.stat().st_ino
+            compressed_inode = compressed.stat().st_ino
+        except FileNotFoundError as exc:
+            # Отсутствие части очереди не равнозначно отсутствию активного журнала
+            # при выборе владельца счётчика во время удаления подключения.
+            raise OSError(f"Incomplete indexed log generation: {candidate}") from exc
+        if (candidate != copytruncate.reference_path(path, record.stamp)
+                or index_inode != record.index or archived.size != record.size
+                or archived.inode != record.compressed or compressed_inode != record.compressed):
+            raise OSError(f"Invalid indexed log generation: {candidate}")
+        return record.previous, record.size, archived
     # До фиксации индекса и освобождения блоков читается исходный файл.
     if candidate.suffix == _ARCHIVE_SEALED and size == 0 and index.exists():
         archived = IndexedGzip.from_index(_indexed_archive_path(path, candidate), index)
@@ -232,6 +268,8 @@ def read_traffic_batch(
         if info is None:
             continue
         candidate_inode, size, archived = info
+        if candidate_inode in generations:
+            raise OSError(f"Duplicate access log generation: {candidate}")
         generations[candidate_inode] = generation
         previous_size = previous_extents.get(candidate_inode, 0)
         if candidate == source:
@@ -243,20 +281,25 @@ def read_traffic_batch(
             horizon = (candidate_inode, size)
     # Следующий архив создаётся только для непустого файла. Он или запись
     # в активном журнале подтверждает, что Xray сменил старый inode.
-    sealed = source.suffix == _ARCHIVE_SEALED or len(archives) > 1 or bool(
+    sealed = source.suffix in (_ARCHIVE_SEALED, _ARCHIVE_INDEXED) or len(archives) > 1 or bool(
         archives and horizon and generations[horizon[0]] == len(archives) and horizon[1] > 0,
     )
     inode = state.get("inode")
     offset = 0 if inode in truncated_inodes else int(state.get("offset", 0) or 0)
     if indexed is None:
-        batch = read_line_batch(source, inode=inode, offset=offset, limit=limit, sealed=sealed,
-                                previous_extent=source_extent)
+        batch = read_line_batch(
+            source, inode=inode, offset=offset, limit=limit, sealed=sealed, previous_extent=source_extent,
+            identify=copytruncate.active_generation if source == path else None,
+        )
     else:
-        source_inode = source.stat().st_ino
+        source_inode = source_extent[0]
         if inode != source_inode or not 0 <= offset <= indexed.size:
             offset = 0
         lookbehind = bool(offset)
-        raw, budget = indexed.read_window(offset - lookbehind, limit)
+        start = offset - lookbehind
+        # Маленькая порция может начинаться дальше своего размера внутри блока.
+        # Даже с префиксом распаковываем не более 1 МиБ.
+        raw, budget = indexed.read_window(start, min(TRAFFIC_LOG_READ_LIMIT, limit + start % BLOCK_SIZE))
         batch = complete_line_batch(
             raw[lookbehind:], inode=source_inode, offset=offset, budget=budget - lookbehind,
             end_of_file=indexed.size, starts_at_line=not lookbehind or raw[:1] == b"\n", sealed=True,

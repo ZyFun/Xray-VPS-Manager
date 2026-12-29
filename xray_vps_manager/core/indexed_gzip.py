@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import gzip
+import hashlib
 import os
 from pathlib import Path
 from struct import Struct
@@ -15,21 +16,48 @@ _OFFSET = Struct("!Q")
 
 def write_indexed_gzip(source: Path, compressed: Path, index: Path, *, size: int) -> None:
     """Записать во временные файлы gzip и смещения его блоков."""
-    with source.open("rb") as raw, compressed.open("xb") as target, index.open("xb") as offsets:
-        offsets.write(_HEADER.pack(os.fstat(target.fileno()).st_ino, size))
-        remaining = size
-        while remaining:
-            wanted = min(remaining, BLOCK_SIZE)
-            data = raw.read(wanted)
-            if len(data) != wanted:
-                raise OSError(f"Log size changed while compressing {source}")
-            offsets.write(_OFFSET.pack(target.tell()))
+    with source.open("rb") as raw:
+        copy_indexed_gzip(raw, compressed, index, size=size)
+
+
+def copy_indexed_gzip(
+    raw, compressed: Path | str, index: Path | str, *, size: int | None = None, opener=None,
+) -> bytes:
+    """Для живого дескриптора дочитать дописанное до EOF, сохраняя шаг индекса."""
+    checksum = hashlib.sha256()
+
+    def write_offset():
+        value = _OFFSET.pack(target.tell())
+        checksum.update(value)
+        offsets.write(value)
+
+    with open(compressed, "xb", opener=opener) as target, open(index, "xb", opener=opener) as offsets:
+        offsets.write(bytes(_HEADER.size))
+        copied = 0
+        while size is None or copied < size:
+            wanted = BLOCK_SIZE if size is None else min(size - copied, BLOCK_SIZE)
+            data = bytearray()
+            while len(data) < wanted:
+                part = raw.read(wanted - len(data))
+                if not part:
+                    if size is not None:
+                        raise OSError("Log size changed while compressing")
+                    break
+                data.extend(part)
+            if not data:
+                break
+            write_offset()
             target.write(gzip.compress(data, compresslevel=6, mtime=0))
-            remaining -= len(data)
-        offsets.write(_OFFSET.pack(target.tell()))
+            copied += len(data)
+            if len(data) < wanted:
+                break
+        write_offset()
+        offsets.seek(0)
+        offsets.write(_HEADER.pack(os.fstat(target.fileno()).st_ino, copied))
         for handle in (target, offsets):
             handle.flush()
             os.fsync(handle.fileno())
+    return checksum.digest()
 
 
 def publish_indexed_gzip(
@@ -77,6 +105,26 @@ class IndexedGzip:
             raise OSError(f"Invalid gzip index header: {index}")
         inode, size = _HEADER.unpack(header)
         return cls(archive, index, inode, size)
+
+    def validate_layout(self, expected_digest: bytes) -> None:
+        checksum = hashlib.sha256()
+        blocks = (self.size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        with self.index.open("rb") as offsets:
+            offsets.seek(_HEADER.size)
+            if self._read_offset(offsets) != 0:
+                raise OSError(f"Invalid first gzip offset: {self.index}")
+            previous = 0
+            checksum.update(_OFFSET.pack(previous))
+            for _ in range(blocks):
+                current = self._read_offset(offsets)
+                if not 0 < current - previous <= BLOCK_SIZE + 256:
+                    raise OSError(f"Invalid gzip block size: {self.index}")
+                checksum.update(_OFFSET.pack(current))
+                previous = current
+            if previous != self.archive.stat().st_size or offsets.read(1):
+                raise OSError(f"Invalid final gzip offset: {self.index}")
+            if checksum.digest() != expected_digest:
+                raise OSError(f"Changed gzip block offsets: {self.index}")
 
     def read_window(self, start: int, limit: int) -> tuple[bytes, int]:
         """Учитывает в лимите распаковку начала блока до запрошенной позиции."""

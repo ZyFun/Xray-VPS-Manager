@@ -11,7 +11,7 @@ import tracemalloc
 import unittest
 from unittest import mock
 
-from xray_vps_manager.core import access_log_files, clock, indexed_gzip
+from xray_vps_manager.core import access_log_files, clock, copytruncate, indexed_gzip
 from tests.support.sandbox import Sandbox
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import clients as sqlite_clients
@@ -432,7 +432,17 @@ class TrafficSyncGoldenTests(unittest.TestCase):
         self.assertEqual(self.sandbox.state(), EXPECTED_AFTER_RUN3)
 
 
-TRY_RESTART = ("systemctl", "try-restart", "xray.service")
+def legacy_archive(path, *, sealed=False):
+    """XR-REV-018. Собрать прежнюю очередь после rename без запуска устаревшей ротации."""
+    stamp = access_log_files.next_traffic_archive_stamp(path, REPORT_TIME)
+    ref = access_log_files.retain_traffic_archive(path, stamp)
+    path.unlink()
+    path.touch()
+    copytruncate.archive_path(path, stamp).write_bytes(gzip.compress(ref.read_bytes()))
+    if sealed:
+        access_log_files.seal_traffic_archives(path)
+        ref = ref.with_suffix(".sealed")
+    return ref
 
 
 class TrafficT5Tests(unittest.TestCase):
@@ -643,7 +653,6 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         filler = b"x" * 63 + b"\n"
         path.write_bytes(filler * 20)
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0):
             self.assertEqual(rotation.rotate_raw_logs(log=lambda _: None), 0)
         archive, = access_log_files.traffic_archives(path)
@@ -651,6 +660,7 @@ class TrafficT5Tests(unittest.TestCase):
         return path, archive
 
     def test_truncation_while_reading_archive_keeps_legacy_owner_from_old_contents(self) -> None:
+        """XR-REV-018. Границы и курсор относятся к поколению, независимо от inode указателя."""
         path, archive = self._start_queued_truncation()
         with closing(self.sandbox.open()) as connection, connection:
             connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
@@ -662,13 +672,13 @@ class TrafficT5Tests(unittest.TestCase):
             self.sandbox.run(RUN2, stats)
             with closing(self.sandbox.open()) as connection:
                 pending = sqlite_traffic.get_pending_access(connection)
-            self.assertEqual(pending["legacyHorizons"]["alice"], [old.st_ino, old.st_size])
+            self.assertEqual(pending["legacyHorizons"]["alice"], [copytruncate.active_generation(path, old), old.st_size])
 
             path.write_bytes(accepted)
             self.assertEqual(path.stat().st_ino, old.st_ino)
             self.sandbox.run(RUN3, stats)
             self.assertTrue(archive.exists())
-            self.assertEqual(self.access_log_state()["inode"], archive.stat().st_ino)
+            self.assertEqual(self.access_log_state()["inode"], copytruncate.Generation.read(archive).previous)
             for _ in range(6):
                 self.sandbox.run(RUN3, stats)
 
@@ -925,7 +935,85 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9],
                          ("2026-10-20T22:46:00Z", "traffic", "2026-10-20T22:36:24Z"))
 
+    def test_copytruncate_without_database_preserves_legacy_ownership_and_history(self):
+        with closing(self.sandbox.open()) as connection, connection:
+            connection.execute("DELETE FROM credential_traffic_totals WHERE client_name = 'alice'")
+            connection.execute("DELETE FROM credential_traffic_history WHERE client_name = 'alice'")
+        path = self.box.paths.access_log
+        filler = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(filler * 5 + accepted)
+        stats = {ALICE_VLESS: (3, 4), ALICE_TROJAN: (5, 7)}
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 400):
+            self.sandbox.run(RUN1, {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)})
+            original = self.access_log_state()
+            db = self.sandbox.db_path
+            offline = db.rename(db.with_suffix(".offline"))
+            try:
+                for _ in range(2):
+                    self.assertEqual(rotation.rotate_raw_logs(), 1)
+                    self.assertFalse(db.exists())
+                    path.write_bytes(filler * 7)
+            finally:
+                offline.rename(db)
+            self.assertEqual(self.access_log_state(), original)
+            self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
+            with mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse:
+                for _ in range(14):
+                    self.sandbox.run(RUN3, stats)
+                self.assertEqual(parse.call_count, 20 - original["offset"] // len(filler))
+                self.assertEqual(parse.call_args_list.count(mock.call(accepted.decode())), 1)
+        self.assertEqual(access_log_files.traffic_archives(path), [])
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][2:6], (10_023, 20_031, 8, 11))
+        totals = {row[1]: row[3:5] for row in self.sandbox.rows("credential_traffic_totals") if row[0] == "alice"}
+        self.assertEqual(totals, {"trojan-tls": (10_020, 20_027), "vless-reality": (3, 4)})
+        # Первый замер и сброс Stats API попали в разные часы зоны менеджера.
+        history = self.sandbox.rows("traffic_history")
+        self.assertIn(("alice", "2026-10-21", 1, 15, 20), history)
+        self.assertIn(("alice", "2026-10-21", 2, 8, 11), history)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
+        with closing(self.sandbox.open()) as connection:
+            self.assertEqual(sqlite_traffic.get_pending_access(connection), {})
+
+    def test_pending_online_windows_remain_separate_across_rotations(self):
+        path = self.box.paths.access_log
+        filler = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
+        accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
+        path.write_bytes(filler * 4 + accepted)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
+            self.sandbox.run(RUN2, {ALICE_VLESS: (100, 200), ALICE_TROJAN: (11, 21)})
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
+            path.write_bytes(filler * 6)
+            stats = {ALICE_VLESS: (100, 200), ALICE_TROJAN: (12, 22)}
+            self.sandbox.run(RUN2 + timedelta(minutes=1), stats)
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
+            self.sandbox.run(RUN3, stats)
+            self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:8], ("2026-10-20T22:36:24Z", "access-log"))
+            for _ in range(6):
+                self.sandbox.run(RUN3, stats)
+        self.assertEqual(self.sandbox.rows("traffic_totals")[0][6:9],
+                         ("2026-10-20T22:46:00Z", "traffic", "2026-10-20T22:36:24Z"))
+
+    def test_partial_tail_is_never_joined_to_new_generation_and_retry_skips_consumed_bytes(self):
+        path = self.box.paths.access_log
+        first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
+        path.write_bytes(first + second[:-1])
+        stats = "statsquery-run1.json"
+        self.sandbox.run(RUN2, stats)
+        self.assertEqual(self.access_log_state()["offset"], len(first))
+        self.assertEqual(rotation.rotate_raw_logs(), 0)
+        path.write_bytes(second + first * 3)
+        with mock.patch.object(accesslog, "parse_access_line", wraps=accesslog.parse_access_line) as parse:
+            with mock.patch.object(traffic_sync, "remove_traffic_archive", side_effect=OSError("interrupted")):
+                self.sandbox.run(RUN3, stats)
+            self.assertEqual(self.access_log_state()["offset"], len(first) + len(second) - 1)
+            for _ in range(3):
+                self.sandbox.run(RUN3, stats)
+            self.assertEqual(parse.call_args_list, [mock.call(line.decode()) for line in (second, first, first, first)])
+        self.assertEqual(self.access_log_state()["offset"], path.stat().st_size)
+
     def test_managed_rotation_preserves_unread_tail_and_late_append(self) -> None:
+        """XR-REV-018. Поздняя запись через старый дескриптор уже в новом поколении."""
         path = self.box.paths.access_log
         unknown = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
@@ -940,44 +1028,37 @@ class TrafficT5Tests(unittest.TestCase):
             self.sandbox.run(RUN1, "statsquery-run1.json")
             self.assertEqual(self.access_log_state()["offset"], len(unknown) * 2)
 
-            with path.open("ab") as old_xray_log:
-                def restart(argv, **kwargs):
-                    old_xray_log.write(second)
-                    old_xray_log.flush()
-                    return self.box.processes.ok()
-
-                self.box.processes.script({TRY_RESTART: restart})
+            with path.open("ab", buffering=0) as old_xray_log:
                 self.assertEqual(rotation.rotate_raw_logs(), 0)
-
-            self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 1)
+                old_xray_log.write(second)
+                old_xray_log.write(current)
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(path.read_bytes(), second + current)
             archive, = access_log_files.traffic_archives(path)
-            self.assertEqual(archive.stat().st_ino, inode)
-            path.write_bytes(current)
+            self.assertEqual(copytruncate.Generation.read(archive).previous, inode)
             self.sandbox.run(RUN2, "statsquery-run1.json")
-            self.assertTrue(archive.exists())
-            self.sandbox.run(RUN3, "statsquery-run1.json")
             self.assertFalse(archive.exists())
-            self.sandbox.run(RUN3, "statsquery-run1.json")
+            for _ in range(2):
+                self.sandbox.run(RUN3, "statsquery-run1.json")
         self.assertEqual(parse.call_args_list, [
             mock.call(line.decode()) for line in (unknown, unknown, first, second, current)
         ])
-        self.assertEqual(self.access_log_state()["inode"], path.stat().st_ino)
+        self.assertEqual(self.access_log_state()["inode"], copytruncate.active_generation(path, path.stat()))
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:51:24Z")
 
     def test_retry_rotation_compacts_each_inode_once_after_interruption_before_rename(self) -> None:
+        """XR-REV-018. Старая лишняя ссылка не должна войти в новую очередь."""
         path = self.box.paths.access_log
         earlier = b"earlier log record\n"
         later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         path.write_bytes(earlier)
         messages = []
-        self.box.processes.script({TRY_RESTART: [self.box.processes.result(1), self.box.processes.ok()]})
         with (
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
             mock.patch.object(rotation, "record_rotation_error"),
             mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
         ):
-            self.assertEqual(rotation.rotate_raw_logs(log=messages.append), 1)
-            previous, = access_log_files.traffic_archives(path)
+            previous = legacy_archive(path, sealed=True)
             path.write_bytes(later)
             old_inode = path.stat().st_ino
             stamp = access_log_files.next_traffic_archive_stamp(path, RUN3)
@@ -989,7 +1070,7 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertFalse(dangling.exists())
         references = access_log_files.traffic_archives(path)
         self.assertEqual(len(references), 2)
-        self.assertEqual(sum(item.stat().st_ino == old_inode for item in references), 1)
+        self.assertEqual(copytruncate.Generation.read(references[-1]).previous, old_inode)
         self.assertTrue(all(item.with_suffix(".index").exists() for item in references))
         payloads = [gzip.decompress(item.read_bytes()) for item in sorted(path.parent.glob(f"{path.name}.*.gz"))]
         self.assertEqual(payloads, [earlier, later])
@@ -1019,15 +1100,11 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
 
     def test_open_archive_is_drained_after_xray_resumes_writing_active_log(self) -> None:
+        """XR-REV-018. Проверяем совместимость со старым .open после неудачного рестарта."""
         path = self.box.paths.access_log
         first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         path.write_bytes(first)
-        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
-        with (
-            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(rotation, "record_rotation_error"),
-        ):
-            self.assertEqual(rotation.rotate_raw_logs(), 1)
+        legacy_archive(path)
         archive, = access_log_files.traffic_archives(path)
         self.sandbox.run(RUN2, "statsquery-run1.json")
         self.assertTrue(archive.exists())
@@ -1038,6 +1115,7 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][6], "2026-10-20T22:51:24Z")
 
     def test_legacy_horizon_stays_in_archive_when_xray_is_still_writing_to_it(self) -> None:
+        """XR-REV-018. Старый .open остаётся доступным для поздней записи."""
         path = self.box.paths.access_log
         other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         later = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
@@ -1048,12 +1126,7 @@ class TrafficT5Tests(unittest.TestCase):
         before = path.stat()
         stats = {ALICE_VLESS: (150, 260), ALICE_TROJAN: (125, 240)}
         with path.open("ab") as old_log, mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
-            self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
-            with (
-                mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
-                mock.patch.object(rotation, "record_rotation_error"),
-            ):
-                self.assertEqual(rotation.rotate_raw_logs(), 1)
+            legacy_archive(path)
             self.sandbox.run(RUN2, stats)
             with closing(self.sandbox.open()) as connection:
                 pending = sqlite_traffic.get_pending_access(connection)
@@ -1070,15 +1143,11 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(trojan[7:10], ("2026-10-20T22:36:24Z", "access-log", "2026-10-20T22:36:24Z"))
 
     def test_drained_open_archive_does_not_delay_stats_with_empty_active_log(self) -> None:
+        """XR-REV-018. Старая очередь .open обрабатывается до нового журнала."""
         path = self.box.paths.access_log
         other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         path.write_bytes(other * 4)
-        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
-        with (
-            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(rotation, "record_rotation_error"),
-        ):
-            self.assertEqual(rotation.rotate_raw_logs(), 1)
+        legacy_archive(path)
         stats = {ALICE_VLESS: (101, 201), ALICE_TROJAN: (10, 20)}
         with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310):
             self.sandbox.run(RUN2, stats)
@@ -1089,9 +1158,9 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(len(access_log_files.traffic_archives(path)), 1)
 
     def test_two_rotations_at_same_time_keep_both_unread_logs(self) -> None:
+        """XR-REV-018. Оба поколения доступны раздельно в gzip."""
         path = self.box.paths.access_log
         first, second = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
             mock.patch.object(rotation, "datetime", wraps=datetime) as wall_time,
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
@@ -1101,7 +1170,9 @@ class TrafficT5Tests(unittest.TestCase):
                 path.write_bytes(line)
                 self.assertEqual(rotation.rotate_raw_logs(), 0)
 
-        self.assertEqual([archive.read_bytes() for archive in access_log_files.traffic_archives(path)], [first, second])
+        self.assertEqual([gzip.decompress(item.read_bytes()) for item in sorted(path.parent.glob("access.log.*.gz"))],
+                         [first, second])
+        self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
         self.assertEqual(len(list(path.parent.glob(f"{path.name}.*.gz"))), 2)
         self.sandbox.run(RUN3, "statsquery-run1.json")
         self.sandbox.run(RUN3, "statsquery-run1.json")
@@ -1109,17 +1180,13 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:36:24Z")
 
     def test_second_open_archive_allows_first_to_be_drained_with_empty_live_log(self) -> None:
+        """XR-REV-018. Оба .open остались от прежних ротаций."""
         path = self.box.paths.access_log
         first = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         later = first.replace(b"22:36:24", b"22:51:24")
-        self.box.processes.script({TRY_RESTART: self.box.processes.result(1)})
-        with (
-            mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
-            mock.patch.object(rotation, "record_rotation_error"),
-        ):
-            for line in (first, later):
-                path.write_bytes(line)
-                self.assertEqual(rotation.rotate_raw_logs(), 1)
+        for line in (first, later):
+            path.write_bytes(line)
+            legacy_archive(path)
 
         self.assertEqual(len(access_log_files.traffic_archives(path)), 2)
         self.sandbox.run(RUN3, "statsquery-run1.json")
@@ -1131,7 +1198,6 @@ class TrafficT5Tests(unittest.TestCase):
         path = self.box.paths.access_log
         other = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
         accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
             mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 310),
@@ -1159,6 +1225,7 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertEqual(self.sandbox.rows("traffic_totals")[0][8], "2026-10-20T22:51:24Z")
 
     def test_compacted_archive_resumes_at_original_offset_under_read_limit(self) -> None:
+        """XR-REV-018. Индекс хранит позицию прежнего поколения сразу после ротации."""
         path = self.box.paths.access_log
         limit = traffic_sync.ACCESS_LOG_READ_LIMIT
         filler = (FIXTURES / "access-prefix.log").read_bytes().splitlines(keepends=True)[1]
@@ -1197,7 +1264,6 @@ class TrafficT5Tests(unittest.TestCase):
             self.sandbox.run(RUN2, "statsquery-run1.json")
             offset = self.access_log_state()["offset"]
             self.assertGreater(offset, limit - len(filler))
-            self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
             with (
                 mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", limit),
                 mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
@@ -1207,7 +1273,9 @@ class TrafficT5Tests(unittest.TestCase):
             reference, = access_log_files.traffic_archives(path)
             compressed, = path.parent.glob(f"{path.name}.*.gz")
             index = reference.with_suffix(".index")
-            self.assertEqual((reference.stat().st_ino, reference.stat().st_size), (inode, 0))
+            self.assertEqual(copytruncate.Generation.read(reference).previous, inode)
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertNotEqual(reference.stat().st_ino, inode)
             self.assertEqual(gzip.decompress(compressed.read_bytes()), contents)
             self.assertTrue(index.exists())
             self.assertEqual(self.access_log_state()["offset"], offset)
@@ -1230,7 +1298,6 @@ class TrafficT5Tests(unittest.TestCase):
     def test_retention_removes_both_index_and_reference_to_expired_compressed_archive(self) -> None:
         path = self.box.paths.access_log
         path.write_bytes((FIXTURES / "access-tail.log").read_bytes())
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
             mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
@@ -1255,13 +1322,13 @@ class TrafficT5Tests(unittest.TestCase):
         self._check_recent_append_retention(compact=True)
 
     def _check_recent_append_retention(self, *, compact: bool) -> None:
+        """XR-REV-018. Старую .open закрывает сама ротация только после записи в новый журнал."""
         path = self.box.paths.access_log
         first = b"old log line\n"
         path.write_bytes(first)
         accepted = (FIXTURES / "access-tail.log").read_bytes().splitlines(keepends=True)[0]
         now = raw_logs.datetime.now(timezone.utc)
         expired = (now - timedelta(days=2)).timestamp()
-        self.box.processes.script({TRY_RESTART: [self.box.processes.result(1), self.box.processes.ok()]})
         with (
             path.open("ab") as writer,
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
@@ -1271,17 +1338,23 @@ class TrafficT5Tests(unittest.TestCase):
                 rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0 if compact else rotation.MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES,
             ),
         ):
-            self.assertEqual(rotation.rotate_raw_logs(), 1)
-            oldest, = access_log_files.traffic_archives(path)
+            oldest = legacy_archive(path)
             compressed, = path.parent.glob(f"{path.name}.*.gz")
             os.utime(compressed, (expired, expired))
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
+            self.assertTrue(oldest.exists())
+            self.assertTrue(compressed.exists())
             writer.write(accepted)
             writer.flush()
             os.utime(oldest, (now.timestamp(),) * 2)
             source_mtime = oldest.stat().st_mtime_ns
+            path.write_bytes(b"new generation\n")
             self.assertEqual(rotation.rotate_raw_logs(), 0)
 
-        sealed, = access_log_files.traffic_archives(path)
+        sealed, current = access_log_files.traffic_archives(path)
+        self.assertEqual(current.suffix, ".indexed")
+        new_archive = next(item for item in path.parent.glob(f"{path.name}.*.gz") if item != compressed)
+        os.utime(new_archive, ((now + timedelta(days=2)).timestamp(),) * 2)
         self.assertEqual(sealed.suffix, ".sealed")
         self.assertTrue(compressed.exists())
         if compact:
@@ -1299,16 +1372,17 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertFalse(compressed.exists())
 
     def test_compaction_releases_only_enough_closed_archives_to_meet_queue_limit(self) -> None:
+        """XR-REV-018. Порог применим к старым закрытым файлам."""
         path = self.box.paths.access_log
         contents = (FIXTURES / "access-tail.log").read_bytes()
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
             mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", len(contents)),
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
         ):
             for _ in range(2):
                 path.write_bytes(contents)
-                self.assertEqual(rotation.rotate_raw_logs(), 0)
+                legacy_archive(path, sealed=True)
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
 
         oldest, newest = access_log_files.traffic_archives(path)
         self.assertEqual(oldest.stat().st_size, 0)
@@ -1317,11 +1391,12 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertFalse(newest.with_suffix(".index").exists())
 
     def test_compaction_failure_preserves_raw_queue_and_cleans_staging(self) -> None:
+        """XR-REV-018. Несжатая очередь возможна только после старой ротации."""
         path = self.box.paths.access_log
         contents = (FIXTURES / "access-tail.log").read_bytes()
         path.write_bytes(contents)
+        legacy_archive(path, sealed=True)
         messages = []
-        self.box.processes.script({TRY_RESTART: self.box.processes.ok()})
         with (
             mock.patch.object(rotation, "MAX_UNCOMPRESSED_TRAFFIC_ARCHIVES", 0),
             mock.patch.object(rotation, "drain_logs_before_rotation", return_value=0),
