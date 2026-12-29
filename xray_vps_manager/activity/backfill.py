@@ -12,7 +12,8 @@ from typing import Any
 from xray_vps_manager.activity import bypass as activity_bypass
 from xray_vps_manager.activity import clients as activity_clients
 from xray_vps_manager.activity import settings
-from xray_vps_manager.core import clock
+from xray_vps_manager.core import clock, copytruncate
+from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
@@ -201,6 +202,10 @@ def run_backfill(
     end: date,
     apply: bool = False,
 ) -> dict[str, Any]:
+    try:
+        copytruncate.require_stable(paths().access_log)
+    except OSError as exc:
+        raise StateError(str(exc)) from exc
     files = access_log_files()
     stats: dict[str, Any] = {
         "target": client_name,

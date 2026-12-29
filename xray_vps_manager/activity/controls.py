@@ -12,7 +12,7 @@ from xray_vps_manager.activity import sync
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
 from xray_vps_manager.core import clock, process, settings as core_settings
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import ConflictError, ValidationError
+from xray_vps_manager.core.errors import ConflictError, StateError, ValidationError
 from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -198,13 +198,16 @@ def risk_limit_rows() -> list[list[object]]:
 @activity_lock(purpose="enable")
 def enable_activity() -> list[str]:
     repository.ensure_dirs()
+    db = load_activity_db()
+    try:
+        sync.initialize_access_offset(db)
+    except OSError as exc:
+        raise StateError(f"Cannot read access log position: {exc}") from exc
     set_enabled(True)
     repository.set_detail_mode_for_write(DETAIL_MODE_ALL)
-    db = load_activity_db()
     db["enabled"] = True
     db["detailMode"] = DETAIL_MODE_ALL
     db["retentionDays"] = settings.retention_days()
-    sync.initialize_access_offset(db)
     repository.save_activity_db(db)
     messages = [
         "Activity log parsing enabled.",

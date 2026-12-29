@@ -18,27 +18,34 @@ from xray_vps_manager.activity import raw_logs, rotation
 from xray_vps_manager.activity import settings as activity_settings
 from xray_vps_manager.activity import sync as activity_sync
 from xray_vps_manager.commands import activity as activity_command
+from xray_vps_manager.core import copytruncate
 from xray_vps_manager.core.errors import LockTimeout
 from xray_vps_manager.db import database
 
 
 class ActivityRawLogsTests(unittest.TestCase):
-    def test_raw_log_restart_holds_manager_lock(self) -> None:
+    def test_copytruncate_holds_manager_activity_and_traffic_locks(self) -> None:
+        """XR-REV-018. Проверяем блокировки при публикации поколения вместо рестарта."""
         with Sandbox() as box:
             def pre_sync(*args, **kwargs):
                 self.assertFalse(lock_is_free(box.paths.manager_lock))
                 self.assertFalse(lock_is_free(box.paths.activity_lock))
                 return 0
 
-            def try_restart(*args, **kwargs):
+            box.paths.access_log.write_bytes(b"access\n")
+            publish = copytruncate._publish
+
+            def checked_publish(*args):
                 self.assertFalse(lock_is_free(box.paths.manager_lock))
                 self.assertFalse(lock_is_free(box.paths.activity_lock))
-                return box.processes.ok()
+                self.assertFalse(lock_is_free(box.paths.traffic_lock))
+                publish(*args)
 
-            box.processes.script({("systemctl", "try-restart", "xray.service"): try_restart})
-            with mock.patch.object(rotation, "drain_logs_before_rotation", side_effect=pre_sync):
+            with mock.patch.object(rotation, "drain_logs_before_rotation", side_effect=pre_sync), \
+                    mock.patch.object(copytruncate, "_publish", side_effect=checked_publish) as published:
                 result = box.run_cli("activity", "rotate-raw-logs")
                 self.assertEqual(result.exit_code, 0, result.stdout)
+            published.assert_called_once()
             self.assertTrue(lock_is_free(box.paths.manager_lock))
 
     def test_cli_waits_for_manager_before_locking_activity_and_reading_logs(self) -> None:
@@ -58,7 +65,6 @@ class ActivityRawLogsTests(unittest.TestCase):
                 self.assertEqual(access.read_text(), "before\nduring manager lock wait\n")
                 return 0
 
-            box.processes.script({("systemctl", "try-restart", "xray.service"): box.processes.ok()})
             with mock.patch.object(rotation, "drain_logs_before_rotation", side_effect=pre_sync) as drain, \
                     mock.patch.object(rotation, "manager_lock", side_effect=wait_for_manager):
                 result = box.run_cli("activity", "rotate-raw-logs")
@@ -140,19 +146,18 @@ class ActivityRawLogsTests(unittest.TestCase):
         self.assertIn("Unit=xray-raw-log-rotate.service", unit)
 
     def test_rotate_raw_logs_rotates_with_warning_and_fails_when_pre_sync_fails(self) -> None:
+        """XR-REV-018. Ошибка pre-sync оставляет код 1 и архив без рестарта."""
         messages: list[str] = []
-        command = ("systemctl", "try-restart", "xray.service")
         with Sandbox(now="2026-06-12T12:00:00Z", tz="UTC") as box:
             box.paths.access_log.write_text("access\n")
             box.paths.error_log.write_text("error\n")
-            box.processes.script({command: box.processes.ok()})
             with mock.patch.object(rotation, "drain_logs_before_rotation", return_value=1):
                 result = rotation.rotate_raw_logs(only_if_due=True, log=messages.append)
             state = rotation._load_state()
             access_archive, = box.paths.log_dir.glob("access.log.*.gz")
             error_archive, = box.paths.log_dir.glob("error.log.*.gz")
             self.assertEqual(state["lastRotatedFiles"], [str(access_archive), str(error_archive)])
-            self.assertEqual(box.processes.calls, [command])
+            self.assertEqual(box.processes.calls, [])
             self.assertEqual(state["lastRunDate"], "2026-06-12")
 
         self.assertEqual(result, 1)
@@ -182,6 +187,7 @@ class ActivityRawLogsTests(unittest.TestCase):
                 self.assertTrue(any(message.startswith("ERROR: raw log rotation pre-sync failed") for message in messages))
 
     def test_failed_second_batch_still_rotates_and_keeps_first_offset(self) -> None:
+        """XR-REV-018. Ошибка pre-sync оставляет код 1 и архив без рестарта."""
         with Sandbox() as box:
             self.assertEqual(box.run_cli("activity", "detail-mode", "all").exit_code, 0)
             prefix = b"skip\n" * (activity_sync.BATCH_SIZE - 1) + LINES[0]
@@ -194,16 +200,14 @@ class ActivityRawLogsTests(unittest.TestCase):
                     WHEN NEW.name = 'activity-access-log'
                     BEGIN SELECT RAISE(ABORT, 'second offset'); END
                 """)
-            command = ("systemctl", "try-restart", "xray.service")
-            box.processes.script({command: box.processes.ok()})
 
             result = box.run_cli("activity", "rotate-raw-logs", "--due")
 
             self.assertEqual(result.exit_code, 1)
             self.assertIn("second offset", result.stdout)
             self.assertIn("rotating anyway", result.stdout)
-            self.assertIn("Xray try-restart completed.", result.stdout)
-            self.assertEqual(box.processes.calls, [command])
+            self.assertNotIn("restart", result.stdout)
+            self.assertEqual(box.processes.calls, [])
             self.assertEqual(box.paths.access_log.read_bytes(), b"")
             archive, = box.paths.log_dir.glob("access.log.*.gz")
             self.assertEqual(gzip.decompress(archive.read_bytes()), content)
@@ -219,29 +223,28 @@ class ActivityRawLogsTests(unittest.TestCase):
                 self.assertTrue(error["raw_line"].endswith("; rotation continues"))
                 self.assertEqual(error["event_count"], 1)
 
-    def test_restart_failure_records_both_streams_or_fallback_and_leaves_archive_open(self) -> None:
-        command = ("systemctl", "try-restart", "xray.service")
-        fallback = "systemctl try-restart xray.service failed"
-        for stdout, stderr, detail in ((" out\n", "err\n", "out\nerr"), ("", "", fallback)):
-            with self.subTest(detail=detail), Sandbox() as box:
-                box.paths.access_log.write_bytes(b"line\n")
-                box.processes.script({command: box.processes.result(1, stdout, stderr)})
+    def test_copy_failure_keeps_diagnostics_and_rotation_due(self) -> None:
+        """XR-REV-018. Статус показывает ошибку записи архива, перезапуск исключён."""
+        with Sandbox() as box:
+            box.paths.access_log.write_bytes(b"line\n")
+            rotation._save_state({"lastRestartOk": True})
+            with mock.patch.object(copytruncate, "_publish", side_effect=OSError("archive full")):
                 result = box.run_cli("activity", "rotate-raw-logs", "--due")
-                self.assertEqual(result.exit_code, 1)
-                self.assertIn("ERROR: Xray try-restart failed.", result.stdout)
-                self.assertEqual(box.processes.calls, [command])
-                self.assertIsNone(box.processes.requests[0][1].get("timeout"))
-                state = rotation._load_state()
-                self.assertIs(state["lastRestartOk"], False)
-                self.assertEqual(state["lastError"], detail)
-                with database.session() as conn:
-                    row, = conn.execute("SELECT source, component, message, raw_line FROM xray_error_events")
-                    self.assertEqual(tuple(row), ("manager", "xray-logrotate", fallback, detail))
-                opened, = box.paths.log_dir.glob(".access.log.traffic-*.open")
-                self.assertEqual(opened.read_bytes(), b"line\n")
-                self.assertIn(detail, box.run_cli("activity", "raw-logs").stdout)
-                self.assertIn("not due yet", box.run_cli("activity", "rotate-raw-logs", "--due").stdout)
-                self.assertEqual(box.processes.calls, [command])
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn("archive full", result.stdout)
+            self.assertEqual(box.processes.calls, [])
+            self.assertEqual(rotation._load_state()["lastError"], "archive full")
+            with database.session() as conn:
+                row, = conn.execute("SELECT source, component, message, raw_line FROM xray_error_events")
+                self.assertEqual(tuple(row), ("manager", "xray-logrotate", "raw log rotation failed", "archive full"))
+            status = box.run_cli("activity", "raw-logs").stdout
+            self.assertIn("archive full", status)
+            self.assertNotIn("Last restart", status)
+            self.assertTrue(rotation.rotation_due()[0])
+            self.assertEqual(box.paths.access_log.read_bytes(), b"line\n")
+            self.assertEqual(box.run_cli("activity", "rotate-raw-logs", "--due").exit_code, 0)
+            self.assertNotIn("lastRestartOk", rotation._load_state())
+            self.assertNotIn("lastError", rotation._load_state())
 
     def test_raw_log_archive_rows_lists_access_and_error_archives(self) -> None:
         with Sandbox() as box:

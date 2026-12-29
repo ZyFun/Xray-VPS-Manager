@@ -14,7 +14,7 @@ from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
 from xray_vps_manager.clients import repository as client_repository
-from xray_vps_manager.core import clock
+from xray_vps_manager.core import clock, copytruncate
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -59,7 +59,7 @@ def initialize_access_offset(db: dict) -> None:
         stat = access_log.stat()
         state.update({
             "path": str(access_log),
-            "inode": stat.st_ino,
+            "inode": copytruncate.active_generation(access_log, stat),
             "offset": stat.st_size,
             "updated": clock.utc_stamp(),
         })

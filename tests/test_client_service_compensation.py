@@ -21,6 +21,7 @@ from tests.test_client_characterization import ALICE_KEY, TABLES, add_reality, s
 from tests.test_default_outbound import CASCADE_LINK, VLESS_LINK
 from tests.test_traffic_sync_history import statsquery_output
 from tests.test_client_manager_lock import XRAY_STOP_TIMEOUT_QUERY, lock_is_free
+from xray_vps_manager.activity import rotation
 from xray_vps_manager.clients import connections_service, credentials, repository, service
 from xray_vps_manager.commands import backup
 from xray_vps_manager.core import clock
@@ -1315,6 +1316,32 @@ class ClientServiceCompensationTests(unittest.TestCase):
                          [("vless-reality-2", None)])
         self.assertEqual(self.query("SELECT offset FROM file_offsets WHERE name='traffic-access-log'"),
                          [(path.stat().st_size,)])
+        with database.session() as conn:
+            self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
+
+    def test_disabled_move_boundary_tracks_second_generation_with_previous_archive_queued(self):
+        self.cli("add-connection", "Second", "8443", "cdn.example", "firefox", "tcp")
+        email = self.seed_active_traffic()
+        self.script_execstop(email, 100)
+        path = self.box.paths.access_log
+        filler = b"x" * 63 + b"\n"
+        event = f"2026/10/06 11:59:50 accepted tcp:example.com:443 email: {email}\n".encode()
+        path.write_bytes(filler * 10)
+        with mock.patch.object(traffic_sync, "ACCESS_LOG_READ_LIMIT", 256):
+            self.cli("disable", "alice")
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
+            path.write_bytes(filler * 5 + event)
+            self.cli("move-connection", "alice", "Second")
+            self.assertEqual(rotation.rotate_raw_logs(), 0)
+            path.write_bytes(event.replace(b"11:59:50", b"11:59:59") + filler * 10)
+            self.processes.script({self.stats_command: self.processes.ok('{"stat": []}')})
+            for _ in range(12):
+                self.assertEqual(self.box.run_cli("traffic-sync", "--quiet").exit_code, 0)
+        seen = clock.xray_access_time_to_iso("2026/10/06 11:59:50")
+        self.assertEqual(self.query("SELECT incoming_bytes,last_accepted_at,last_online_at FROM traffic_totals"),
+                         [(100, seen, seen)])
+        self.assertEqual(self.query("SELECT connection_tag,last_accepted_at FROM credential_traffic_totals"),
+                         [("vless-reality-2", None)])
         with database.session() as conn:
             self.assertEqual(sqlite_traffic.get_pending_access(conn), {})
 
