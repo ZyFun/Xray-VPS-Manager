@@ -4,7 +4,7 @@
 внутри sync, ротации и других сценариев, уже владеющих activity.lock.
 """
 
-from datetime import date, timedelta
+from datetime import timedelta
 
 from xray_vps_manager.activity import (
     backfill, blocklist, bypass, client_reports, controls, exception_reports, geoip,
@@ -126,7 +126,9 @@ def counters(bucket_type, limit, client_name=None, days=None):
 def error_events(limit, level=None, days=None):
     if days is None:
         return repository.xray_error_events_for_read(level=level or None, limit=limit)
-    start_day = date.today() - timedelta(days=days - 1)
+    display_tz = clock.manager_timezone().tz
+    start, end = clock.date_range_from_days(days, display_tz)
+    start_iso, end_iso = repository.sqlite_date_bounds(start, end, display_tz)
     return repository.xray_error_events_for_read(
-        level=level or None, start=f"{start_day.isoformat()}T00:00:00Z", limit=limit,
+        level=level or None, start=start_iso, end=end_iso, limit=limit,
     )

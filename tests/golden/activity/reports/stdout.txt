@@ -39,7 +39,7 @@ $ xray-activity errors-summary 7
 +---------+----------------+------+--------+----------------------+
 | LEVEL   | SOURCE         | ROWS | EVENTS | LAST                 |
 +---------+----------------+------+--------+----------------------+
-| warning | xray-error-log | 1    | 2      | 2026-10-06T11:00:09Z |
+| warning | xray-error-log | 2    | 3      | 2026-10-06T11:00:09Z |
 | info    | xray-error-log | 1    | 1      | 2026-10-06T11:00:00Z |
 | error   | xray-error-log | 1    | 1      | 2026-09-30T00:00:00Z |
 +---------+----------------+------+--------+----------------------+
@@ -49,6 +49,7 @@ $ xray-activity errors-days 7 50 warning,error
 +----+----------------------+---------+----------------+--------------+-------+-----------------+
 | 4  | 2026-10-06T11:00:09Z | warning | xray-error-log | app/proxyman | 2     | fixture warning |
 | 2  | 2026-09-30T00:00:00Z | error   | xray-error-log | app/proxyman | 1     | fixture error   |
+| 1  | 2026-09-29T23:59:59Z | warning | xray-error-log | app/proxyman | 1     | old warning     |
 +----+----------------------+---------+----------------+--------------+-------+-----------------+
 $ xray-activity error-detail 4
 +------------+--------------------------------------------------------------------+
@@ -107,7 +108,7 @@ $ xray-activity counters-growth
 | alice  | 2026-10-06 | 1         | 5      | 2          | 3            | 4     | 2         | 2           | 3     | 2         | 1           |
 +--------+------------+-----------+--------+------------+--------------+-------+-----------+-------------+-------+-----------+-------------+
 $ xray-activity geoip-risks 7
-GeoIP risk details: 2026-09-30 - 2026-10-06 UTC
+GeoIP risk details: 2026-09-30 - 2026-10-06
 Timezone: Europe/Moscow
 
 Client: alice

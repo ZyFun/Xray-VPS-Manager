@@ -55,7 +55,7 @@ class ActivityT7Tests(unittest.TestCase):
         return self.cli("sync")
 
     def test_sync_golden_rolling_burst_and_summary(self):
-        """B7.2 меняет только source в событиях, raw_json и предупреждениях (XR-REV-005)."""
+        """B7.2 меняет source (XR-REV-005). B7.5 меняет только зону периода в сводке (XR-REV-040)."""
         self.prepare()
         # После VIREI-248 старый снимок удаляется, актуальная сводка строится по событиям.
         self.sql("INSERT INTO manager_metadata(key, value) VALUES ('activity.summary', '{}')")
@@ -234,18 +234,20 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.processes.calls, [])
         self.assertIn("Duplicates: 5", self.cli("backfill", "all", DAY, DAY, "--apply", "--yes"))
 
-    def test_backfill_and_report_use_utc_day(self):
-        """Текущее поведение, баг XR-REV-040. 01:40 МСК относится ко вчерашнему дню UTC."""
+    def test_backfill_and_report_use_manager_day(self):
+        """B7.5 исправляет XR-REV-040. 01:40 МСК входит в местный день, в БД остаётся вчерашний момент UTC."""
         self.access.write_bytes(LINES[0].replace(b"13:40", b"01:40"))
-        self.assertIn("Matched events: 0", self.cli("backfill", "alice", DAY, DAY, "--dry-run"))
-        args = ("backfill", "alice", "2026-10-05", "2026-10-05")
+        self.assertIn("Matched events: 0", self.cli("backfill", "alice", "2026-10-05", "2026-10-05", "--dry-run"))
+        args = ("backfill", "alice", DAY, DAY)
         self.assertIn("Matched events: 1", self.cli(*args, "--dry-run"))
         self.assertEqual(self.sql("SELECT * FROM activity_events"), [])
         self.assertIn("Inserted events: 1", self.cli(*args, "--apply", "--yes"))
         self.assertIn("Duplicates: 1", self.cli(*args, "--apply", "--yes"))
         self.assertEqual(self.sql("SELECT event_time FROM activity_events"), [("2026-10-05T22:40:00Z",)])
-        self.assertIn("Total events: 0", self.cli("client", "alice", "1"))
-        self.assertIn("| 2026-10-05 | 1 ", self.cli("client", "alice", "2"))
+        self.assertIn("Total events: 1", self.cli("client", "alice", "1"))
+        report = self.cli("client", "alice", "2")
+        self.assertIn("| 2026-10-05 | 0 ", report)
+        self.assertIn("| 2026-10-06 | 1 ", report)
         for table in (*COUNTERS, "activity_alert_events", "file_offsets"):
             self.assertEqual(self.sql(f"SELECT * FROM {table}"), [])
 
@@ -307,7 +309,9 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.db_rows(*COUNTERS), counters)
 
     def test_status_limits_alerts_errors_and_counter_reports(self):
-        """B7.3 добавляет срок счётчиков в status и retention-overview (XR-REV-007)."""
+        """B7.3 добавляет срок счётчиков (XR-REV-007). B7.5 включает обе ошибки за 30 сентября
+        по Москве и убирает неверную подпись UTC из периода GeoIP (XR-REV-040).
+        """
         # Две строки по разные стороны полуночи UTC и повтор предупреждения (ID 4).
         self.paths.error_log.write_bytes(
             b"2026/09/30 02:59:59 [Warning] app/proxyman: old warning\n"
@@ -461,6 +465,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.cli("blocklist", "--plain"), "")
 
     def test_export_contents_download_and_delete(self):
+        """B7.5 исправляет XR-REV-040. Зона периода совпадает с московскими датами выборки."""
         self.sync()
         raw = self.box.db_rows(*PIPELINE)
         path = Path(self.cli("export", "alice", DAY, DAY, "--path-only").strip())
@@ -473,7 +478,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual([event["host"] for event in events], [
             "one.example", "203.0.113.7", "dns.example", "other.example", "one.example",
         ])
-        self.assertEqual(summary["period"], {"start": DAY, "end": DAY, "timezone": "UTC"})
+        self.assertEqual(summary["period"], {"start": DAY, "end": DAY, "timezone": "Europe/Moscow"})
         self.assertEqual((summary["client"], summary["eventCount"], summary["uniqueHosts"]), ("alice", 5, 4))
         row = self.cli("export-list", "--plain").strip().split("\t")
         self.assertEqual((row[0], row[3:]), (str(path), ["alice", f"{DAY}..{DAY}", "5"]))

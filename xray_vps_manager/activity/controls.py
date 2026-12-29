@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timedelta, timezone
 import threading
 
 from xray_vps_manager.activity import repository
@@ -83,8 +82,10 @@ def set_retention_days(value: str) -> tuple[int, int]:
     with _retention_change("ACTIVITY_RETENTION_DAYS", days) as (connection, env):
         metadata = sqlite_activity.get_source_metadata(connection)
         metadata.update(retentionDays=days, enabled=settings.activity_enabled(env))
+        display_tz = clock.manager_timezone(env).tz
         removed = repository.prune_activity(
-            metadata, days, clock.today_utc_date(), clock.utc_now_seconds(), force=True, connection=connection,
+            metadata, days, clock.today(display_tz), clock.utc_now_seconds(), force=True,
+            connection=connection, display_tz=display_tz,
         )
         repository.save_source_metadata(connection, metadata)
     return days, removed
@@ -112,16 +113,12 @@ def _set_env_value(key: str, value: str) -> None:
     settings.write_server_env(env)
 
 
-def _cutoff_for_retention(days: int):
-    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
-    return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-
-
 @activity_lock(purpose="alert-retention")
 def set_alert_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("ACTIVITY_ALERT_RETENTION_DAYS", str(days))
-    removed = repository.prune_alerts_for_write(_cutoff_for_retention(days), strict=True)
+    cutoff = repository.retention_cutoff(days, clock.manager_timezone().tz)
+    removed = repository.prune_alerts_for_write(cutoff, strict=True)
     return days, removed
 
 
@@ -135,7 +132,8 @@ def set_alert_detection_enabled(value: bool) -> bool:
 def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("XRAY_ERROR_EVENT_RETENTION_DAYS", str(days))
-    removed = repository.prune_xray_errors_for_write(_cutoff_for_retention(days), strict=True)
+    cutoff = repository.retention_cutoff(days, clock.manager_timezone().tz)
+    removed = repository.prune_xray_errors_for_write(cutoff, strict=True)
     return days, removed
 
 

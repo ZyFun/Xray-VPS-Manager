@@ -247,10 +247,11 @@ def event_has_geoip_region(event: dict, region: str) -> bool:
 
 def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "RU") -> list[dict]:
     days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
+    display_tz = clock.manager_timezone().tz
+    start, end = clock.date_range_from_days(days, display_tz)
     active_values = {item["value"] for item in active_block_items()}
     candidates: dict[str, dict] = {}
-    for event in activity_repository.iter_events_for_read(client_name, start, end, clock.parse_time):
+    for event in activity_repository.iter_events_for_read(client_name, start, end, clock.parse_time, display_tz=display_tz):
         if not event_has_geoip_region(event, region):
             continue
         host = event.get("host") or ""

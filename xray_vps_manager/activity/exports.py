@@ -21,8 +21,9 @@ from xray_vps_manager.core.paths import paths
 
 @activity_lock(purpose="export")
 def export_client(name, start, end, *, progress=None) -> Path:
-    events = list(client_reports.iter_events(name, start, end))
-    archive = create_client_export(name, start, end, events, reports.aggregate_events(events))
+    display_tz, label = clock.activity_display_timezone(period=(start, end))
+    events = list(client_reports.iter_events(name, start, end, display_tz))
+    archive = create_client_export(name, start, end, events, reports.aggregate_events(events), timezone_label=label)
     if progress:
         progress(f"Export created: {archive}")
         progress(f"Events: {len(events)}")
@@ -30,7 +31,7 @@ def export_client(name, start, end, *, progress=None) -> Path:
     return archive
 
 
-def create_client_export(name: str, start, end, events: list[dict], aggregate: dict) -> Path:
+def create_client_export(name: str, start, end, events: list[dict], aggregate: dict, *, timezone_label: str) -> Path:
     export_dir = paths().export_dir
     repository.ensure_dirs()
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -49,7 +50,7 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
             json.dumps(
                 {
                     "client": name,
-                    "period": {"start": start.isoformat(), "end": end.isoformat(), "timezone": "UTC"},
+                    "period": {"start": start.isoformat(), "end": end.isoformat(), "timezone": timezone_label},
                     "generatedAt": clock.utc_stamp(),
                     "eventCount": aggregate["events"],
                     "uniqueHosts": len(aggregate["hosts"]),

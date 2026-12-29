@@ -154,14 +154,30 @@ def manager_timezone(env: Mapping[str, str] | None = None) -> ManagerTimezone:
     return ManagerTimezone(server_local_timezone(), '', 'server local time', True)
 
 
-def activity_display_timezone() -> tuple[tzinfo, str]:
-    result = manager_timezone()
-    label = result.label
-    if not result.name:
-        local_name = now().astimezone(result.tz).tzname()
-        if local_name:
-            label += f" ({local_name})"
-    return result.tz, label
+def _activity_timezone_label(zone: ManagerTimezone, period: tuple[date, date] | None) -> str:
+    if zone.name:
+        return zone.label
+    reference = local_midnight(period[0], zone.tz) if period else now().astimezone(zone.tz)
+    name, offset = reference.tzname(), reference.utcoffset()
+    if period:
+        # Даже при одинаковых смещениях на границах период может охватывать два перехода.
+        for day in iter_dates(*period):
+            for boundary in (time.min, time.max):
+                moment = datetime.combine(day, boundary, tzinfo=zone.tz)
+                if moment.tzname() != name or moment.utcoffset() != offset:
+                    return zone.label
+    return f"{zone.label} ({name})" if name else zone.label
+
+
+def activity_display_timezone(*, period: tuple[date, date] | None = None) -> tuple[tzinfo, str]:
+    zone = manager_timezone()
+    return zone.tz, _activity_timezone_label(zone, period)
+
+
+def activity_report_period(days: int) -> tuple[date, date, tzinfo, str]:
+    zone = manager_timezone()
+    start, end = date_range_from_days(days, zone.tz)
+    return start, end, zone.tz, _activity_timezone_label(zone, (start, end))
 
 
 def today(tz: tzinfo) -> date:
@@ -172,9 +188,9 @@ def today_utc_date() -> date:
     return today(timezone.utc)
 
 
-def date_range_from_days(days: int | str) -> tuple[date, date]:
-    """Включительный период по UTC. Календарная зона активности меняется в VIREI-171."""
-    end = today_utc_date()
+def date_range_from_days(days: int | str, tz: tzinfo = timezone.utc) -> tuple[date, date]:
+    """Включительный период за последние N календарных дней, по умолчанию UTC."""
+    end = today(tz)
     return end - timedelta(days=max(1, int(days)) - 1), end
 
 
