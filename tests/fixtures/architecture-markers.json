@@ -14,48 +14,6 @@
     "count": 1
   },
   {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/bin/xray')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/activity.lock')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/config.json')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/etc/xray/server.env')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/share/v2ray/geoip.dat')",
-    "count": 1
-  },
-  {
-    "module": "activity.constants",
-    "scope": "<module>",
-    "category": "/usr/local/",
-    "ast": "Constant(value='/usr/local/share/xray/geoip.dat')",
-    "count": 1
-  },
-  {
     "module": "activity.exports",
     "scope": "create_client_export",
     "category": "open",
@@ -67,13 +25,6 @@
     "scope": "export_archive_rows",
     "category": "open",
     "ast": "Call(func=Attribute(value=Name(id='tarfile', ctx=Load()), attr='open', ctx=Load()), args=[Name(id='path', ctx=Load()), Constant(value='r:gz')], keywords=[])",
-    "count": 1
-  },
-  {
-    "module": "commands.activity",
-    "scope": "main",
-    "category": "open",
-    "ast": "Call(func=Attribute(value=Name(id='LOCK_PATH', ctx=Load()), attr='open', ctx=Load()), args=[Constant(value='w')], keywords=[])",
     "count": 1
   },
   {
@@ -221,34 +172,6 @@
     "scope": "<module>",
     "category": "subprocess",
     "ast": "Import(names=[alias(name='subprocess')])",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_retention_value",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='PIPE', ctx=Load())",
-    "count": 2
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_retention_value",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
-    "count": 1
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_risk_limit_values",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='PIPE', ctx=Load())",
-    "count": 2
-  },
-  {
-    "module": "commands.menu_activity_actions",
-    "scope": "activity_risk_limit_values",
-    "category": "subprocess",
-    "ast": "Attribute(value=Name(id='subprocess', ctx=Load()), attr='run', ctx=Load())",
     "count": 1
   },
   {

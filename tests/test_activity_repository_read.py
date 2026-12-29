@@ -5,7 +5,7 @@ import unittest
 
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity import time as activity_time
+from xray_vps_manager.core import clock
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import clients as sqlite_clients
@@ -71,7 +71,7 @@ class ActivityRepositoryReadTests(unittest.TestCase):
                 client,
                 date(2026, 6, 12),
                 date(2026, 6, 12),
-                activity_time.parse_time,
+                clock.parse_time,
                 db_path=db_path,
             )
         )

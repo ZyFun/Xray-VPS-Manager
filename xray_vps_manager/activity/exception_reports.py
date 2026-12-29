@@ -5,11 +5,11 @@ from __future__ import annotations
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.activity import time as activity_time
+from xray_vps_manager.core import clock
 
 
 def iter_events(name, start, end):
-    yield from activity_repository.iter_events_for_read(name, start, end, activity_time.parse_time)
+    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time)
 
 
 # Прежние точки входа команд. Транзакциями владеет фасад исключений.
@@ -25,7 +25,7 @@ def list_exception_rows() -> list[dict]:
 
 def exception_candidate_rows(days_value: str = "7") -> list[dict]:
     days = int(days_value or "7", 10)
-    start, end = activity_time.date_range_from_days(days)
+    start, end = clock.date_range_from_days(days)
     clients = activity_client_names_for_reports(start, end)
     exceptions = activity_exceptions.exception_items_for_read()
     candidates = {}

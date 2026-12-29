@@ -19,6 +19,11 @@ def split_email(email: str) -> tuple[str, str]:
     return name, metadata.get("created", "")
 
 
+def name_before_created(email: str) -> str:
+    """Исторический ключ активности. Без |created= именем остаётся весь email."""
+    return email.partition("|created=")[0]
+
+
 def email_for_client(name: str, created: str = "", *, connection_tag: str = "") -> str:
     parts = [str(name)]
     if created:

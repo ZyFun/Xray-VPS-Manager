@@ -55,6 +55,7 @@ class ActivityT7Tests(unittest.TestCase):
         return self.cli("sync")
 
     def test_sync_golden_rolling_burst_and_summary(self):
+        """B7.2 меняет только source в событиях, raw_json и предупреждениях (XR-REV-005)."""
         self.prepare()
         # После VIREI-248 старый снимок удаляется, актуальная сводка строится по событиям.
         self.sql("INSERT INTO manager_metadata(key, value) VALUES ('activity.summary', '{}')")
@@ -161,32 +162,36 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertIn("0 parsed", self.cli("sync"))
 
     def test_route_separators(self):
-        """Текущее поведение, баг XR-REV-004. Только -> разделяет теги в журнале активности."""
+        """B7.2 исправляет XR-REV-004. Правило, выход по умолчанию и принудительный тег разделяются."""
         self.sync(b"".join(LINES[0].replace(b" -> ", sep) for sep in (b" -> ", b" >> ", b" ==> ")))
         self.assertEqual(self.sql("SELECT inbound, outbound FROM activity_events ORDER BY id"), [
-            ("vless-reality", "geoip-warning-RU"), ("vless-reality >> geoip-warning-RU", ""),
-            ("vless-reality ==> geoip-warning-RU", ""),
-        ])
+            ("vless-reality", "geoip-warning-RU"),
+        ] * 3)
+        self.assertIn("geoip-warning-RU(3)", self.cli("client", "alice", "1"))
 
     def test_source_after_from(self):
-        """Текущее поведение, баг XR-REV-005. После from источник остаётся пустым."""
+        """B7.2 исправляет XR-REV-005. После from сохраняется исходный адрес вместе с портом."""
         # Общая с парсером трафика фикстура. Дата нужна внутри текущего окна хранения.
         data = (LOGS / "xray.log").read_bytes().replace(b"2026/10/20", b"2026/10/05")
         self.sync(data)
         self.assertEqual(self.sql("SELECT source, host FROM activity_events ORDER BY id"),
-                         [("", "one.example"), ("", "2001:db8::53")])
-        # R7.1 оставляет незавершённый хвост до следующего sync. Ожидание XR-REV-005 прежнее.
+                         [("203.0.113.10:51000", "one.example"), ("tcp:[2001:db8::10]:51003", "2001:db8::53")])
+        # R7.1 оставляет незавершённый хвост до следующего sync.
         self.check_offset(data.rindex(b"\n") + 1)
 
     def test_ipv6_brackets_hide_geoip_and_blocked(self):
-        """Текущее поведение, баг XR-REV-066. Первая пара скобок IPv6 принимается за маршрут."""
+        """B7.2 исправляет XR-REV-066. Скобки IPv6 больше не скрывают маршрут и риски."""
         target = LINES[0].replace(b"one.example", b"[2001:db8::1]")
         source = LINES[1].replace(b"192.0.2.1", b"[2001:db8::2]").replace(b"geoip-warning-RU", b"blocked")
         self.sync(target + source)
         self.assertEqual(self.sql("SELECT inbound, outbound, host FROM activity_events ORDER BY id"),
-                         [("2001:db8::1", "", "2001:db8::1"), ("2001:db8::2", "", "203.0.113.7")])
-        self.assertEqual(self.sql("SELECT * FROM activity_event_risks"), [])
-        self.assertEqual(self.sql("SELECT * FROM activity_alert_events"), [])
+                         [("vless-reality", "geoip-warning-RU", "2001:db8::1"),
+                          ("vless-reality", "blocked", "203.0.113.7")])
+        expected = [(1, "xray-geoip:RU"), (2, "blocked")]
+        self.assertEqual(self.sql("SELECT event_id, risk FROM activity_event_risks ORDER BY event_id"), expected)
+        self.assertEqual(self.sql("SELECT raw_ref_event_id, risk FROM activity_alert_events ORDER BY id"), expected)
+        self.assertEqual(self.sql("SELECT geoip_events, blocked_events FROM activity_client_counters "
+                                  "WHERE bucket_type='day'"), [(1, 1)])
 
     def test_enable_skips_unread_tail(self):
         """Текущее поведение, баг XR-REV-060. enable сдвигает общий offset до конца файла."""
@@ -254,27 +259,27 @@ class ActivityT7Tests(unittest.TestCase):
         for table in (*COUNTERS, "activity_alert_events", "file_offsets"):
             self.assertEqual(self.sql(f"SELECT * FROM {table}"), [])
 
-    def test_retention_keeps_old_counters_and_uniques(self):
-        """Текущее поведение, баг XR-REV-007. Счётчики старше 90 дней остаются после очистки."""
+    def test_retention_prunes_old_counters_and_uniques(self):
+        """B7.3 исправляет XR-REV-007. Sync удаляет из обеих таблиц записи старше 90 дней.
+        Изменение срока подробных событий не сокращает срок счётчиков.
+        """
         old = LINES[0].replace(b"2026/10/06", b"2026/06/06")
-        self.sync(old + ACCESS)
-        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(6,)])
-        self.assertEqual(self.sql(
-            "SELECT bucket_type, total_events FROM activity_client_counters WHERE bucket_start < '2026-07-01' "
-            "ORDER BY bucket_type"
-        ), [("day", 1), ("hour", 1)])
-        self.assertEqual(self.sql(
-            "SELECT count(*) FROM activity_client_counter_uniques WHERE bucket_start < '2026-07-01'"
-        ), [(4,)])
+        boundary = LINES[0].replace(b"2026/10/06", b"2026/07/08")
+        self.sync(old + boundary + ACCESS)
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(7,)])
+        for table in COUNTERS:
+            self.assertEqual(self.sql(
+                f"SELECT DISTINCT bucket_type, substr(bucket_start, 1, 10) FROM {table} ORDER BY 1, 2"
+            ), [(kind, day) for kind in ("day", "hour") for day in ("2026-07-08", DAY)])
         before = self.box.db_rows(*COUNTERS)
-        self.assertIn("Pruned old activity events: 1", self.cli("retention", "14"))
+        self.assertIn("Pruned old activity events: 2", self.cli("retention", "14"))
         self.assertEqual(self.cli("retention"), "Activity retention: 14 days\n")
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
         self.cli("sync")
         self.assertEqual(self.box.db_rows(*COUNTERS), before)
 
-    def test_cleanup_persists_days_and_backs_up_before_pruning(self):
-        """Текущее поведение, баг XR-REV-061. Разовая очистка меняет постоянный срок."""
+    def test_cleanup_keeps_retention_and_backs_up_before_pruning(self):
+        """B7.8 исправляет XR-REV-061. Срок 14 дней действует только для очистки, постоянный остаётся 365."""
         old = LINES[0].replace(b"2026/10/06", b"2026/06/06")
         self.sync(old + ACCESS)
         self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "365")
@@ -297,16 +302,22 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertIn("Quick check before VACUUM | ok", out)
         self.assertIn("Pruned old activity events | 1 ", out)
         self.assertNotIn("server.env", out)
-        self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "14")
+        self.assertIn("Retention setting unchanged (365 days)", out)
+        self.assertEqual(self.box.env()["ACTIVITY_RETENTION_DAYS"], "365")
         backup, = self.paths.db_backup_dir.glob("manager-pre-cleanup-*.db")
         with closing(sqlite3.connect(backup)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM activity_events").fetchone(), (6,))
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
         self.assertEqual(self.sql("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(self.sql("PRAGMA foreign_key_check"), [])
+        self.assertEqual(self.cli("retention"), "Activity retention: 365 days\n")
+        self.assertIn("Detailed retention | 365 days", " ".join(self.cli("status").split()))
+        self.assertIn("0 parsed, 0 detailed, 0 counter updates", self.cli("sync"))
+        self.check_offset(len(old + ACCESS))
         self.assertEqual(self.box.db_rows(*COUNTERS), counters)
 
     def test_status_limits_alerts_errors_and_counter_reports(self):
+        """B7.3 добавляет срок счётчиков в status и retention-overview (XR-REV-007)."""
         # Две строки по разные стороны полуночи UTC и повтор предупреждения (ID 4).
         self.paths.error_log.write_bytes(
             b"2026/09/30 02:59:59 [Warning] app/proxyman: old warning\n"
@@ -323,6 +334,7 @@ class ActivityT7Tests(unittest.TestCase):
         status = self.cli("status")
         for label, value in (
             ("Detailed mode", "all"), ("Detailed retention", "365 days"), ("Alert-log", "enabled"),
+            ("Counter retention", "90 days"),
             ("Suspicious burst", "3 events / 5 min"), ("Last sync", "2026-10-06T12:00:00Z"),
         ):
             self.assertIn(f"{label} | {value} ", " ".join(status.split()))

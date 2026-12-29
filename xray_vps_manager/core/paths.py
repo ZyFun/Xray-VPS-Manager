@@ -28,6 +28,9 @@ class Paths:
     caddy_random_tls_lock: Path
     xray_bin: Path
     asset_dir: Path
+    system_xray_dir: Path
+    local_v2ray_dir: Path
+    system_v2ray_dir: Path
     log_dir: Path
     access_log: Path
     error_log: Path
@@ -73,6 +76,9 @@ class Paths:
             caddy_random_tls_lock=Path('/tmp/xray-caddy-random-tls.lock'),
             xray_bin=Path('/usr/local/bin/xray'),
             asset_dir=Path('/usr/local/share/xray'),
+            system_xray_dir=Path('/usr/share/xray'),
+            local_v2ray_dir=Path('/usr/local/share/v2ray'),
+            system_v2ray_dir=Path('/usr/share/v2ray'),
             log_dir=Path('/var/log/xray'),
             access_log=Path('/var/log/xray/access.log'),
             error_log=Path('/var/log/xray/error.log'),
@@ -97,6 +103,11 @@ class Paths:
             run_dir=Path('/run'),
             proc_root=Path('/proc'),
         )
+
+    @property
+    def geoip_files(self) -> tuple[Path, ...]:
+        directories = (self.asset_dir, self.system_xray_dir, self.local_v2ray_dir, self.system_v2ray_dir)
+        return tuple(directory / "geoip.dat" for directory in directories)
 
     @property
     def wgcf_account(self) -> Path:

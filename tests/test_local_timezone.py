@@ -207,7 +207,7 @@ with use(replace(paths(), localtime=Path(sys.argv[1]))):
 
 class TimezoneReadSafetyTests(unittest.TestCase):
     def test_invalid_configuration_reads_leave_state_and_locks_unchanged(self):
-        from xray_vps_manager.activity.client_reports import activity_display_timezone
+        from xray_vps_manager.core.clock import activity_display_timezone
         from xray_vps_manager.clients import settings
         from xray_vps_manager.commands import menu_status, telegram
         from xray_vps_manager.core.time import manager_timezone

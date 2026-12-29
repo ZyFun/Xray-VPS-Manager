@@ -8,7 +8,8 @@ from tests.support.sandbox import Sandbox
 from tests.test_cascade_management import cascade_outbound
 from tests.test_routing_apply_compensation import runtime
 from tests.test_routing_t6 import CASCADE_LINK, RESTART
-from xray_vps_manager.activity import bypass as event_bypass, parser
+from xray_vps_manager.activity import bypass as event_bypass, clients as activity_clients
+from xray_vps_manager.xray.accesslog import parse_access_line
 from xray_vps_manager.commands import set_bypass, set_cascade
 from xray_vps_manager.core import settings
 from xray_vps_manager.core.errors import ConfigInvariantError, ManagerError, ValidationError
@@ -184,12 +185,16 @@ class RoutingReviewTests(TestCase):
     def test_client_marker_keeps_the_region_and_never_becomes_a_bypass_event(self):
         tag = geoip.client_warning_tag("RU", "cascade-blocked-torrent")
         self.assertEqual(markers.region_from_geoip_warning_tag(tag), "RU")
-        inbound, outbound = parser.parse_route(f"accepted tcp:example.com:443 [vless-reality -> {tag}]")
+        record = parse_access_line(
+            f"2026/10/06 13:00:00 accepted tcp:example.com:443 [vless-reality -> {tag}] email: alice",
+            preserve_format=True,
+        )
+        inbound, outbound = record.inbound, record.outbound
         self.assertEqual((inbound, outbound), ("vless-reality", tag))
         event = {"outbound": outbound}
-        self.assertEqual(parser.event_risks(event), ["xray-geoip:RU"])
+        self.assertEqual(activity_clients.event_risks(event), ["xray-geoip:RU"])
         self.assertEqual(notifications.geoip_regions(event), ["RU"])
-        event["risks"] = parser.event_risks(event)
+        event["risks"] = activity_clients.event_risks(event)
         source = {"protocol": "vless", "tag": "bypass-edge"}
         config = {"outbounds": [source, {**source, "tag": "geoip-warning-RU"}]}
         routes = {"bypass-edge": {"tag": "bypass-edge", "regionCode": "RU", "enabled": True}}

@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import timedelta
 import errno
 from pathlib import Path
 import sqlite3
@@ -6,7 +7,8 @@ import unittest
 from unittest import mock
 
 from tests.support.sandbox import Sandbox
-from xray_vps_manager.activity import cleanup
+from xray_vps_manager.activity import cleanup, settings
+from xray_vps_manager.core import clock, paths
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
@@ -91,6 +93,9 @@ class ActivityCleanupTests(unittest.TestCase):
     def test_cleanup_prunes_old_events_backs_up_vacuums_and_restarts_active_units(self) -> None:
         expected = self.script_writers()
         result = self.run_cleanup()
+        self.assertEqual((result.retention_days, result.configured_retention_days), (7, 365))
+        with database.session(self.db_path) as db:
+            self.assertEqual(sqlite_activity.get_source_metadata(db)["retentionDays"], 365)
         self.assertEqual(result.removed_events, 1)
         self.assertEqual(result.after.activity_events, 1)
         self.assertEqual(result.after.old_activity_events, 0)
@@ -101,6 +106,115 @@ class ActivityCleanupTests(unittest.TestCase):
         self.assertEqual(result.stopped_units, cleanup.WRITER_STOP_UNITS)
         self.assertEqual(result.restarted_units, ("xray-traffic-sync.timer", "xray-telegram-poller.service"))
         self.assertEqual(self.processes.calls, expected)
+
+    def test_cli_cleanup_is_one_off_even_after_recent_prune_and_on_retry(self) -> None:
+        """XR-REV-061. Штатный путь CLI в Sandbox и разовый срок короче постоянного."""
+        db_path = self.box.paths.manager_db
+        env = self.box.paths.server_env
+        self.assertEqual(cleanup.MANAGER_DB_PATH, db_path)
+        self.assertEqual(paths.SERVER_ENV_PATH, env)
+        before = b"# preserved\r\nACTIVITY_RETENTION_DAYS=30\r\n"
+        env.write_bytes(before)
+        self.make_sqlite_db(db_path)
+        boundary = "2026-06-06T00:00:00Z"
+        with database.write_session(db_path) as db:
+            sqlite_activity.add_event(db, activity_event("2026-06-05T23:59:59Z"))
+            sqlite_activity.add_event(db, activity_event(boundary))
+            sqlite_activity.set_source_metadata(db, {
+                "retentionDays": 30, "lastPrune": "2026-06-12T11:59:59Z", "lastSync": "2026-06-12T10:00:00Z",
+            })
+        calls = self.script_writers()
+        with mock.patch.object(settings, "write_server_env", wraps=settings.write_server_env) as write:
+            for removed in (2, 0):
+                result = self.box.run_cli("activity", "cleanup", "7", "--yes")
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                write.assert_not_called()
+                self.assertEqual(env.read_bytes(), before)
+                self.assertIn("Retention setting unchanged (30 days)", result.stdout)
+                self.assertIn(f"Pruned old activity events | {removed} ", " ".join(result.stdout.split()))
+                with database.session(db_path) as db:
+                    events = db.execute("SELECT event_time FROM activity_events ORDER BY event_time")
+                    self.assertEqual([row[0] for row in events], [boundary, "2026-06-12T08:00:00Z"])
+                    metadata = sqlite_activity.get_source_metadata(db)
+                    self.assertEqual(metadata["retentionDays"], 30)
+                    self.assertEqual(metadata["lastSync"], "2026-06-12T10:00:00Z")
+        self.assertEqual(self.processes.calls, calls * 2)
+        counts = []
+        for path in self.box.paths.db_backup_dir.glob("manager-pre-cleanup-*.db"):
+            with closing(sqlite3.connect(path)) as backup:
+                self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                counts.append(backup.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0])
+        self.assertCountEqual(counts, [4, 2])
+
+    def test_longer_one_off_cleanup_does_not_postpone_scheduled_pruning(self) -> None:
+        """Разовые 30 дней не отодвигают плановую очистку по постоянным 7 дням."""
+        self.box.paths.server_env.write_text("ACTIVITY_RETENTION_DAYS=7\n")
+        self.make_sqlite_db(self.box.paths.manager_db)
+        self.script_writers()
+        with database.write_session() as db:
+            sqlite_activity.set_source_metadata(db, {
+                "retentionDays": 7, "lastPrune": "2026-06-11T16:01:00Z",
+            })
+            sqlite_activity.add_event(db, activity_event("2026-05-01T08:00:00Z"))
+
+        def event_times():
+            with database.session() as db:
+                return [row[0] for row in db.execute("SELECT event_time FROM activity_events ORDER BY event_time")]
+
+        result = self.box.run_cli("activity", "cleanup", "30", "--yes")
+        self.assertEqual((result.exit_code, result.stderr), (0, ""))
+        self.assertIn("Retention setting unchanged (7 days)", result.stdout)
+        remaining = ["2026-06-01T08:00:00Z", "2026-06-12T08:00:00Z"]
+        self.assertEqual(event_times(), remaining)
+        self.assertEqual(self.box.run_cli("activity", "sync").exit_code, 0)
+        self.assertEqual(event_times(), remaining)
+        with clock.frozen(self.box.now + timedelta(minutes=1)):
+            self.assertEqual(self.box.run_cli("activity", "sync").exit_code, 0)
+        self.assertEqual(event_times(), remaining[1:])
+
+    def test_cli_cleanup_without_days_uses_setting_or_default_without_writing_it(self) -> None:
+        self.make_sqlite_db(self.box.paths.manager_db)
+        self.script_writers()
+        for before, days, count in ((b"# no key\n", 365, 2), (b"ACTIVITY_RETENTION_DAYS=7\n", 7, 1)):
+            with self.subTest(days=days):
+                self.box.paths.server_env.write_bytes(before)
+                result = self.box.run_cli("activity", "cleanup", "--yes")
+                self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                self.assertIn(f"Retention setting unchanged ({days} days)", result.stdout)
+                self.assertEqual(self.box.paths.server_env.read_bytes(), before)
+                with database.session() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0], count)
+                    self.assertEqual(sqlite_activity.get_source_metadata(db)["retentionDays"], days)
+
+    def test_cli_cleanup_rejects_invalid_days_before_maintenance(self) -> None:
+        before = self.box.paths.server_env.read_bytes()
+        for value in ("0", "3651", "bad"):
+            with self.subTest(value=value):
+                result = self.box.run_cli("activity", "cleanup", value, "--yes")
+                self.assertEqual((result.exit_code, result.stdout), (1, ""))
+                self.assertIn("Retention days must be a number from 1 to 3650.", result.stderr)
+        self.assertEqual(self.processes.calls, [])
+        self.assertFalse(self.box.paths.db_backup_dir.exists())
+        self.assertEqual(self.box.paths.server_env.read_bytes(), before)
+
+    def test_cli_cleanup_rolls_back_pruning_if_metadata_write_fails(self) -> None:
+        calls = self.script_writers()
+        self.make_sqlite_db(self.box.paths.manager_db)
+        with database.write_session() as db:
+            db.execute("""
+                CREATE TRIGGER fail_prune BEFORE INSERT ON manager_metadata
+                WHEN NEW.key='activity.sourceMetadata'
+                BEGIN SELECT RAISE(ABORT, 'metadata unavailable'); END
+            """)
+        before = self.box.paths.server_env.read_bytes()
+        result = self.box.run_cli("activity", "cleanup", "7", "--yes")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("metadata unavailable", result.stderr)
+        self.assertNotIn("Retention setting unchanged", result.stdout)
+        self.assertEqual(self.box.paths.server_env.read_bytes(), before)
+        self.assertEqual(self.processes.calls, calls)
+        self.assertEqual(cleanup.database_stats().activity_events, 2)
+        self.assertEqual(len(list(self.box.paths.db_backup_dir.glob("manager-pre-cleanup-*.db"))), 1)
 
     def test_cleanup_truncates_wal_after_vacuum(self) -> None:
         """VIREI-245: в WAL VACUUM пишет копию базы в `-wal`; после cleanup он нулевого размера."""

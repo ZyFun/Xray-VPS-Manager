@@ -6,6 +6,7 @@ import re
 
 from xray_vps_manager.activity.constants import (
     DEFAULT_ALERT_RETENTION_DAYS,
+    DEFAULT_COUNTER_RETENTION_DAYS,
     DEFAULT_XRAY_ACCESS_LOG_RETENTION_DAYS,
     DEFAULT_XRAY_ERROR_LOG_RETENTION_DAYS,
     DEFAULT_XRAY_ERROR_RETENTION_DAYS,
@@ -15,17 +16,17 @@ from xray_vps_manager.activity.constants import (
     DEFAULT_RISK_BURST_WINDOW_MINUTES,
     DEFAULT_RISK_UNIQUE_HOSTS,
     DEFAULT_RISK_UNIQUE_PORTS,
-    SERVER_ENV_PATH,
 )
+from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.settings import ORDERED_ENV_KEYS, read_env as read_server_env, write_env as write_server_env_file
 
 
 def server_env_values() -> dict[str, str]:
-    return read_server_env(SERVER_ENV_PATH)
+    return read_server_env(paths().server_env)
 
 
 def write_server_env(values: dict[str, str]) -> None:
-    write_server_env_file(values, path=SERVER_ENV_PATH, ordered_keys=ORDERED_ENV_KEYS)
+    write_server_env_file(values, path=paths().server_env, ordered_keys=ORDERED_ENV_KEYS)
 
 
 def with_activity_defaults(env: dict[str, str]) -> dict[str, str]:
@@ -38,6 +39,7 @@ def with_activity_defaults(env: dict[str, str]) -> dict[str, str]:
     env.setdefault("ACTIVITY_XRAY_GEOIP_WARNING_CODE", "")
     env.setdefault("ACTIVITY_ALERTS_ENABLED", "true")
     env.setdefault("ACTIVITY_ALERT_RETENTION_DAYS", str(DEFAULT_ALERT_RETENTION_DAYS))
+    env.setdefault("ACTIVITY_COUNTER_RETENTION_DAYS", str(DEFAULT_COUNTER_RETENTION_DAYS))
     env.setdefault("XRAY_ERROR_EVENT_RETENTION_DAYS", str(DEFAULT_XRAY_ERROR_RETENTION_DAYS))
     env.setdefault("XRAY_ACCESS_LOG_RETENTION_DAYS", str(DEFAULT_XRAY_ACCESS_LOG_RETENTION_DAYS))
     env.setdefault("XRAY_ERROR_LOG_RETENTION_DAYS", str(DEFAULT_XRAY_ERROR_LOG_RETENTION_DAYS))
@@ -82,6 +84,11 @@ def _retention_value(env: dict[str, str], name: str, default: int) -> int:
 def alert_retention_days(env: dict[str, str] | None = None) -> int:
     env = env if env is not None else server_env_values()
     return _retention_value(env, "ACTIVITY_ALERT_RETENTION_DAYS", DEFAULT_ALERT_RETENTION_DAYS)
+
+
+def counter_retention_days(env: dict[str, str] | None = None) -> int:
+    env = env if env is not None else server_env_values()
+    return env_int(env, "ACTIVITY_COUNTER_RETENTION_DAYS", DEFAULT_COUNTER_RETENTION_DAYS, 1, 3650)
 
 
 def xray_error_event_retention_days(env: dict[str, str] | None = None) -> int:

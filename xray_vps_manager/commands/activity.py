@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-import fcntl
-import os
 import re
 import shlex
 import signal
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from pathlib import Path
 
 from xray_vps_manager.system import unit_sync
@@ -15,27 +13,18 @@ from xray_vps_manager.activity.constants import (
     DETAIL_MODE_ALL,
     DETAIL_MODE_OFF,
     DETAIL_MODE_SELECTED,
-    EXPORT_DIR,
-    LOCK_PATH,
 )
-from xray_vps_manager.activity import blocklist as activity_blocklist
-from xray_vps_manager.activity import backfill as activity_backfill
-from xray_vps_manager.activity import bypass as activity_bypass
-from xray_vps_manager.activity import client_reports as activity_client_reports
 from xray_vps_manager.activity import cleanup as activity_cleanup
+from xray_vps_manager.activity import client_reports as activity_client_reports
 from xray_vps_manager.activity import controls as activity_controls
-from xray_vps_manager.activity import exception_reports as activity_exception_reports
 from xray_vps_manager.activity import exports as activity_exports
-from xray_vps_manager.activity import parser as activity_parser
-from xray_vps_manager.activity import raw_logs as activity_raw_logs
 from xray_vps_manager.activity import rotation as activity_rotation
 from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.activity import repository as activity_repository
+from xray_vps_manager.activity import service
 from xray_vps_manager.activity import settings as activity_settings
-from xray_vps_manager.activity import status as activity_status
-from xray_vps_manager.activity import sync as activity_sync
-from xray_vps_manager.core.errors import ConflictError, ManagerError, NotFoundError
-from xray_vps_manager.core.time import manager_timezone
+from xray_vps_manager.commands.presenters import print_counter_retention
+from xray_vps_manager.core.paths import paths
+from xray_vps_manager.core.errors import ConflictError, LockTimeout, ManagerError, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.terminal import print_table
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
@@ -114,16 +103,10 @@ def backfill_activity(client_name, start_value, end_value, mode_args):
         die("Backfill requires exactly one mode: --dry-run or --apply.")
     if apply and not yes:
         die("Refusing to apply backfill without --yes.")
-    clients = activity_sync.known_clients()
-    if client_name != "all" and not any(item.get("client") == client_name for item in clients.values()):
-        die(f"Unknown client in active config/client db: {client_name}")
-    stats = activity_backfill.run_backfill(
-        clients,
-        client_name=client_name,
-        start=start,
-        end=end,
-        apply=apply,
-    )
+    try:
+        stats = service.backfill_activity(client_name, start, end, apply=apply)
+    except ValidationError as exc:
+        die(str(exc))
     print_backfill_stats(stats, applied=apply)
 
 
@@ -132,8 +115,7 @@ def set_retention_days(value):
         days = activity_settings.parse_retention_days(value)
     except ValueError as exc:
         die(str(exc))
-    print(f"Activity retention will be set to {days} days. Pruning old activity events...", flush=True)
-    days, removed = activity_controls.set_retention_days(str(days))
+    days, removed = activity_controls.change_retention(days, progress=lambda message: print(message, flush=True))
     print(f"Activity retention set to {days} days.")
     print(f"Pruned old activity events: {removed}")
 
@@ -142,11 +124,15 @@ def cleanup_activity_data(value=None, confirmed=False):
     if not confirmed:
         die("Refusing to cleanup activity data and compact SQLite without --yes.")
     try:
-        days = activity_settings.parse_retention_days(value) if value is not None else activity_settings.retention_days()
+        days = activity_settings.parse_retention_days(value) if value is not None else None
     except ValueError as exc:
         die(str(exc))
     try:
         result = activity_cleanup.cleanup_activity_data(retention_days=days, log=lambda message: print(message, flush=True))
+    except LockTimeout:
+        raise
+    except ValidationError as exc:
+        die(str(exc))
     except ManagerError as exc:
         die(f"Activity cleanup failed: {exc.message} {exc.hint}".rstrip())
     except RuntimeError as exc:
@@ -154,7 +140,7 @@ def cleanup_activity_data(value=None, confirmed=False):
     print_table(
         ["ITEM", "VALUE"],
         [
-            ["Retention", f"{result.retention_days} days"],
+            ["One-time retention", f"{result.retention_days} days"],
             ["Pruned old activity events", result.removed_events],
             ["Backup", str(result.backup_path or "-")],
             ["Quick check before VACUUM", result.quick_check],
@@ -170,6 +156,7 @@ def cleanup_activity_data(value=None, confirmed=False):
             ["Restarted units", ", ".join(result.restarted_units) or "-"],
         ],
     )
+    print(f"Retention setting unchanged ({result.configured_retention_days} days)")
 
 
 def set_alert_retention_days(value):
@@ -179,6 +166,10 @@ def set_alert_retention_days(value):
         die(str(exc))
     print(f"Activity alert-log retention set to {days} days.")
     print(f"Pruned old alert events: {removed}")
+
+
+def set_counter_retention_days(value):
+    print_counter_retention(*activity_controls.set_counter_retention_days(value))
 
 
 def set_alert_detection(value):
@@ -191,7 +182,7 @@ def set_alert_detection(value):
 
 
 def print_alert_detection():
-    print(f"Activity alert detection: {'enabled' if activity_settings.alerts_enabled() else 'disabled'}")
+    print(f"Activity alert detection: {'enabled' if service.alerts_enabled() else 'disabled'}")
 
 
 def set_error_event_retention_days(value):
@@ -211,20 +202,21 @@ def set_raw_log_retention(kind, value):
     print(f"Raw Xray {kind}.log retention set to {days} days.")
 
 
-def set_raw_log_rotate_time(value):
-    try:
-        parsed = activity_controls.set_raw_log_rotate_time(value)
-    except ValueError as exc:
-        die(str(exc))
-    print(f"Raw Xray log rotate time set to {parsed}.")
-    sync_raw_log_timer()
+def raw_log_rotate_time(value=None):
+    if value is None:
+        print(f"Raw Xray log rotate time: {service.raw_log_rotate_time()}")
+    else:
+        sync_raw_log_timer(value=value)
 
 
-def sync_raw_log_timer(no_systemctl=False):
+def sync_raw_log_timer(no_systemctl=False, *, value=None):
     try:
-        result = unit_sync.sync_raw_log_timer(
-            run_systemctl=not no_systemctl, on_warning=lambda message: print(message, file=sys.stderr)
+        result = unit_sync.configure_raw_log_timer(
+            value=value, run_systemctl=not no_systemctl, progress=print,
+            on_warning=lambda message: print(message, file=sys.stderr),
         )
+    except ValidationError as exc:
+        die(str(exc))
     except RuntimeError as exc:
         die(f"Raw Xray log rotate timer sync failed: {exc}")
     print(f"Raw Xray log rotate service synced: {result['servicePath']}")
@@ -233,25 +225,20 @@ def sync_raw_log_timer(no_systemctl=False):
     print(f"systemctl: {result['systemctl']}")
 
 
-def set_risk_limits(burst_events, burst_window_minutes, unique_hosts, unique_ports):
+def risk_limits(*values):
     try:
-        activity_controls.set_risk_limits(burst_events, burst_window_minutes, unique_hosts, unique_ports)
-    except ValueError as exc:
+        rows = activity_controls.risk_limits(*values, progress=print)
+    except ValidationError as exc:
         die(str(exc))
-    print("Activity suspicious limits updated.")
-    print_risk_limits()
-
-
-def print_risk_limits():
-    print_table(["LIMIT", "VALUE"], activity_controls.risk_limit_rows())
+    print_table(["LIMIT", "VALUE"], rows)
 
 
 def print_geoip_status():
-    code = activity_settings.xray_geoip_warning_code()
+    code, alerts = service.geoip_status()
     print_table(
         ["SETTING", "VALUE"],
         [
-            ["Alert detection", "enabled" if activity_settings.alerts_enabled() else "disabled"],
+            ["Alert detection", "enabled" if alerts else "disabled"],
             ["Xray route GeoIP warnings", code or "disabled"],
             ["GeoIP risk prefix", "xray-geoip:CODE"],
         ],
@@ -259,14 +246,16 @@ def print_geoip_status():
 
 
 def print_retention_overview():
+    detail, alert, counter, error, raw_access, raw_error = service.retention_overview()
     print_table(
         ["LOG", "RETENTION"],
         [
-            ["Detailed activity", f"{activity_settings.retention_days()} days"],
-            ["Alert-log", f"{activity_settings.alert_retention_days()} days"],
-            ["Xray error events", f"{activity_settings.xray_error_event_retention_days()} days"],
-            ["Raw access.log", f"{activity_settings.xray_access_log_retention_days()} days"],
-            ["Raw error.log", f"{activity_settings.xray_error_log_retention_days()} days"],
+            ["Detailed activity", f"{detail} days"],
+            ["Alert-log", f"{alert} days"],
+            ["Activity counters", f"{counter} days"],
+            ["Xray error events", f"{error} days"],
+            ["Raw access.log", f"{raw_access} days"],
+            ["Raw error.log", f"{raw_error} days"],
         ],
     )
 
@@ -284,10 +273,8 @@ def disable_activity():
 def detail_mode(value=None):
     if value is None:
         try:
-            status = activity_repository.detail_capture_status_for_read(
-                legacy_enabled=activity_settings.activity_enabled()
-            )
-        except Exception as exc:
+            status, legacy_enabled, alerts = service.detail_status()
+        except StateError as exc:
             die(str(exc))
         selected = status.get("selectedClients") or []
         print_table(
@@ -295,8 +282,8 @@ def detail_mode(value=None):
             [
                 ["Detailed mode", status.get("mode") or DETAIL_MODE_OFF],
                 ["Selected clients", ", ".join(selected) if selected else "-"],
-                ["Legacy ACTIVITY_LOGGING_ENABLED", "true" if activity_settings.activity_enabled() else "false"],
-                ["Alert-log enabled", "true" if activity_settings.alerts_enabled() else "false"],
+                ["Legacy ACTIVITY_LOGGING_ENABLED", "true" if legacy_enabled else "false"],
+                ["Alert-log enabled", "true" if alerts else "false"],
             ],
         )
         return
@@ -304,45 +291,37 @@ def detail_mode(value=None):
     if normalized not in (DETAIL_MODE_OFF, DETAIL_MODE_ALL, DETAIL_MODE_SELECTED):
         die("Detail mode must be one of: off, all, selected.")
     try:
-        mode = activity_repository.set_detail_mode_for_write(normalized)
-    except Exception as exc:
+        mode = service.change_detail_mode(normalized)
+    except StateError as exc:
         die(str(exc))
-    activity_controls.set_enabled(mode != DETAIL_MODE_OFF)
     print(f"Detailed activity mode: {mode}")
     if mode == DETAIL_MODE_SELECTED:
         print("Selected clients can be changed with: xray-activity detail-clients set CLIENT...")
 
 
-def detail_clients(args):
-    command = args[0] if args else "list"
+def detail_clients(command="list", *names):
     try:
         if command == "list":
-            status = activity_repository.detail_capture_status_for_read(
-                legacy_enabled=activity_settings.activity_enabled()
-            )
-            selected = status.get("selectedClients") or []
+            selected = service.selected_clients()
             if not selected:
                 print("No selected clients for detailed activity mode.")
                 return
             for name in selected:
                 print(name)
-            return
-        if command == "set":
-            activity_repository.set_detail_clients_for_write(args[1:])
-            print(f"Selected clients updated: {', '.join(args[1:]) if args[1:] else '-'}")
-            return
-        if command == "clear":
-            activity_repository.set_detail_clients_for_write([])
+        elif command == "set":
+            service.set_detail_clients(list(names))
+            print(f"Selected clients updated: {', '.join(names) if names else '-'}")
+        elif command == "clear":
+            service.set_detail_clients([])
             print("Selected clients cleared.")
-            return
+    except LockTimeout:
+        raise
     except Exception as exc:
         die(str(exc))
-    usage()
-    sys.exit(1)
 
 
 def report_client(name, days_value="7"):
-    report = activity_client_reports.client_report(name, days_value)
+    report = service.client_report(name, days_value)
     print(f"Activity report for client: {report['name']}")
     print(f"Period: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
     print_table(["DATE", "EVENTS", "HOSTS", "PORTS", "OUTBOUNDS", "RISKS", "BYPASS", "EXCEPTIONS", "TOP HOSTS"], report["rows"])
@@ -358,7 +337,7 @@ def report_client(name, days_value="7"):
 
 
 def suspicious(days_value="7"):
-    report = activity_client_reports.suspicious_report(days_value)
+    report = service.suspicious_report(days_value)
     print(f"Suspicious activity report: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
     if not report["rows"]:
         print("No suspicious activity found by current rules.")
@@ -367,7 +346,7 @@ def suspicious(days_value="7"):
 
 
 def geoip_risk_details(days_value="7"):
-    report = activity_client_reports.geoip_risk_details(days_value)
+    report = service.geoip_risk_details(days_value)
     print(f"GeoIP risk details: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
     print(f"Timezone: {report['timezoneLabel']}")
     for client in report["clients"]:
@@ -379,7 +358,7 @@ def geoip_risk_details(days_value="7"):
 
 
 def bypass_status():
-    rows = activity_bypass.status_rows()
+    rows = service.bypass_status()
     if not rows:
         print("No GeoIP bypass routes found.")
         return
@@ -387,7 +366,7 @@ def bypass_status():
 
 
 def bypass_events(days_value="7"):
-    report = activity_bypass.event_rows(days_value)
+    report = service.bypass_events(days_value)
     print(f"GeoIP bypass events: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
     rows = report.get("rows") or []
     if not rows:
@@ -413,7 +392,7 @@ def bypass_events(days_value="7"):
 
 def add_exception(value, source="manual"):
     try:
-        result = activity_exception_reports.add_exception(value, source)
+        result = service.add_exception(value, source)
     except (ConflictError, ValueError) as exc:
         die(str(exc))
     if not result["added"]:
@@ -425,7 +404,7 @@ def add_exception(value, source="manual"):
 
 def delete_exception(value):
     try:
-        normalized = activity_exception_reports.delete_exception(value)
+        normalized = service.delete_exception(value)
     except ValueError as exc:
         die(str(exc))
     except KeyError as exc:
@@ -437,12 +416,12 @@ def delete_exception(value):
 def delete_all_exceptions(confirmed=False):
     if not confirmed:
         die("Refusing to delete all activity exceptions without --yes.")
-    count = activity_exception_reports.delete_all_exceptions()
+    count = service.delete_all_exceptions()
     print(f"Deleted activity exceptions: {count}")
 
 
 def list_exceptions(plain=False):
-    rows = activity_exception_reports.list_exception_rows()
+    rows = service.list_exception_rows()
     if plain:
         for item in rows:
             print("\t".join([
@@ -462,7 +441,7 @@ def list_exceptions(plain=False):
 
 
 def print_exception_candidates(days_value="7", plain=False):
-    rows = activity_exception_reports.exception_candidate_rows(days_value)
+    rows = service.exception_candidate_rows(days_value)
     if plain:
         for row in rows:
             print("\t".join([
@@ -497,7 +476,7 @@ def print_exception_candidates(days_value="7", plain=False):
 
 
 def list_blocklist(plain=False):
-    rows = activity_blocklist.list_block_rows()
+    rows = service.list_block_rows()
     if plain:
         for item in rows:
             print("\t".join([
@@ -534,7 +513,7 @@ def list_blocklist(plain=False):
 
 
 def print_block_candidates(client_name, days_value="7", region="RU", plain=False):
-    rows = activity_blocklist.block_candidate_rows(client_name, days_value, region)
+    rows = service.block_candidate_rows(client_name, days_value, region)
     if plain:
         for row in rows:
             print("\t".join([
@@ -610,7 +589,7 @@ def sync_blocklist():
 
 
 def block_stats(plain=False):
-    rows = activity_blocklist.block_stats_rows()
+    rows = service.block_stats_rows()
     if plain:
         for row in rows:
             print("\t".join([
@@ -651,7 +630,7 @@ def alert_log(limit_value="50", risk_prefix=""):
     risk = risk_prefix.strip()
     if risk.lower() == "geoip":
         risk = "xray-geoip:"
-    rows = activity_repository.alert_events_for_read(risk_prefix=risk or None, limit=limit)
+    rows = service.alert_events(risk_prefix=risk or None, limit=limit)
     if not rows:
         print("No activity alert events found.")
         return
@@ -670,18 +649,6 @@ def alert_log(limit_value="50", risk_prefix=""):
             for row in rows
         ],
     )
-
-
-def local_today() -> date:
-    tzinfo, _label = manager_timezone()
-    return datetime.now(timezone.utc).astimezone(tzinfo).date()
-
-
-def counter_window(days: int) -> tuple[str, str]:
-    today = local_today()
-    start = today - timedelta(days=max(1, days) - 1)
-    end = today + timedelta(days=1)
-    return start.isoformat(), end.isoformat()
 
 
 def print_counter_rows(rows):
@@ -757,20 +724,13 @@ def counter_log(bucket_type="day", limit_value="50", client_name="", days_value=
         limit = max(1, int(limit_value))
     except ValueError:
         die("LIMIT must be a number.")
-    start = end = None
+    days = None
     if days_value:
         try:
             days = max(1, int(days_value))
         except ValueError:
             die("DAYS must be a number.")
-        start, end = counter_window(days)
-    rows = activity_repository.client_counters_for_read(
-        bucket_type=bucket_type,
-        client_name=client_name or None,
-        start=start,
-        end=end,
-        limit=limit,
-    )
+    rows = service.counters(bucket_type, limit, client_name, days)
     if not rows:
         print("No lightweight activity counters found.")
         return
@@ -782,8 +742,7 @@ def counter_growth(limit_value="50"):
         limit = max(1, int(limit_value))
     except ValueError:
         die("LIMIT must be a number.")
-    start, end = counter_window(7)
-    rows = activity_repository.client_counters_for_read(bucket_type="day", start=start, end=end, limit=10000)
+    rows = service.counters("day", 10000, days=7)
     growth_rows = activity_client_reports.counter_growth_rows(rows, limit=limit)
     if not growth_rows:
         print("No lightweight activity counter growth found.")
@@ -796,7 +755,7 @@ def error_log(limit_value="50", level=""):
         limit = max(1, int(limit_value))
     except ValueError:
         die("LIMIT must be a number.")
-    rows = activity_repository.xray_error_events_for_read(level=level or None, limit=limit)
+    rows = service.error_events(limit, level)
     if not rows:
         print("No Xray error events found.")
         return
@@ -821,8 +780,7 @@ def error_summary(days_value="7"):
         days = max(1, int(days_value))
     except ValueError:
         die("DAYS must be a number.")
-    start_day = date.today() - timedelta(days=days - 1)
-    rows = activity_repository.xray_error_events_for_read(start=f"{start_day.isoformat()}T00:00:00Z", limit=1000)
+    rows = service.error_events(1000, days=days)
     if not rows:
         print("No Xray error events found.")
         return
@@ -848,12 +806,7 @@ def error_log_days(days_value="7", limit_value="50", level=""):
         limit = max(1, int(limit_value))
     except ValueError:
         die("LIMIT must be a number.")
-    start_day = date.today() - timedelta(days=days - 1)
-    rows = activity_repository.xray_error_events_for_read(
-        level=level or None,
-        start=f"{start_day.isoformat()}T00:00:00Z",
-        limit=limit,
-    )
+    rows = service.error_events(limit, level, days)
     if not rows:
         print("No Xray error events found.")
         return
@@ -879,7 +832,7 @@ def error_detail(value):
         event_id = int(value)
     except ValueError:
         die("ERROR_ID must be a number.")
-    row = activity_repository.xray_error_event_for_read(event_id)
+    row = service.error_event(event_id)
     if not row:
         die(f"Xray error event not found: {event_id}")
     print_table(
@@ -900,11 +853,11 @@ def error_detail(value):
 
 
 def raw_logs_status():
-    print_table(["SETTING", "VALUE"], activity_rotation.raw_log_rows())
+    print_table(["SETTING", "VALUE"], service.raw_log_rows())
 
 
 def raw_log_archives(plain=False):
-    rows = activity_raw_logs.raw_log_archive_rows()
+    rows = service.raw_log_archive_rows()
     if plain:
         for row in rows:
             print("\t".join([row["path"], row["type"], row["modified"], row["size"]]))
@@ -927,30 +880,13 @@ def export_client(name, start_value, end_value, path_only=False):
     end = parse_date(end_value, "END_DATE")
     if end < start:
         die("END_DATE must not be earlier than START_DATE.")
-    events = list(activity_client_reports.iter_events(name, start, end))
-    aggregate = activity_reports.aggregate_events(events)
-    archive = activity_exports.create_client_export(name, start, end, events, aggregate)
+    archive = activity_exports.export_client(name, start, end, progress=None if path_only else print)
     if path_only:
         print(archive)
-    else:
-        print(f"Export created: {archive}")
-        print(f"Events: {len(events)}")
-        print(f"Size: {activity_reports.format_size(archive.stat().st_size)}")
-
-
-def resolve_export_archive(value):
-    try:
-        return activity_exports.resolve_export_archive(value)
-    except FileNotFoundError:
-        die(f"Activity export archive not found: {value}")
-    except PermissionError as exc:
-        die(f"Refusing to use an archive outside {EXPORT_DIR}: {exc}")
-    except ValueError:
-        die("Refusing to use a file that does not look like a .tar.gz activity export.")
 
 
 def list_exports(plain=False):
-    rows = activity_exports.export_archive_rows(activity_reports.format_size)
+    rows = activity_exports.list_exports()
     if plain:
         for row in rows:
             print("\t".join([row["path"], row["created"], row["size"], row["client"], row["period"], row["events"]]))
@@ -965,9 +901,10 @@ def list_exports(plain=False):
 
 
 def delete_export(value):
-    archive = resolve_export_archive(value)
-    size = archive.stat().st_size
-    archive.unlink()
+    try:
+        archive, size = activity_exports.delete_export(value)
+    except ValidationError as exc:
+        die(str(exc))
     print(f"Deleted activity export: {archive}")
     print(f"Freed: {activity_reports.format_size(size)}")
 
@@ -975,32 +912,30 @@ def delete_export(value):
 def delete_all_exports(confirmed=False):
     if not confirmed:
         die("Refusing to delete all activity exports without --yes.")
-    if not EXPORT_DIR.exists() or not activity_exports.export_archives():
+    result = activity_exports.remove_exports()
+    if result is None:
         print("No activity export archives found.")
         return
-    removed, total_size, warnings = activity_exports.delete_all_exports()
+    removed, total_size, warnings = result
     for warning in warnings:
         print(warning)
     print(f"Deleted activity exports: {removed}")
     print(f"Freed: {activity_reports.format_size(total_size)}")
-    print(f"Directory: {EXPORT_DIR}")
-
-
-def default_ssh_target():
-    server_addr = (activity_settings.server_env_values().get("SERVER_ADDR") or os.environ.get("SERVER_ADDR", "")).strip()
-    return activity_exports.default_ssh_target(server_addr)
+    print(f"Directory: {paths().export_dir}")
 
 
 def download_command(value, ssh_target=None, local_path="~/Downloads"):
-    archive = resolve_export_archive(value)
-    ssh_target = ssh_target or default_ssh_target()
+    try:
+        archive, ssh_target = activity_exports.download_source(value, ssh_target)
+    except ValidationError as exc:
+        die(str(exc))
     target = local_path.rstrip("/") + "/"
     print("Run this command on your local computer:")
     print(f"scp {shlex.quote(ssh_target + ':' + str(archive))} {activity_exports.quote_local_path(target)}")
 
 
 def status():
-    rows, warnings = activity_status.status_rows()
+    rows, warnings = service.status_rows()
     print_table(["SETTING", "VALUE"], rows)
     for warning in warnings:
         print(warning)
@@ -1055,7 +990,10 @@ def usage():
   xray-activity retention-overview
   xray-activity retention [DAYS]
   xray-activity cleanup [DAYS] --yes
+      Prune detailed events once and compact SQLite. Omit DAYS to use the current setting.
+      Counters use their own saved retention. Cleanup leaves both settings unchanged.
   xray-activity alert-retention [DAYS]
+  xray-activity counter-retention [DAYS]
   xray-activity error-retention [DAYS]
   xray-activity raw-log-retention access|error [DAYS]
   xray-activity raw-log-rotate-time [HH:MM]
@@ -1067,201 +1005,116 @@ def usage():
     )
 
 
+def _plain_report(report):
+    def show(*args):
+        report(*(arg for arg in args if arg != "--plain"), plain="--plain" in args)
+    return show
+
+
+def _confirmed(action):
+    def run(*args):
+        confirmed = args[-1:] == ("--yes",)
+        action(*(args[:-1] if confirmed else args), confirmed=confirmed)
+    return run
+
+
+def _retention(label, read, change):
+    def run(value=None):
+        if value is None:
+            print(f"{label}: {read()} days")
+        else:
+            change(value)
+    return run
+
+
+def raw_log_retention(kind, value=None):
+    if value is None:
+        print(f"Raw Xray {kind}.log retention: {service.raw_log_retention(kind)} days")
+    else:
+        set_raw_log_retention(kind, value)
+
+
+def geo_list(query=""):
+    query = query.upper()
+    for code in service.available_geoip_codes():
+        if not query or query in code:
+            print(code)
+
+
+def _sync():
+    sys.exit(sync_activity())
+
+
+def _rotate(*args):
+    sys.exit(rotate_raw_logs(only_if_due="--due" in args))
+
+
+# command_entry проверяет число аргументов и флаги по arguments.ACTIVITY до root.
+# Здесь остаётся только преобразование уже проверенных форм в вызовы сценариев.
+ACTIONS = {
+    "status": status,
+    "enable": enable_activity,
+    "disable": disable_activity,
+    "detail-mode": detail_mode,
+    "detail-clients": detail_clients,
+    "sync": _sync,
+    "backfill": lambda client, start, end, *modes: backfill_activity(client, start, end, modes),
+    "alerts": alert_log,
+    "alert-detection": lambda *args: set_alert_detection(*args) if args else print_alert_detection(),
+    "geoip-status": print_geoip_status,
+    "retention-overview": print_retention_overview,
+    "counters": counter_log,
+    "counters-today": lambda *args: counter_log("day", *args, days_value="1"),
+    "counters-week": lambda *args: counter_log("day", *args, days_value="7"),
+    "counters-growth": counter_growth,
+    "errors": error_log,
+    "errors-summary": error_summary,
+    "errors-days": error_log_days,
+    "error-detail": error_detail,
+    "raw-logs": raw_logs_status,
+    "raw-log-archives": _plain_report(raw_log_archives),
+    "rotate-raw-logs": _rotate,
+    "client": report_client,
+    "suspicious": suspicious,
+    "geoip-risks": geoip_risk_details,
+    "bypass-events": bypass_events,
+    "bypass-status": bypass_status,
+    "exception-candidates": _plain_report(print_exception_candidates),
+    "exceptions": _plain_report(list_exceptions),
+    "exception-add": add_exception,
+    "exception-delete": delete_exception,
+    "exception-delete-all": _confirmed(delete_all_exceptions),
+    "blocklist": _plain_report(list_blocklist),
+    "block-candidates": _plain_report(print_block_candidates),
+    "block-add": add_block,
+    "block-delete": delete_block,
+    "block-sync": sync_blocklist,
+    "block-stats": _plain_report(block_stats),
+    "export": lambda name, start, end, *flags: export_client(name, start, end, path_only="--path-only" in flags),
+    "export-list": _plain_report(list_exports),
+    "export-delete": delete_export,
+    "delete-export": delete_export,
+    "export-delete-all": _confirmed(delete_all_exports),
+    "delete-all-exports": _confirmed(delete_all_exports),
+    "download-command": download_command,
+    "retention": _retention("Activity retention", service.retention_days, set_retention_days),
+    "cleanup": _confirmed(cleanup_activity_data),
+    "alert-retention": _retention("Activity alert-log retention", service.alert_retention_days, set_alert_retention_days),
+    "counter-retention": _retention("Activity counter retention", service.counter_retention_days, set_counter_retention_days),
+    "error-retention": _retention("Xray error event retention", service.error_retention_days, set_error_event_retention_days),
+    "raw-log-retention": raw_log_retention,
+    "raw-log-rotate-time": raw_log_rotate_time,
+    "raw-log-timer-sync": lambda *args: sync_raw_log_timer(no_systemctl="--no-systemctl" in args),
+    "risk-limits": lambda *args: risk_limits(*args[1:]),
+    "geo-list": geo_list,
+}
+
+
 @command_entry('activity')
 def main():
     args = [arg for arg in sys.argv[1:] if arg != "--quiet"]
-    command = args[0] if args else "status"
-    if command == "sync":
-        sys.exit(sync_activity())
-    if command == "block-add" and len(args) in (5, 6):
-        add_block(args[1], args[2], args[3], args[4], args[5] if len(args) == 6 else "")
-        return
-    if command == "block-delete" and len(args) == 2:
-        delete_block(args[1])
-        return
-    if command == "block-sync" and len(args) == 1:
-        sync_blocklist()
-        return
-    if command == "rotate-raw-logs":
-        if args[1:] not in ([], ["--due"]):
-            usage()
-            sys.exit(1)
-        sys.exit(rotate_raw_logs(only_if_due=len(args) == 2))
-    with LOCK_PATH.open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if command == "status":
-            status()
-        elif command == "enable":
-            enable_activity()
-        elif command == "disable":
-            disable_activity()
-        elif command == "detail-mode" and len(args) in (1, 2):
-            detail_mode(args[1] if len(args) == 2 else None)
-        elif command == "detail-clients" and len(args) >= 1:
-            detail_clients(args[1:])
-        elif command == "backfill" and len(args) in (5, 6):
-            backfill_activity(args[1], args[2], args[3], args[4:])
-        elif command == "alerts" and len(args) in (1, 2, 3):
-            alert_log(args[1] if len(args) >= 2 else "50", args[2] if len(args) == 3 else "")
-        elif command == "alert-detection" and len(args) in (1, 2):
-            if len(args) == 1:
-                print_alert_detection()
-            else:
-                set_alert_detection(args[1])
-        elif command == "geoip-status" and len(args) == 1:
-            print_geoip_status()
-        elif command == "retention-overview" and len(args) == 1:
-            print_retention_overview()
-        elif command == "counters" and len(args) in (1, 2, 3, 4):
-            counter_log(
-                args[1] if len(args) >= 2 else "day",
-                args[2] if len(args) >= 3 else "50",
-                args[3] if len(args) == 4 else "",
-            )
-        elif command == "counters-today" and len(args) in (1, 2):
-            counter_log("day", args[1] if len(args) == 2 else "50", days_value="1")
-        elif command == "counters-week" and len(args) in (1, 2):
-            counter_log("day", args[1] if len(args) == 2 else "50", days_value="7")
-        elif command == "counters-growth" and len(args) in (1, 2):
-            counter_growth(args[1] if len(args) == 2 else "50")
-        elif command == "errors" and len(args) in (1, 2, 3):
-            error_log(args[1] if len(args) >= 2 else "50", args[2] if len(args) == 3 else "")
-        elif command == "errors-summary" and len(args) in (1, 2):
-            error_summary(args[1] if len(args) == 2 else "7")
-        elif command == "errors-days" and len(args) in (1, 2, 3, 4):
-            error_log_days(
-                args[1] if len(args) >= 2 else "7",
-                args[2] if len(args) >= 3 else "50",
-                args[3] if len(args) == 4 else "",
-            )
-        elif command == "error-detail" and len(args) == 2:
-            error_detail(args[1])
-        elif command == "raw-logs" and len(args) == 1:
-            raw_logs_status()
-        elif command == "raw-log-archives" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--plain":
-                usage()
-                sys.exit(1)
-            raw_log_archives(plain=len(args) == 2)
-        elif command == "client" and len(args) in (2, 3):
-            report_client(args[1], args[2] if len(args) == 3 else "7")
-        elif command == "suspicious" and len(args) in (1, 2):
-            suspicious(args[1] if len(args) == 2 else "7")
-        elif command == "geoip-risks" and len(args) in (1, 2):
-            geoip_risk_details(args[1] if len(args) == 2 else "7")
-        elif command == "bypass-events" and len(args) in (1, 2):
-            bypass_events(args[1] if len(args) == 2 else "7")
-        elif command == "bypass-status" and len(args) == 1:
-            bypass_status()
-        elif command == "exception-candidates" and len(args) in (1, 2, 3):
-            plain = "--plain" in args
-            values = [arg for arg in args[1:] if arg != "--plain"]
-            print_exception_candidates(values[0] if values else "7", plain=plain)
-        elif command == "exceptions" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--plain":
-                usage()
-                sys.exit(1)
-            list_exceptions(plain=len(args) == 2)
-        elif command == "exception-add" and len(args) in (2, 3):
-            add_exception(args[1], args[2] if len(args) == 3 else "manual")
-        elif command == "exception-delete" and len(args) == 2:
-            delete_exception(args[1])
-        elif command == "exception-delete-all" and len(args) in (1, 2):
-            delete_all_exceptions(confirmed=len(args) == 2 and args[1] == "--yes")
-        elif command == "blocklist" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--plain":
-                usage()
-                sys.exit(1)
-            list_blocklist(plain=len(args) == 2)
-        elif command == "block-candidates" and len(args) in (2, 3, 4, 5):
-            plain = "--plain" in args
-            values = [arg for arg in args[1:] if arg != "--plain"]
-            print_block_candidates(
-                values[0],
-                values[1] if len(values) >= 2 else "7",
-                values[2] if len(values) >= 3 else "RU",
-                plain=plain,
-            )
-        elif command == "block-stats" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--plain":
-                usage()
-                sys.exit(1)
-            block_stats(plain=len(args) == 2)
-        elif command == "export" and len(args) in (4, 5):
-            if len(args) == 5 and args[4] != "--path-only":
-                usage()
-                sys.exit(1)
-            export_client(args[1], args[2], args[3], path_only=len(args) == 5)
-        elif command == "export-list" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--plain":
-                usage()
-                sys.exit(1)
-            list_exports(plain=len(args) == 2)
-        elif command in ("export-delete", "delete-export") and len(args) == 2:
-            delete_export(args[1])
-        elif command in ("export-delete-all", "delete-all-exports") and len(args) in (1, 2):
-            delete_all_exports(confirmed=len(args) == 2 and args[1] == "--yes")
-        elif command == "download-command" and len(args) in (2, 3, 4):
-            download_command(args[1], args[2] if len(args) >= 3 else None, args[3] if len(args) >= 4 else "~/Downloads")
-        elif command == "retention" and len(args) in (1, 2):
-            if len(args) == 1:
-                print(f"Activity retention: {activity_settings.retention_days()} days")
-            else:
-                set_retention_days(args[1])
-        elif command == "cleanup" and len(args) in (2, 3):
-            if args[-1] != "--yes":
-                usage()
-                sys.exit(1)
-            cleanup_activity_data(args[1] if len(args) == 3 else None, confirmed=True)
-        elif command == "alert-retention" and len(args) in (1, 2):
-            if len(args) == 1:
-                print(f"Activity alert-log retention: {activity_settings.alert_retention_days()} days")
-            else:
-                set_alert_retention_days(args[1])
-        elif command == "error-retention" and len(args) in (1, 2):
-            if len(args) == 1:
-                print(f"Xray error event retention: {activity_settings.xray_error_event_retention_days()} days")
-            else:
-                set_error_event_retention_days(args[1])
-        elif command == "raw-log-retention" and len(args) in (2, 3):
-            if args[1] not in ("access", "error"):
-                usage()
-                sys.exit(1)
-            if len(args) == 2:
-                days = (
-                    activity_settings.xray_access_log_retention_days()
-                    if args[1] == "access"
-                    else activity_settings.xray_error_log_retention_days()
-                )
-                print(f"Raw Xray {args[1]}.log retention: {days} days")
-            else:
-                set_raw_log_retention(args[1], args[2])
-        elif command == "raw-log-rotate-time" and len(args) in (1, 2):
-            if len(args) == 1:
-                print(f"Raw Xray log rotate time: {activity_settings.raw_log_rotate_time()}")
-            else:
-                set_raw_log_rotate_time(args[1])
-        elif command == "raw-log-timer-sync" and len(args) in (1, 2):
-            if len(args) == 2 and args[1] != "--no-systemctl":
-                usage()
-                sys.exit(1)
-            sync_raw_log_timer(no_systemctl=len(args) == 2)
-        elif command == "risk-limits" and len(args) in (1, 6):
-            if len(args) == 1:
-                print_risk_limits()
-            elif args[1] == "set":
-                set_risk_limits(args[2], args[3], args[4], args[5])
-            else:
-                usage()
-                sys.exit(1)
-        elif command == "geo-list" and len(args) in (1, 2):
-            query = args[1].upper() if len(args) == 2 else ""
-            for code in activity_parser.available_geoip_codes():
-                if not query or query in code:
-                    print(code)
-        else:
-            usage()
-            sys.exit(1)
+    command, *values = args or ["status"]
+    ACTIONS[command](*values)
 
 
 if __name__ == "__main__":

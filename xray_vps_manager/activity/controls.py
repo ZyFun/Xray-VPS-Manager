@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+import threading
 
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
-from xray_vps_manager.activity import time as activity_time
-from xray_vps_manager.activity.constants import CONFIG_PATH, DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.core import clock, process, settings as core_settings
+from xray_vps_manager.core.compensation import compensate
+from xray_vps_manager.core.errors import ConflictError, ValidationError
+from xray_vps_manager.core.locks import activity_lock, manager_lock
+from xray_vps_manager.core.paths import paths
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity as sqlite_activity
 
 
 def load_activity_db() -> dict:
@@ -16,7 +24,7 @@ def load_activity_db() -> dict:
 
 
 def access_log_setting() -> str:
-    config = repository.load_json(CONFIG_PATH, {})
+    config = repository.load_json(paths().config, {})
     return config.get("log", {}).get("access", "")
 
 
@@ -31,25 +39,70 @@ def set_enabled(value: bool) -> None:
     settings.write_server_env(env)
 
 
-def prune_activity(db: dict, force: bool = False) -> int:
-    return repository.prune_activity(
-        db,
-        settings.retention_days(),
-        activity_time.today_utc_date(),
-        activity_time.utc_now(),
-        force=force,
-    )
+@contextmanager
+def _retention_change(key: str, days: int):
+    """Блокировки уже взяты сценарием. Сбой замены файла откатывает DELETE."""
+    def restore():
+        if core_settings.env_bytes() != original:
+            core_settings.replace_env_if_unchanged(original, expected=updated)
+
+    with database.report_errors(message="Activity retention update failed"), ExitStack() as commit:
+        original = core_settings.env_bytes()
+        env = settings.with_activity_defaults(settings.server_env_values())
+        env[key] = str(days)
+        updated = core_settings.env_text(env).encode()
+        replacing = False
+        try:
+            with database.write_session() as connection:
+                yield connection, env
+                if threading.current_thread() is threading.main_thread():
+                    commit.enter_context(process.cancellation_signals())
+                replacing = True
+                core_settings.replace_env_if_unchanged(updated, expected=original)
+                # После успешного COMMIT отмена уже не должна возвращать старый файл.
+                # Доставляем сигнал за пределами обработчика компенсации.
+                commit.enter_context(process.defer_cancellation())
+        except ConflictError:
+            # Файл уже изменён другим писателем. Наша замена не начиналась.
+            raise
+        except BaseException as exc:
+            if replacing:  # Возможен поздний отказ после rename или при COMMIT SQLite.
+                compensate(exc, [("server.env", restore)])
+            raise
+
+
+@activity_lock(purpose="retention")
+def change_retention(days: int, *, progress) -> tuple[int, int]:
+    progress(f"Activity retention will be set to {days} days. Pruning old activity events...")
+    return set_retention_days(str(days))
 
 
 def set_retention_days(value: str) -> tuple[int, int]:
+    """Сохраняет постоянный срок под блокировкой change_retention."""
     days = settings.parse_retention_days(value)
-    env = settings.with_activity_defaults(settings.server_env_values())
-    env["ACTIVITY_RETENTION_DAYS"] = str(days)
-    settings.write_server_env(env)
-    db = load_activity_db()
-    db["retentionDays"] = days
-    removed = prune_activity(db, force=True)
-    repository.save_activity_db(db)
+    with _retention_change("ACTIVITY_RETENTION_DAYS", days) as (connection, env):
+        metadata = sqlite_activity.get_source_metadata(connection)
+        metadata.update(retentionDays=days, enabled=settings.activity_enabled(env))
+        removed = repository.prune_activity(
+            metadata, days, clock.today_utc_date(), clock.utc_now_seconds(), force=True, connection=connection,
+        )
+        repository.save_source_metadata(connection, metadata)
+    return days, removed
+
+
+def set_counter_retention_days(value: str) -> tuple[int, int]:
+    try:
+        days = settings.parse_retention_days(value)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    with (
+        manager_lock(purpose="counter-retention"),
+        activity_lock(purpose="counter-retention"),
+        _retention_change("ACTIVITY_COUNTER_RETENTION_DAYS", days) as (connection, env),
+    ):
+        removed = repository.prune_client_counters(
+            connection, clock.utc_now_seconds(), days, clock.manager_timezone(env).tz,
+        )
     return days, removed
 
 
@@ -60,10 +113,11 @@ def _set_env_value(key: str, value: str) -> None:
 
 
 def _cutoff_for_retention(days: int):
-    cutoff_date = activity_time.today_utc_date() - timedelta(days=days - 1)
+    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
     return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
 
 
+@activity_lock(purpose="alert-retention")
 def set_alert_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("ACTIVITY_ALERT_RETENTION_DAYS", str(days))
@@ -71,11 +125,13 @@ def set_alert_retention_days(value: str) -> tuple[int, int]:
     return days, removed
 
 
+@activity_lock(purpose="alert-detection")
 def set_alert_detection_enabled(value: bool) -> bool:
     _set_env_value("ACTIVITY_ALERTS_ENABLED", "true" if value else "false")
     return value
 
 
+@activity_lock(purpose="error-retention")
 def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
     _set_env_value("XRAY_ERROR_EVENT_RETENTION_DAYS", str(days))
@@ -83,6 +139,7 @@ def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     return days, removed
 
 
+@activity_lock(purpose="raw-log-retention")
 def set_raw_log_retention_days(kind: str, value: str) -> int:
     days = settings.parse_retention_days(value)
     if kind == "access":
@@ -100,6 +157,18 @@ def set_raw_log_rotate_time(value: str) -> str:
         raise ValueError("Rotate time must be in HH:MM format.")
     _set_env_value("XRAY_RAW_LOG_ROTATE_TIME", parsed)
     return parsed
+
+
+@activity_lock(purpose="risk-limits")
+def risk_limits(*values, progress=None):
+    if values:
+        try:
+            set_risk_limits(*values)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if progress:
+            progress("Activity suspicious limits updated.")
+    return risk_limit_rows()
 
 
 def set_risk_limits(
@@ -126,6 +195,7 @@ def risk_limit_rows() -> list[list[object]]:
     ]
 
 
+@activity_lock(purpose="enable")
 def enable_activity() -> list[str]:
     repository.ensure_dirs()
     set_enabled(True)
@@ -145,6 +215,7 @@ def enable_activity() -> list[str]:
     return messages
 
 
+@activity_lock(purpose="disable")
 def disable_activity() -> list[str]:
     set_enabled(False)
     repository.set_detail_mode_for_write(DETAIL_MODE_OFF)

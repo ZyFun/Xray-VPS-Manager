@@ -2,14 +2,13 @@
 
 Характеризация: вывод отчётов активности и `xray-activity status` на фикстуре access.log после
 прогона sync с подробным журналом — ожидания не меняются после правки. Регрессия: прогон sync,
-`save_activity_db` (его вызывают `controls`, `cleanup`, `sync`) не пишут строку `activity.summary`
+`cleanup` и `save_activity_db` не пишут строку `activity.summary`
 и удаляют накопленную, повторный прогон её не создаёт.
 """
 
 from __future__ import annotations
 
 from contextlib import ExitStack
-from datetime import date
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,7 +25,6 @@ from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 
 SUMMARY_KEY = sqlite_activity.ACTIVITY_SUMMARY_KEY
-REPORT_DAY = date(2026, 6, 12)
 OLD_SUMMARY = {"alice": {"totalEvents": 7, "days": {"2026-06-12": {"events": 7}}}}
 
 
@@ -65,10 +63,6 @@ class ActivityReportsCharacterizationTests(SummaryRemovalCase):
         )
 
     def report_patches(self, stack: ExitStack) -> None:
-        stack.enter_context(mock.patch.object(database, "MANAGER_DB_PATH", self.db_path))
-        stack.enter_context(
-            mock.patch.object(client_reports.activity_time, "date_range_from_days", return_value=(REPORT_DAY, REPORT_DAY))
-        )
         stack.enter_context(mock.patch.object(client_reports.activity_exceptions, "exception_items_for_read", return_value=[]))
         stack.enter_context(
             mock.patch.object(client_reports, "known_credential_connections", return_value=["vless-reality"])
@@ -115,15 +109,13 @@ class ActivityReportsCharacterizationTests(SummaryRemovalCase):
 
     def test_status_rows(self) -> None:
         with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(database, "MANAGER_DB_PATH", self.db_path))
-            stack.enter_context(mock.patch.object(activity_status, "MANAGER_DB_PATH", self.db_path))
             stack.enter_context(mock.patch.object(activity_status.settings, "activity_enabled", return_value=True))
             stack.enter_context(mock.patch.object(activity_status.repository, "load_json", return_value={}))
             stack.enter_context(mock.patch.object(activity_status.activity_exceptions, "exception_items_for_read", return_value=[]))
             stack.enter_context(mock.patch.object(activity_status.activity_blocklist, "block_items", return_value=[]))
             stack.enter_context(mock.patch.object(activity_status.activity_blocklist, "active_block_items", return_value=[]))
             stack.enter_context(mock.patch.object(activity_status.settings, "xray_geoip_warning_code", return_value=""))
-            stack.enter_context(mock.patch.object(activity_status.activity_parser, "geoip_path", return_value=None))
+            stack.enter_context(mock.patch.object(activity_status.activity_geoip, "geoip_path", return_value=None))
             stack.enter_context(mock.patch.object(activity_status, "first_event_status", return_value="2026-06-12"))
             rows, warnings = activity_status.status_rows()
 
@@ -171,7 +163,7 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         self.assertIsNone(self.summary_row())
 
     def test_save_activity_db_does_not_write_summary_and_removes_old_one(self) -> None:
-        """`controls` (срок хранения, вкл/выкл журнала) и `cleanup` сохраняют состояние тем же вызовом."""
+        """`controls` сохраняет состояние при изменении срока хранения и включении журнала."""
         self.seed_summary()
         db = {"version": 1, "enabled": True, "retentionDays": 90, "clients": OLD_SUMMARY, "accessLog": {"offset": 5}}
 
@@ -187,7 +179,7 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         with ExitStack() as stack:
             self.sync_patches(stack)
             writes = self.recorded_summary_writes(
-                lambda: activity_cleanup._apply_retention(30, db_path=self.db_path)
+                lambda: activity_cleanup._apply_retention(30, configured_days=365, db_path=self.db_path)
             )
 
         self.assertEqual(writes, [])
