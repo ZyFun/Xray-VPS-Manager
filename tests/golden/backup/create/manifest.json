@@ -1,0 +1,41 @@
+{
+  "createdAt": "2026-10-06T12:00:00Z",
+  "xrayVersion": "Xray 26.1.1",
+  "hostSpecificServerEnvKeysOmitted": [
+    "SERVER_ADDR",
+    "SECURITY_AUDIT_LAST_RUN",
+    "MANAGER_PYTHON"
+  ],
+  "caddyConfig": {
+    "configured": false,
+    "caddyfileArchive": "",
+    "confDirArchive": ""
+  },
+  "caddyRandomTls": {
+    "configured": false,
+    "enabled": false,
+    "envArchive": "",
+    "configsArchive": "",
+    "service": "xray-caddy-random-tls@.service",
+    "timer": "xray-caddy-random-tls@.timer",
+    "sites": []
+  },
+  "files": [
+    {
+      "source": "<ROOT>/usr/local/etc/xray/config.json",
+      "archive": "usr/local/etc/xray/config.json",
+      "size": "<SIZE>"
+    },
+    {
+      "source": "<ROOT>/usr/local/etc/xray/server.env",
+      "archive": "usr/local/etc/xray/server.env",
+      "size": "<SIZE>"
+    },
+    {
+      "source": "<ROOT>/usr/local/etc/xray/manager.db",
+      "archive": "usr/local/etc/xray/manager.db",
+      "size": "<SIZE>"
+    }
+  ],
+  "warning": "This archive contains Xray private keys, client UUIDs, Trojan passwords, traffic data, activity metadata, and Caddy site configs when present. It does not contain Caddy certificate cache files."
+}

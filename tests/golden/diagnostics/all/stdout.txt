@@ -1,0 +1,48 @@
+OK: root privileges
+OK: <ROOT>/usr/local/bin/xray version 26.1.1
+OK: geoip.dat and geosite.dat exist
+OK: helper scripts are installed and executable
+OK: systemd unit files match canonical texts
+OK: helper scripts use /usr/local/bin/python3.12 (Python 3.12.8)
+OK: helper Python scripts compile
+OK: manager Python package installed and compiles: 1 files
+OK: <ROOT>/usr/local/etc/xray/config.json parsed
+OK: <ROOT>/usr/local/etc/xray/manager.db clients loaded from SQLite
+OK: <ROOT>/usr/local/etc/xray/manager.db traffic loaded from SQLite
+OK: <ROOT>/usr/local/etc/xray/manager.db activity exceptions loaded from SQLite
+OK: <ROOT>/usr/local/etc/xray/manager.db activity blocklist loaded from SQLite: entries=0, stats=0
+OK: <ROOT>/usr/local/etc/xray/manager.db Telegram settings loaded from SQLite
+OK: <ROOT>/usr/local/etc/xray/manager.db schema=8, journal=wal, quick_check=ok, connections=1, clients=1, traffic=0, activityEvents=0, activityAlerts=0, activityCounters=0, activityExceptions=0, activityBlocklist=0, activityBlocklistHits=0, bypassRoutes=0, xrayErrors=0, telegramSubscriptions=0
+OK: <ROOT>/usr/local/etc/xray/server.env parsed
+OK: MANAGER_TIMEZONE=Europe/Moscow
+OK: Reality connections OK: vless-reality:443
+OK: Active VLESS/Trojan duplicate client names OK: none
+OK: Xray configuration OK
+OK: xray.service active
+OK: Reality TCP ports accept local connections: 443
+OK: Stats API config is enabled
+OK: Stats API responds on 127.0.0.1:10085
+OK: traffic, raw-log rotation, and expiry timers active
+OK: xray-traffic-sync.service runs traffic sync, activity sync, Telegram notifications, limits, expiry checks, and daily summaries
+OK: xray-traffic-sync.service steps are independent (ExecStart=-)
+OK: xray-telegram-poller.service active for Telegram user long polling
+OK: xray-traffic-sync runs successfully
+OK: xray-activity status runs successfully
+OK: xray-telegram status runs successfully
+OK: xray-client list runs successfully
+OK: SQLite matches active managed connections
+OK: SQLite client rows are known
+OK: traffic history matches retained totals
+OK: traffic-limit reset state OK
+OK: BitTorrent traffic is blocked
+OK: Cascade outbound is not configured
+OK: WARP outbound is not configured
+OK: GeoIP routing warnings are disabled
+OK: GeoIP bypass is not configured
+OK: Activity global blocklist is empty
+OK: Caddy не установлен
+OK: TLS certificate diagnostics skipped: no direct TLS certs or managed Caddy TLS connections
+OK: Deprecated Trojan/WebSocket check OK: none
+OK: sensitive file permissions OK: config.json=640, server.env=640, manager.db=640
+
+OK: All diagnostics passed.

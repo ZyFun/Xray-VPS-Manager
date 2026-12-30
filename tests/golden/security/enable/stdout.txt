@@ -1,0 +1,26 @@
+=============== Включить вход по паролю SSH ================
+
+Будет убрана managed-настройка Xray VPS Manager, которая отключала вход по паролю.
+После этого парольный вход включится, если он разрешён основным sshd_config или drop-in файлами сервера.
+Вход по SSH-ключам не отключается.
+
+Effective SSH config по данным sshd -T:
+pubkeyauthentication: yes
+passwordauthentication: no
+kbdinteractiveauthentication: no
+challengeresponseauthentication: no
+permitrootlogin: prohibit-password
+
+Парольный вход SSH отключен.
+<ROOT>/root/.ssh/authorized_keys: 1 ключ(ей)
+Managed drop-in: <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf (есть)
+
+Включить парольный вход SSH сейчас [y/N]: Бэкап SSH config: <ROOT>/etc/ssh/sshd_config.bak.20261006120000
+Бэкап managed drop-in: <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf.bak.20261006120000
+Удалён ранний Include для <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf из <ROOT>/etc/ssh/sshd_config.
+Удалён managed drop-in: <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf
+SSH service обновлён через: systemctl reload ssh
+Готово: вход по паролю SSH включён.
+Проверь новый вход из отдельного терминала перед закрытием текущей SSH-сессии.
+
+============================================================

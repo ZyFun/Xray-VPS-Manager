@@ -1,0 +1,16 @@
+<PYTHON> -I -B -c <CHECK_BACKUP> package <CURRENT>
+<PYTHON> -I -B -c <CHECK_BACKUP> source <CURRENT>
+<ROOT>/python -I -c <PROBE>
+<ROOT>/usr/local/sbin/xray-vps-manager units sync
+/bin/systemctl daemon-reload
+/bin/systemctl try-restart xray-traffic-sync.timer
+/bin/systemctl try-restart xray-raw-log-rotate.timer
+/bin/systemctl try-restart xray-client-expire.timer
+/bin/systemctl try-restart xray-traffic-sync.service
+/bin/systemctl try-restart xray-raw-log-rotate.service
+/bin/systemctl try-restart xray-client-expire.service
+/bin/systemctl try-restart xray-telegram-poller.service
+/bin/systemctl reset-failed xray-traffic-sync.timer xray-raw-log-rotate.timer xray-client-expire.timer xray-traffic-sync.service xray-raw-log-rotate.service xray-client-expire.service xray-telegram-poller.service
+<ROOT>/usr/local/sbin/xray-vps-manager --help
+<ROOT>/usr/local/sbin/xray-manager-update --help
+<ROOT>/usr/local/sbin/xray-test

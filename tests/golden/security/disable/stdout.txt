@@ -1,0 +1,25 @@
+=============== Отключить вход по паролю SSH ===============
+
+Будет отключён только вход по логину и паролю.
+SSH-сервис и вход по SSH-ключам останутся включены.
+Перед применением скрипт проверит root authorized_keys и валидность sshd config.
+
+Effective SSH config по данным sshd -T:
+pubkeyauthentication: yes
+passwordauthentication: yes
+kbdinteractiveauthentication: no
+challengeresponseauthentication: no
+permitrootlogin: prohibit-password
+
+Парольный вход SSH может быть разрешен.
+<ROOT>/root/.ssh/authorized_keys: 1 ключ(ей)
+Managed drop-in: <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf (нет)
+
+После применения текущая сессия обычно остаётся открытой, но новый вход по паролю будет запрещён.
+Отключить парольный вход SSH сейчас [y/N]: Бэкап SSH config: <ROOT>/etc/ssh/sshd_config.bak.20261006120000
+Добавлен ранний Include для <ROOT>/etc/ssh/sshd_config.d/00-xray-vps-manager.conf в <ROOT>/etc/ssh/sshd_config.
+SSH service обновлён через: systemctl reload ssh
+Готово: вход по паролю SSH отключён, вход по SSH-ключам оставлен.
+Проверь новый вход из отдельного терминала: ssh root@SERVER_HOST
+
+============================================================

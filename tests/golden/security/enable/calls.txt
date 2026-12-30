@@ -1,0 +1,8 @@
+/usr/local/bin/xray version
+/usr/local/bin/xray version
+/usr/sbin/sshd -T
+/usr/sbin/sshd -t
+/usr/sbin/sshd -T
+systemctl reload ssh
+/usr/local/bin/xray version
+/usr/local/bin/xray version

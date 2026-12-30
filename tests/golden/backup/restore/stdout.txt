@@ -1,0 +1,9 @@
+Pre-restore backup: <ROOT>/root/xray_backups/xray-backup-20261006-120000000000Z.tar.gz
+Pre-restore SQLite backup: <ROOT>/root/xray_backups/manager-db-pre-restore/manager-pre-restore-20261006-120000Z.db
+Restored from: <ROOT>/root/xray_backups/xray-backup-20261006-120000Z.tar.gz
+Restored files:
+  <ROOT>/usr/local/etc/xray/config.json
+  <ROOT>/usr/local/etc/xray/server.env
+  <ROOT>/usr/local/etc/xray/manager.db
+Caddy TLS randomizer timer restored: disabled
+Xray status: active

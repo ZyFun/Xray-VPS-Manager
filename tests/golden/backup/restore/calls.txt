@@ -1,0 +1,18 @@
+systemctl is-active --quiet xray-traffic-sync.timer
+systemctl is-active --quiet xray-raw-log-rotate.timer
+systemctl is-active --quiet xray-client-expire.timer
+systemctl is-active --quiet xray-telegram-poller.service
+systemctl is-active --quiet xray.service
+systemctl stop xray-traffic-sync.timer xray-raw-log-rotate.timer xray-client-expire.timer xray-traffic-sync.service xray-raw-log-rotate.service xray-client-expire.service xray-telegram-poller.service
+systemctl stop xray
+/usr/local/bin/xray version
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+systemctl stop xray
+systemctl reset-failed xray
+systemctl restart xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl disable --now xray-caddy-random-tls.timer
+systemctl stop xray-caddy-random-tls.service
+systemctl start xray-traffic-sync.timer xray-client-expire.timer xray-telegram-poller.service

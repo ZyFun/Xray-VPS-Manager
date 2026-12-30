@@ -1,0 +1,4 @@
+MANAGER_TIMEZONE: Europe/Berlin
+Current time: 2026-10-06 14:00:00 CEST
+Normalized access deadlines: 1
+Raw log rotation timer: *-*-* 03:00:00 Europe/Berlin

@@ -1,0 +1,3 @@
+Current manager version: v<CURRENT>
+Latest GitHub release: v99.0.0
+<ESC>[32mOK: Доступно обновление менеджера: v<CURRENT> -> v99.0.0<ESC>[0m

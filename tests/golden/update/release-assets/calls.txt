@@ -1,0 +1,5 @@
+<ROOT>/usr/local/bin/xray version
+curl -fL --retry 3 --connect-timeout 20 --max-time 240 -o <ROOT>/xray-update-<TMP>/Xray-linux-64.zip https://releases.invalid/download/v26.2.2/Xray-linux-64.zip
+curl -fL --retry 3 --connect-timeout 20 --max-time 240 -o <ROOT>/xray-update-<TMP>/Xray-linux-64.zip.dgst https://releases.invalid/download/v26.2.2/Xray-linux-64.zip.dgst
+<ROOT>/xray-update-<TMP>/xray/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+<ROOT>/xray-update-<TMP>/xray/xray version

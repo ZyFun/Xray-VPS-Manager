@@ -1,0 +1,11 @@
+curl -fL --retry 3 --connect-timeout 20 --max-time 240 -o <ROOT>/xray-assets-<TMP>/Xray-linux-64.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+curl -fL --retry 3 --connect-timeout 20 --max-time 240 -o <ROOT>/xray-assets-<TMP>/Xray-linux-64.zip.dgst https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip.dgst
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+systemctl stop xray
+systemctl reset-failed xray
+systemctl restart xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray

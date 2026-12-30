@@ -1,0 +1,2 @@
+WARN: Запускаю диагностику сервера: перед обновлением
+FAIL: Telegram poller service: inactive

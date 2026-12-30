@@ -1,0 +1,6 @@
+WARN: Обновляю geo assets из official latest Xray...
+OK: SHA256 digest verified
+FAIL: Asset update failed: Не удалось запустить установленную конфигурацию Xray (update)
+Command '['<ROOT>/usr/local/bin/xray', 'run', '-test', '-config', '<ROOT>/usr/local/etc/xray/config.json']' returned non-zero exit status 1.
+fixture: invalid assets
+WARN: Восстанавливаю предыдущие geo assets...
