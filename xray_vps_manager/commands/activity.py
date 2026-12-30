@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import re
-import shlex
 import signal
 import sys
 from datetime import date
@@ -26,6 +25,7 @@ from xray_vps_manager.commands.presenters import print_counter_retention
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.errors import ConflictError, LockTimeout, ManagerError, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.terminal import print_table
+from xray_vps_manager.db import database
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
 
@@ -925,12 +925,11 @@ def delete_all_exports(confirmed=False):
 
 def download_command(value, ssh_target=None, local_path="~/Downloads"):
     try:
-        archive, ssh_target = activity_exports.download_source(value, ssh_target)
+        command = activity_exports.download_command(value, ssh_target, local_path)
     except ValidationError as exc:
         die(str(exc))
-    target = local_path.rstrip("/") + "/"
     print("Run this command on your local computer:")
-    print(f"scp {shlex.quote(ssh_target + ':' + str(archive))} {activity_exports.quote_local_path(target)}")
+    print(command)
 
 
 def status():
@@ -1113,7 +1112,8 @@ ACTIONS = {
 def main():
     args = [arg for arg in sys.argv[1:] if arg != "--quiet"]
     command, *values = args or ["status"]
-    ACTIONS[command](*values)
+    with database.report_errors(message=f"xray-activity {command}"):
+        ACTIONS[command](*values)
 
 
 if __name__ == "__main__":
