@@ -6,66 +6,22 @@ import fnmatch
 import ipaddress
 import re
 from pathlib import Path
-from urllib.parse import urlparse
 
+from xray_vps_manager.activity.destinations import (
+    classify_value, host_for_match as host_for_exception_match, ip_key, normalize_value,
+)
 from xray_vps_manager.core.clock import utc_stamp
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
-from xray_vps_manager.xray.accesslog import parse_target
-
-
-EXCEPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:*?/-]+$")
 
 
 def normalize_exception_value(value: str, fatal: bool = True) -> str:
-    def fail(message):
-        raise ValueError(message)
-
-    raw = str(value or "").strip()
-    if not raw:
-        fail("Exception value must not be empty.")
-
-    if raw.startswith(("tcp:", "udp:")):
-        _network, host, _port = parse_target(raw)
-        raw = host or raw
-
-    if "://" in raw:
-        parsed = urlparse(raw)
-        raw = parsed.hostname or raw
-
-    raw = raw.strip().strip("[]").strip().lower()
-    if not raw:
-        fail("Exception value must contain a domain, IP, CIDR, or wildcard mask.")
-
-    if "/" not in raw and raw.count(":") == 1:
-        host, port = raw.rsplit(":", 1)
-        if port.isdigit():
-            raw = host.strip("[]")
-
-    if not EXCEPTION_VALUE_RE.fullmatch(raw):
-        fail("Exception may contain only letters, digits, dot, dash, underscore, *, ?, /, and :.")
-    return raw
+    return normalize_value(value, blocklist=False)
 
 
 def classify_exception_value(value: str, fatal: bool = True) -> tuple[str, str]:
-    normalized = normalize_exception_value(value, fatal=fatal)
-    if "/" in normalized:
-        try:
-            ipaddress.ip_network(normalized, strict=False)
-            return normalized, "cidr"
-        except ValueError:
-            if fatal:
-                raise ValueError("CIDR exception must be a valid IP network, for example 203.0.113.0/24.")
-            raise
-    try:
-        ipaddress.ip_address(normalized)
-        return normalized, "ip"
-    except ValueError:
-        pass
-    if "*" in normalized or "?" in normalized:
-        return normalized, "mask"
-    return normalized, "domain"
+    return classify_value(value, blocklist=False, fatal=fatal)
 
 
 def load_activity_exceptions(*, db_path: str | Path | None = None) -> dict:
@@ -85,20 +41,58 @@ def _upsert_exception(connection, item: dict) -> None:
         sqlite_activity.upsert_exception(connection, item)
 
 
+def _address_key(value: str, kind: str) -> str | None:
+    """Старые ключи могут содержать адрес узла в CIDR или полную запись IPv6."""
+    if kind == "ip":
+        return ip_key(value)
+    if kind == "cidr":
+        try:
+            return str(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            return None
+    return None
+
+
+def _equivalent_keys(connection, value: str, kind: str):
+    if kind == "cidr" or (kind == "ip" and ":" in value):
+        for key in sqlite_activity.exception_values_for_kind(connection, kind):
+            if _address_key(key, kind) == value:
+                yield key
+
+
 def add_exception(value: str, source: str = "manual") -> dict:
     normalized, kind = classify_exception_value(value)
     with database.write_session(database.database_path()) as connection:
         added = not sqlite_activity.exception_exists(connection, normalized)
         if added:
+            if key := next(_equivalent_keys(connection, normalized, kind), None):
+                return {"added": False, "value": key, "kind": kind}
             _upsert_exception(connection, {
                 "value": normalized, "kind": kind, "source": normalize_source(source), "createdAt": utc_stamp(),
             })
     return {"added": added, "value": normalized, "kind": kind}
 
 
+def _key_for_delete(connection, value: str) -> str:
+    # Меню передаёт точный ключ из списка, в том числе для старой маски или сети.
+    raw = str(value or "").strip().lower()
+    if sqlite_activity.exception_exists(connection, raw):
+        return raw
+    canonical, kind = classify_exception_value(value)
+    if canonical != raw and sqlite_activity.exception_exists(connection, canonical):
+        return canonical
+    matches = _equivalent_keys(connection, canonical, kind)
+    key = next(matches, None)
+    if key is None:
+        raise KeyError(canonical)
+    if next(matches, None) is not None:
+        raise ValueError("Multiple activity exceptions match. Specify the exact value from the list.")
+    return key
+
+
 def delete_exception(value: str) -> str:
-    normalized, _kind = classify_exception_value(value)
     with database.write_session(database.database_path()) as connection:
+        normalized = _key_for_delete(connection, value)
         if not sqlite_activity.delete_exception(connection, normalized):
             raise KeyError(normalized)
     return normalized
@@ -141,8 +135,8 @@ def write_activity_exceptions_to_sqlite_for_write(
 ) -> bool:
     try:
         with database.write_session(database.database_path(db_path)) as connection:
-            incoming = {item["value"]: item for item in load_activity_exceptions_from_dict(db)["items"]}
             current = {item["value"]: item for item in sqlite_activity.list_exceptions(connection)}
+            incoming = _snapshot_items(db, current)
             for value in current.keys() - incoming.keys():
                 sqlite_activity.delete_exception(connection, value)
             for value, item in incoming.items():
@@ -156,40 +150,43 @@ def write_activity_exceptions_to_sqlite_for_write(
 
 
 def load_activity_exceptions_from_dict(db: dict) -> dict:
+    return {"version": 1, "items": list(_snapshot_items(db, {}).values())}
+
+
+def _snapshot_items(db: dict, current: dict) -> dict:
     if not isinstance(db, dict):
         db = {}
-    items = []
-    seen = set()
+    items = {}
+    stored = {}
+    for key, item in current.items():
+        canonical = _address_key(key, item["kind"])
+        if canonical and (canonical not in stored or key == canonical):
+            stored[canonical] = key
     for item in db.get("items", []):
         if isinstance(item, str):
             item = {"value": item, "source": "imported"}
         if not isinstance(item, dict):
             continue
+        raw = str(item.get("value") or "").strip().lower()
         try:
             value, kind = classify_exception_value(item.get("value", ""), fatal=False)
         except ValueError:
+            if raw in current:
+                items[raw] = current[raw]
             continue
-        if value in seen:
-            continue
-        seen.add(value)
-        items.append({
+        if kind in ("cidr", "ip") and value in stored:
+            # Не сворачиваем старые дубли при повторном сохранении снимка.
+            key = raw if raw in current else stored[value]
+            if key != value:
+                items[key] = current[key]
+                continue
+        items.setdefault(value, {
             "value": value,
             "kind": kind,
             "createdAt": item.get("createdAt") or utc_stamp(),
             "source": item.get("source") or "manual",
         })
-    return {"version": 1, "items": items}
-
-
-def host_for_exception_match(host: str) -> str:
-    value = str(host or "").strip().strip("[]").lower()
-    if not value:
-        return ""
-    if "/" not in value and value.count(":") == 1:
-        candidate, port = value.rsplit(":", 1)
-        if port.isdigit():
-            value = candidate.strip("[]")
-    return value
+    return items
 
 
 def exception_matches_host(item: dict, host: str) -> bool:
@@ -204,7 +201,7 @@ def exception_matches_host(item: dict, host: str) -> bool:
         except ValueError:
             return False
     if kind == "ip":
-        return host_value == value
+        return ip_key(host_value) == ip_key(value)
     if kind == "mask":
         return fnmatch.fnmatchcase(host_value, value)
     return host_value == value

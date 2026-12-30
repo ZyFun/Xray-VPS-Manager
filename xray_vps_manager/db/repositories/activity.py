@@ -1404,6 +1404,11 @@ def exception_exists(connection: sqlite3.Connection, value: str) -> bool:
     return connection.execute("SELECT 1 FROM activity_exceptions WHERE value = ?", (value,)).fetchone() is not None
 
 
+def exception_values_for_kind(connection: sqlite3.Connection, kind: str) -> Iterable[str]:
+    for row in connection.execute("SELECT value FROM activity_exceptions WHERE kind = ?", (kind,)):
+        yield row[0]
+
+
 def list_exceptions(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT value, kind, source, created_at FROM activity_exceptions ORDER BY value"
