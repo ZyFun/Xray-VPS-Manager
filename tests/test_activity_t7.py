@@ -419,24 +419,33 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.db_rows(*PIPELINE), raw)
 
     def test_exception_star_suppresses_every_destination(self):
-        """Текущее поведение, баг XR-REV-068. Маска * скрывает и домены, и IP."""
+        """B7.9 исправляет XR-REV-068 a. Отказ для * сохраняет оба отчёта и исходные события."""
         self.sync()
-        before = self.box.db_rows(*PIPELINE)
-        self.assertIn("Kind: mask", self.cli("exception-add", "*"))
-        self.assertIn("No GeoIP risk events", self.cli("geoip-risks", "7"))
-        self.assertNotIn("xray-geoip:", self.cli("suspicious", "7"))
-        self.assertEqual(self.box.db_rows(*PIPELINE), before)
+        before = self.box.db_rows(*PIPELINE, "activity_exceptions")
+        geoip = self.cli("geoip-risks", "7")
+        suspicious = self.cli("suspicious", "7")
+        self.assertIn("one.example", geoip)
+        self.assertIn("xray-geoip:", suspicious)
+        self.cli("exception-add", "*", error="Exception mask must contain at least one letter or digit.")
+        self.assertEqual(self.cli("geoip-risks", "7"), geoip)
+        self.assertEqual(self.cli("suspicious", "7"), suspicious)
+        self.assertEqual(self.box.db_rows(*PIPELINE, "activity_exceptions"), before)
 
     def test_exception_validation_and_duplicate_networks(self):
-        """Текущее поведение, баг XR-REV-068. Неоднозначные значения и дубли сети."""
-        for value, kind in (("?", "mask"), ("*.*", "mask"), ("example.com:abc", "domain"),
-                            ("example.com.", "domain"), ("203.0.113.5/24", "cidr"), ("203.0.113.0/24", "cidr")):
-            self.assertIn(f"Kind: {kind}", self.cli("exception-add", value))
-        self.cli("exception-add", "[2001:db8::1]:443",
-                 error="Exception may contain only letters, digits, dot, dash, underscore, *, ?, /, and :.")
-        rows = self.cli("exceptions", "--plain")
-        self.assertIn("203.0.113.5/24\tcidr", rows)
-        self.assertIn("203.0.113.0/24\tcidr", rows)
+        """B7.9 исправляет XR-REV-068 a–c. Проверяем маски и домены, снимаем порт IPv6 и храним сеть один раз."""
+        for value in ("?", "*.*"):
+            self.cli("exception-add", value, error="Exception mask must contain at least one letter or digit.")
+        for value in ("example.com:abc", "example.com."):
+            self.cli("exception-add", value, error="Exception domain must be a valid hostname.")
+        self.assertEqual(self.cli("exceptions", "--plain"), "")
+        self.assertIn("Kind: cidr", self.cli("exception-add", "203.0.113.5/24", "first"))
+        for value in ("203.0.113.0/24", "203.0.113.254/24"):
+            self.assertEqual(self.cli("exception-add", value), "Exception already exists: 203.0.113.0/24\n")
+        self.assertIn("Kind: ip", self.cli("exception-add", "[2001:db8::1]:443"))
+        self.assertEqual(self.cli("exceptions", "--plain").splitlines(), [
+            "2001:db8::1\tip\t2026-10-06T12:00:00Z\tmanual",
+            "203.0.113.0/24\tcidr\t2026-10-06T12:00:00Z\tfirst",
+        ])
 
     def test_legacy_bypass_only_candidate(self):
         """B7.6 исправляет XR-REV-068 d. Одна метка bypass не повод для исключения или блокировки."""

@@ -1,10 +1,6 @@
 [
-  ["activity/blocklist.py", "classify_block_value", "/", 1],
-  ["activity/blocklist.py", "host_for_match", "/", 1],
-  ["activity/blocklist.py", "normalize_block_value", "/", 1],
-  ["activity/exceptions.py", "classify_exception_value", "/", 1],
-  ["activity/exceptions.py", "host_for_exception_match", "/", 1],
-  ["activity/exceptions.py", "normalize_exception_value", "/", 1],
+  ["activity/destinations.py", "classify_value", "/", 1],
+  ["activity/destinations.py", "host_for_match", "/", 1],
   ["activity/exports.py", "download_command", "/", 2],
   ["caddy/model.py", "_tcp_listeners", "/", 1],
   ["caddy/model.py", "validate_domain", "/", 1],

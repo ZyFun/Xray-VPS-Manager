@@ -8,77 +8,26 @@ import re
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import urlparse
 
 from xray_vps_manager.activity import bypass, settings
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity.exceptions import EXCEPTION_VALUE_RE
+from xray_vps_manager.activity.destinations import classify_value, host_for_match, ip_key, normalize_value
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import NotFoundError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
-from xray_vps_manager.xray.accesslog import parse_target
 
 FOREVER_DURATION_VALUES = {"", "0", "forever", "unlimited", "never", "none", "бессрочно"}
 
 
 def normalize_block_value(value: str, fatal: bool = True) -> str:
-    def fail(message: str) -> None:
-        raise ValueError(message)
-
-    raw = str(value or "").strip()
-    if not raw:
-        fail("Blocklist value must not be empty.")
-
-    if raw.startswith(("tcp:", "udp:")):
-        _network, host, _port = parse_target(raw)
-        raw = host or raw
-
-    if "://" in raw:
-        parsed = urlparse(raw)
-        raw = parsed.hostname or raw
-
-    for prefix in ("domain:", "full:"):
-        if raw.lower().startswith(prefix):
-            raw = raw.split(":", 1)[1]
-            break
-
-    raw = raw.strip().strip("[]").strip().lower()
-    if not raw:
-        fail("Blocklist value must contain a domain, IP, CIDR, or wildcard mask.")
-
-    if "/" not in raw and raw.count(":") == 1:
-        host, port = raw.rsplit(":", 1)
-        if port.isdigit():
-            raw = host.strip("[]")
-
-    if not EXCEPTION_VALUE_RE.fullmatch(raw):
-        fail("Blocklist value may contain only letters, digits, dot, dash, underscore, *, ?, /, and :.")
-    return raw
+    return normalize_value(value, blocklist=True)
 
 
 def classify_block_value(value: str, fatal: bool = True) -> tuple[str, str]:
-    normalized = normalize_block_value(value, fatal=fatal)
-    if "/" in normalized:
-        try:
-            ipaddress.ip_network(normalized, strict=False)
-            return normalized, "cidr"
-        except ValueError:
-            if fatal:
-                raise ValueError("CIDR block must be a valid IP network, for example 203.0.113.0/24.")
-            raise
-    try:
-        ipaddress.ip_address(normalized)
-        return normalized, "ip"
-    except ValueError:
-        pass
-    if ":" in normalized:
-        raise ValueError("Blocklist value is not a valid IP address or domain.")
-    if "*" in normalized or "?" in normalized:
-        return normalized, "mask"
-    return normalized, "domain"
+    return classify_value(value, blocklist=True, fatal=fatal)
 
 
 def normalize_source(value: str) -> str:
@@ -185,17 +134,6 @@ def list_block_rows(*, db_path: str | Path | None = None) -> list[dict]:
     ]
 
 
-def host_for_match(host: str) -> str:
-    value = str(host or "").strip().strip("[]").lower()
-    if not value:
-        return ""
-    if "/" not in value and value.count(":") == 1:
-        candidate, port = value.rsplit(":", 1)
-        if port.isdigit():
-            value = candidate.strip("[]")
-    return value
-
-
 def block_matches_host(item: dict, host: str) -> bool:
     value = item.get("value", "")
     kind = item.get("kind", "")
@@ -208,7 +146,7 @@ def block_matches_host(item: dict, host: str) -> bool:
         except ValueError:
             return False
     if kind == "ip":
-        return host_value == value
+        return ip_key(host_value) == ip_key(value)
     if kind == "mask":
         return fnmatch.fnmatchcase(host_value, value)
     if kind == "domain":
@@ -248,7 +186,7 @@ def candidate_region(region: str = "") -> str:
 def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "") -> list[dict]:
     region = candidate_region(region)
     active = active_block_items()
-    blocked = {item["value"] for item in active}
+    blocked = {ip_key(item["value"]) if item.get("kind") == "ip" else item["value"] for item in active}
     covering = {
         "domain": [item for item in active if item.get("kind") in ("domain", "mask")],
         "ip": [item for item in active if item.get("kind") == "cidr"],
@@ -268,6 +206,8 @@ def block_candidate_rows(client_name: str, days_value: str = "7", region: str = 
             value, kind = classify_block_value(host, fatal=False)
         except ValueError:
             continue
+        if kind == "ip":
+            value = ip_key(value)
         if value in blocked:
             continue
         if value not in candidates and any(block_matches_host(item, value) for item in covering.get(kind, ())):
