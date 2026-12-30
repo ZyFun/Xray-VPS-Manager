@@ -10,7 +10,7 @@ from xray_vps_manager.activity import (
     backfill, blocklist, bypass, client_reports, controls, exception_reports, geoip,
     raw_logs, repository, rotation, settings, status, sync,
 )
-from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError, ValidationError
 from xray_vps_manager.core.locks import activity_lock
@@ -98,6 +98,9 @@ def detail_status():
 
 @activity_lock(purpose="detail-mode")
 def change_detail_mode(normalized):
+    if normalized == DETAIL_MODE_ALL:
+        controls.enable_all_locked()
+        return DETAIL_MODE_ALL
     try:
         mode = repository.set_detail_mode_for_write(normalized)
     except Exception as exc:

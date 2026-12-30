@@ -17,6 +17,7 @@ from xray_vps_manager.core.locks import traffic_lock
 
 
 STAMP_FORMAT = "%Y%m%d-%H%M%S%fZ"
+_GENERATION_BASE = 1 << 62
 _RECORD = Struct("!22sQQQQQQ")  # метка, устройство, inode, поколение, размер, inode gzip и индекса
 
 
@@ -49,7 +50,30 @@ class Generation:
         # при переводе часов и после удаления всей очереди трафика.
         instant = datetime.strptime(self.stamp, STAMP_FORMAT)
         delta = instant - datetime.min
-        return (1 << 62) + delta // datetime.resolution
+        return _GENERATION_BASE + delta // datetime.resolution
+
+    def same_file(self, path: Path, saved: int) -> bool:
+        """Относится ли сохранённая позиция к этому файлу до или после усечения."""
+        record = self
+        while saved not in (record.inode, record.current, record.previous):
+            if record.previous == record.inode or not _GENERATION_BASE <= saved < record.previous:
+                return False
+            # Несколько ротаций без успешного pre-sync. Идём от текущей
+            # метки к первому поколению файла, где previous равен inode.
+            if record.previous >= record.current:
+                raise OSError(f"Invalid log generation order: {path}")
+            instant = datetime.min + (record.previous - _GENERATION_BASE) * datetime.resolution
+            try:
+                previous = Generation.read(reference_path(path, instant.strftime(STAMP_FORMAT)))
+            except FileNotFoundError:
+                # Трафик уже дочитал очередь. Без доказательства замены
+                # оставляем позицию для sync, чтобы не пропустить хвост.
+                return True
+            if (previous.current != record.previous or previous.volume != self.volume
+                    or previous.inode != self.inode):
+                raise OSError(f"Invalid previous log generation: {path}")
+            record = previous
+        return True
 
     def matches(self, info) -> bool:
         return (info.st_dev, info.st_ino) == (self.device, self.inode)
@@ -173,17 +197,22 @@ def require_stable(path: Path) -> None:
             raise OSError(f"Unfinished rotation of {path.name}. Retry rotate-raw-logs before reading")
 
 
-def active_generation(path: Path, info) -> int:
-    """До первого copytruncate все сохранённые позиции относятся к физическому inode."""
+def active_rotation(path: Path, info) -> Generation | None:
     require_stable(path)
     record = last_rotation(path)
     if record is None or record.inode != info.st_ino:
-        return info.st_ino
+        return None
     # При публикации журнал и маркер находятся на одном томе. После перезагрузки
     # его номер может измениться у обоих. Для незавершённого armed проверка строже.
     if record.volume != info.st_dev:
         raise OSError(f"Log and generation are on different devices: {path}")
-    return record.current
+    return record
+
+
+def active_generation(path: Path, info) -> int:
+    """До первого copytruncate все сохранённые позиции относятся к физическому inode."""
+    record = active_rotation(path, info)
+    return record.current if record else info.st_ino
 
 
 def _run(path: Path) -> Path:

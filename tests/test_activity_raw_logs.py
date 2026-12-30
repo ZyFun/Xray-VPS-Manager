@@ -197,7 +197,7 @@ class ActivityRawLogsTests(unittest.TestCase):
             with database.write_session() as conn:
                 conn.execute("""
                     CREATE TRIGGER fail_second BEFORE UPDATE ON file_offsets
-                    WHEN NEW.name = 'activity-access-log'
+                    WHEN NEW.name = 'activity-access-log' AND OLD.offset > 0
                     BEGIN SELECT RAISE(ABORT, 'second offset'); END
                 """)
 

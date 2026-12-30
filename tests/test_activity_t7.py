@@ -193,20 +193,25 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT geoip_events, blocked_events FROM activity_client_counters "
                                   "WHERE bucket_type='day'"), [(1, 1)])
 
-    def test_enable_skips_unread_tail(self):
-        """Текущее поведение, баг XR-REV-060. enable сдвигает общий offset до конца файла."""
+    def test_enable_preserves_unread_tail(self):
+        """B7.7 исправляет XR-REV-060. После off команда enable оставляет хвост следующему sync."""
         config = self.paths.config.read_bytes()
         self.cli("disable")
         self.access.write_bytes(LINES[0])
         self.cli("sync")
         self.check_offset(len(LINES[0]))
-        self.access.write_bytes(ACCESS)
-        self.assertIn("current access.log position", self.cli("enable"))
+        with self.access.open("ab") as stream:
+            stream.writelines(LINES[1:])
+        self.assertIn("saved access.log position", self.cli("enable"))
+        self.check_offset(len(LINES[0]))
+        self.assertIn("4 parsed, 4 detailed, 4 counter updates, 2 alerts", self.cli("sync"))
         self.check_offset(len(ACCESS))
+        self.assertEqual(self.sql("SELECT total_events FROM activity_client_counters WHERE bucket_type='day'"), [(5,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_alert_events"), [(3,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(4,)])
+        before = self.box.db_rows(*PIPELINE, "file_offsets")
         self.assertIn("0 parsed, 0 detailed, 0 counter updates, 0 alerts", self.cli("sync"))
-        self.assertEqual(self.sql("SELECT total_events FROM activity_client_counters WHERE bucket_type='day'"), [(1,)])
-        self.assertEqual(self.sql("SELECT count(*) FROM activity_alert_events"), [(1,)])
-        self.assertEqual(self.sql("SELECT * FROM activity_events"), [])
+        self.assertEqual(self.box.db_rows(*PIPELINE, "file_offsets"), before)
         self.assertEqual(self.paths.config.read_bytes(), config)
         self.assertEqual(self.box.processes.calls, [])
 

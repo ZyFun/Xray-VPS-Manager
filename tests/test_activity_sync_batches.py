@@ -50,7 +50,7 @@ class ActivityBatchTests(unittest.TestCase):
         self.path.write_bytes(data)
         self.sql("""
             CREATE TRIGGER fail_offset BEFORE UPDATE ON file_offsets
-            WHEN NEW.name='activity-access-log'
+            WHEN NEW.name='activity-access-log' AND OLD.offset > 0
             BEGIN SELECT RAISE(ABORT, 'second offset'); END
         """)
         self.check_state_failure(
@@ -89,7 +89,7 @@ class ActivityBatchTests(unittest.TestCase):
         self.path.write_bytes(prefix + guest * 2 + LINES[1])
         self.sql("""
             CREATE TRIGGER fail_after_guest BEFORE UPDATE ON file_offsets
-            WHEN NEW.name='activity-access-log'
+            WHEN NEW.name='activity-access-log' AND OLD.offset > 0
             BEGIN SELECT RAISE(ABORT, 'offset unavailable'); END
         """)
         failed = self.box.run_cli("activity", "sync")
