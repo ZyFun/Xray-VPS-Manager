@@ -51,24 +51,36 @@ def config_only_clients(config: dict, clients: dict) -> dict:
     }
 
 
-def initialize_access_offset(db: dict) -> None:
+def initialize_access_offset(connection) -> bool:
+    """Начать с конца только для первого файла или при замене физического inode."""
     access_log = paths().access_log
-    state = db.setdefault("accessLog", {})
-    if access_log.exists():
+    state = sqlite_activity.get_access_log_state(connection)
+    saved = state.get("inode")
+    # При первом включении без файла уже сохранён путь. Пустая запись
+    # после disable не имеет пути и по-прежнему требует инициализации.
+    waiting = saved is None and state.get("path") == str(access_log) and state["offset"] == 0
+    try:
         stat = access_log.stat()
-        state.update({
-            "path": str(access_log),
-            "inode": copytruncate.active_generation(access_log, stat),
-            "offset": stat.st_size,
-            "updated": clock.utc_stamp(),
-        })
+    except FileNotFoundError:
+        if saved is not None or waiting:
+            return False
+        position = _progress(None, 0)
     else:
-        state.update({
-            "path": str(access_log),
-            "inode": None,
-            "offset": 0,
-            "updated": clock.utc_stamp(),
-        })
+        rotation = copytruncate.active_rotation(access_log, stat)
+        if waiting:
+            return False
+        generation = rotation.current if rotation else stat.st_ino
+        if saved == generation:
+            # До следующего sync усечённый файл может вырасти до прежнего размера.
+            if state["offset"] > stat.st_size:
+                sqlite_activity.upsert_access_log_state(connection, _progress(generation, 0))
+            return False
+        # Позиция из другого поколения несопоставима с размером текущего.
+        if rotation and saved is not None and rotation.same_file(access_log, saved):
+            return False
+        position = _progress(generation, stat.st_size)
+    sqlite_activity.upsert_access_log_state(connection, position)
+    return True
 
 
 def run_independent_maintenance(log: LogFunc, connection=None, *, display_tz=None) -> dict[str, int]:

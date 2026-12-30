@@ -292,10 +292,7 @@ def detail_mode(value=None):
     normalized = str(value or "").strip().lower()
     if normalized not in (DETAIL_MODE_OFF, DETAIL_MODE_ALL, DETAIL_MODE_SELECTED):
         die("Detail mode must be one of: off, all, selected.")
-    try:
-        mode = service.change_detail_mode(normalized)
-    except StateError as exc:
-        die(str(exc))
+    mode = service.change_detail_mode(normalized)
     print(f"Detailed activity mode: {mode}")
     if mode == DETAIL_MODE_SELECTED:
         print("Selected clients can be changed with: xray-activity detail-clients set CLIENT...")
