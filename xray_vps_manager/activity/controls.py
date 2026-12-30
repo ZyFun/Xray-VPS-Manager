@@ -116,9 +116,9 @@ def _set_env_value(key: str, value: str) -> None:
 @activity_lock(purpose="alert-retention")
 def set_alert_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
-    _set_env_value("ACTIVITY_ALERT_RETENTION_DAYS", str(days))
-    cutoff = repository.retention_cutoff(days, clock.manager_timezone().tz)
-    removed = repository.prune_alerts_for_write(cutoff, strict=True)
+    with _settings_change("ACTIVITY_ALERT_RETENTION_DAYS", days) as (connection, env):
+        cutoff = repository.retention_cutoff(days, clock.manager_timezone(env).tz)
+        removed = repository.prune_alerts_for_write(cutoff, strict=True, connection=connection)
     return days, removed
 
 
@@ -131,9 +131,9 @@ def set_alert_detection_enabled(value: bool) -> bool:
 @activity_lock(purpose="error-retention")
 def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
-    _set_env_value("XRAY_ERROR_EVENT_RETENTION_DAYS", str(days))
-    cutoff = repository.retention_cutoff(days, clock.manager_timezone().tz)
-    removed = repository.prune_xray_errors_for_write(cutoff, strict=True)
+    with _settings_change("XRAY_ERROR_EVENT_RETENTION_DAYS", days) as (connection, env):
+        cutoff = repository.retention_cutoff(days, clock.manager_timezone(env).tz)
+        removed = repository.prune_xray_errors_for_write(cutoff, strict=True, connection=connection)
     return days, removed
 
 

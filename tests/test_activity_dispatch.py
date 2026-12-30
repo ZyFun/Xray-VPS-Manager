@@ -128,6 +128,7 @@ class ActivityDispatchTests(unittest.TestCase):
             self.assertFalse(second.exists())
 
     def test_full_disk_exception_applies_only_to_export_holder_diagnostics(self):
+        """XR-REV-034 исправлен. Ошибки блокировки доходят до CLI с кодом 1 и текстом ОС."""
         with Sandbox() as box:
             archive = box.paths.export_dir / "keep.tar.gz"
             archive.parent.mkdir(parents=True, exist_ok=True)
@@ -139,8 +140,9 @@ class ActivityDispatchTests(unittest.TestCase):
             ):
                 with self.subTest(operation=operation, command=args[0]):
                     with mock.patch.object(locks, operation, side_effect=OSError(code, "failure")):
-                        result = box.run_cli("activity", *args, capture_exceptions=(OSError,))
-                    self.assertEqual(result.exception.errno, code)
+                        result = box.run_cli("activity", *args)
+                    self.assertEqual((result.exit_code, result.stdout), (1, ""))
+                    self.assertEqual(result.stderr, f"ERROR: xray-activity {args[0]}: [Errno {code}] failure\n")
                     self.assertTrue(archive.exists())
                     self.assertTrue(free_lock(box.paths.activity_lock))
 

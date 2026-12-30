@@ -524,43 +524,33 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.processes.calls, [])
 
     def test_directory_with_archive_suffix(self):
-        """Текущее поведение, баг XR-REV-072. Каталог виден в списке и ломает удаление одного архива."""
-        directory = self.paths.export_dir / "directory.tar.gz"
+        """XR-REV-072 исправлен. Каталог пропускается при обходе и отклоняется до удаления."""
+        directory = self.paths.export_dir / "x.tar.gz"
         directory.mkdir(parents=True)
-        self.assertIn(str(directory), self.cli("export-list", "--plain"))
-        result = self.box.run_cli("activity", "export-delete", directory.name,
-                                  capture_exceptions=(PermissionError, IsADirectoryError))
-        self.assertIsNone(result.exit_code)
-        self.assertEqual(result.exception.filename, str(directory))
+        self.assertEqual(self.cli("export-list", "--plain"), "")
+        for command in ("export-delete", "download-command"):
+            self.cli(command, directory.name, error=f"Activity export is not a regular file: {directory}")
         self.assertIn("No activity export archives", self.cli("export-delete-all", "--yes"))
         self.assertTrue(directory.is_dir())
 
     def test_scp_ipv6_and_named_home(self):
-        """Текущее поведение, баг XR-REV-072. IPv6 без скобок и ~user внутри кавычек."""
+        """XR-REV-072 исправлен. IPv6 в скобках, а ~user раскрывается локальной оболочкой."""
         env = self.paths.server_env
         env.write_text(env.read_text().replace("server.example", "2001:db8::10"))
         path = Path(self.cli("export", "alice", DAY, DAY, "--path-only").strip())
-        self.assertIn(shlex.quote(f"root@2001:db8::10:{path}"), self.cli("download-command", path.name))
-        self.assertIn("'~bob/Downloads/'", self.cli("download-command", path.name, "host.example", "~bob/Downloads"))
+        self.assertIn(shlex.quote(f"root@[2001:db8::10]:{path}"), self.cli("download-command", path.name))
+        self.assertIn("~bob/Downloads/", self.cli("download-command", path.name, "host.example", "~bob/Downloads"))
 
     def test_export_non_ascii_event_in_c_locale(self):
-        """Текущее поведение, баг XR-REV-072. Без режима UTF-8 локаль C ломает экспорт."""
+        """XR-REV-072 исправлен. Экспорт использует UTF-8 независимо от локали процесса."""
         self.sync(LINES[0].replace(b"one.example", "пример.example".encode()))
         self.assertEqual(self.sql("SELECT host FROM activity_events"), [("пример.example",)])
         previous = locale.setlocale(locale.LC_CTYPE)
         try:
             locale.setlocale(locale.LC_CTYPE, "C")
-            encoding = locale.getpreferredencoding(False)
-            result = self.box.run_cli("activity", "export", "alice", DAY, DAY, "--path-only",
-                                      capture_exceptions=(UnicodeEncodeError,))
+            path = self.cli("export", "alice", DAY, DAY, "--path-only").strip()
         finally:
             locale.setlocale(locale.LC_CTYPE, previous)
-        # Python с -X utf8 использует UTF-8 и в локали C.
-        if encoding.lower().replace("-", "") == "utf8":
-            self.assertEqual(result.exit_code, 0, result)
-            with tarfile.open(result.stdout.strip(), "r:gz") as archive:
-                self.assertEqual(json.loads(archive.extractfile("events.jsonl").read())["host"], "пример.example")
-        else:
-            self.assertIsNone(result.exit_code)
-            self.assertIn("пример.example", result.exception.object)
-            self.assertEqual(list(self.paths.export_dir.iterdir()), [])
+        with tarfile.open(path, "r:gz") as archive:
+            event = json.loads(archive.extractfile("events.jsonl").read().decode("utf-8"))
+            self.assertEqual(event["host"], "пример.example")

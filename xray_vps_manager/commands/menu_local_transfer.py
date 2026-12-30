@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+from xray_vps_manager.core import local_transfer
 from xray_vps_manager.core.settings import read_env as read_server_env
 
 
 def default_ssh_target() -> str:
     server_addr = (read_server_env().get("SERVER_ADDR") or "").strip().strip('"').strip("'")
-    if server_addr:
-        return server_addr if "@" in server_addr else f"root@{server_addr}"
-    return "root@SERVER_HOST"
+    return local_transfer.default_ssh_target(server_addr)
 
 
 def choose_local_download_dir() -> str:
