@@ -1,0 +1,17 @@
+============== Проверить безопасность сервера ==============
+
+Проверка безопасности сервера.
+Текущий набор проверок: SSH password login.
+
+FAIL SSH password login: вход по паролю доступен. PasswordAuthentication=yes, KbdInteractiveAuthentication=no, ChallengeResponseAuthentication=no
+
+Рекомендации по найденным проблемам:
+1. SSH password login доступен
+   Детали: PasswordAuthentication=yes, KbdInteractiveAuthentication=no, ChallengeResponseAuthentication=no
+   - Убедись, что вход по SSH-ключу работает в отдельной сессии.
+   - Открой Безопасность -> Отключить вход по паролю SSH.
+   - После применения снова запусти Проверить безопасность сервера и проверь, что PasswordAuthentication=no.
+
+Последняя проверка безопасности записана: 2026-10-06 15:00 MSK
+
+============================================================

@@ -1,0 +1,8 @@
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+systemctl stop xray
+systemctl reset-failed xray
+systemctl restart xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+<ROOT>/usr/local/bin/xray version

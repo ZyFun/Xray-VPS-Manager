@@ -1,0 +1,1 @@
+ERROR: Restore failed: Backup does not contain required file: usr/local/etc/xray/manager.db

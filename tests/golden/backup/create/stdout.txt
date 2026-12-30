@@ -1,0 +1,5 @@
+Backup created: <ROOT>/root/xray_backups/xray-backup-20261006-120000Z.tar.gz
+Size: <SIZE>
+Contains: config.json, portable server.env, manager.db, and Caddy config when present.
+Host-specific server.env values such as SERVER_ADDR are not stored; restore keeps the current server values.
+Keep this file private: it contains Reality private keys, Trojan passwords, and client data.
