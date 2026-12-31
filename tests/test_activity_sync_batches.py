@@ -108,8 +108,17 @@ class ActivityBatchTests(unittest.TestCase):
     def test_single_connection_including_maintenance_and_no_client_lookup_per_event(self):
         self.assertLessEqual(500, sync.BATCH_SIZE)
         self.assertLessEqual(sync.BATCH_SIZE, 1000)
+        # При пороге 3 окно вмещает 1 000 меток. Дальше вытесняется такая же метка.
+        self.check_three_batches(LINES[2] * (2 * sync.BATCH_SIZE + 1),
+                                 window_writes=2 if sync.BATCH_SIZE < 1000 else 1)
+
+    def test_each_changed_batch_saves_its_window(self):
+        self.check_three_batches(LINES[2] * sync.BATCH_SIZE + LINES[3] * sync.BATCH_SIZE + LINES[4],
+                                 window_writes=3)
+
+    def check_three_batches(self, data, *, window_writes):
         self.box.paths.error_log.write_bytes(ERROR)
-        self.path.write_bytes(LINES[2] * (2 * sync.BATCH_SIZE + 1))
+        self.path.write_bytes(data)
         queries = []
         connect = database.connect
 
@@ -118,7 +127,7 @@ class ActivityBatchTests(unittest.TestCase):
             conn.set_trace_callback(lambda sql: queries.append(" ".join(sql.upper().split())))
             return conn
 
-        for expected in (3, 0):
+        for offsets, windows in ((3, window_writes), (0, 0)):
             queries.clear()
             with mock.patch.object(database, "connect", side_effect=traced) as connections:
                 self.run_sync()
@@ -126,9 +135,9 @@ class ActivityBatchTests(unittest.TestCase):
             self.assertEqual(sum("FROM CLIENTS " in sql for sql in queries), 1)
             self.assertEqual(sum("FROM CLIENT_CREDENTIALS " in sql for sql in queries), 1)
             self.assertEqual(sum("INSERT INTO FILE_OFFSETS" in sql and "'ACTIVITY-ACCESS-LOG'" in sql
-                                 for sql in queries), expected)
+                                 for sql in queries), offsets)
             self.assertEqual(sum("INSERT INTO MANAGER_METADATA" in sql and "'ACTIVITY.ALERTWINDOWS'" in sql
-                                 for sql in queries), expected)
+                                 for sql in queries), windows)
             self.assertEqual(sum("INSERT INTO MANAGER_METADATA" in sql and "'ACTIVITY.SOURCEMETADATA'" in sql
                                  for sql in queries), 1)
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(2 * sync.BATCH_SIZE + 1,)])
@@ -137,6 +146,23 @@ class ActivityBatchTests(unittest.TestCase):
 
     def test_skipped_batch_advances_offset_without_rewriting_unchanged_window(self):
         self.path.write_bytes(LINES[2] * sync.BATCH_SIZE + b"skip\n")
+        self.reject_duplicate_windows()
+        self.assertIn(f"{sync.BATCH_SIZE} parsed", self.run_sync())
+        self.assertEqual(self.offset(), self.path.stat().st_size)
+        self.assertIn("0 parsed", self.run_sync())
+
+    def test_reloaded_full_window_advances_offset_without_rewriting_identical_json(self):
+        self.path.write_bytes(LINES[2] * 1000)
+        self.run_sync()
+        self.reject_duplicate_windows()
+        with self.path.open("ab") as stream:
+            stream.write(LINES[2])
+        self.assertIn("1 parsed", self.run_sync())
+        self.assertEqual(self.offset(), self.path.stat().st_size)
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(1001,)])
+        self.assertIn("0 parsed", self.run_sync())
+
+    def reject_duplicate_windows(self):
         self.sql("""
             CREATE TRIGGER reject_duplicate BEFORE INSERT ON manager_metadata
             WHEN NEW.key='activity.alertWindows' AND EXISTS (
@@ -144,9 +170,6 @@ class ActivityBatchTests(unittest.TestCase):
             )
             BEGIN SELECT RAISE(ABORT, 'unchanged window'); END
         """)
-        self.assertIn(f"{sync.BATCH_SIZE} parsed", self.run_sync())
-        self.assertEqual(self.offset(), self.path.stat().st_size)
-        self.assertIn("0 parsed", self.run_sync())
 
     def test_burst_across_batches_and_unfinished_line_with_multibyte_host(self):
         prefix = b"skip\n" * (sync.BATCH_SIZE - 2) + b"".join(LINES[1:4])

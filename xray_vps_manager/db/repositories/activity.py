@@ -434,7 +434,8 @@ def _utc_stamp(value) -> str:
 class _ClientWindow:
     def __init__(self, saved: dict):
         self.saved = saved
-        self.last_alerts = saved.setdefault("lastAlerts", {})
+        # Изменение lastAlerts на месте не должно менять снимок прошлого пакета.
+        self.last_alerts = saved.get("lastAlerts", {}).copy()
         self.times = [
             moment for value in saved.get("eventTimes", [])
             if (moment := _parse_event_time(str(value or ""))) is not None
@@ -443,13 +444,19 @@ class _ClientWindow:
         self.hosts = {str(value) for value in saved.get("hosts", []) if value}
         self.ports = {str(value) for value in saved.get("ports", []) if value}
 
-    def save(self):
-        self.saved.update(
-            eventTimes=[_utc_stamp(t) for t in self.times],
-            uniqueDay=self.day,
-            hosts=sorted(self.hosts),
-            ports=sorted(self.ports),
-        )
+    def save(self) -> bool:
+        current = {
+            **self.saved,
+            "lastAlerts": self.last_alerts.copy(),
+            "eventTimes": [_utc_stamp(t) for t in self.times],
+            "uniqueDay": self.day,
+            "hosts": sorted(self.hosts),
+            "ports": sorted(self.ports),
+        }
+        if current == self.saved:
+            return False
+        self.saved.update(current)
+        return True
 
 
 class AlertWindows:
@@ -458,22 +465,22 @@ class AlertWindows:
     def __init__(self, state: dict):
         self.state = state
         self._windows: dict[str, _ClientWindow] = {}
-        self._changed: set[str] = set()
+        self._touched: set[str] = set()
 
     def edit(self, name: str) -> _ClientWindow:
         if name not in self._windows:
             saved = self.state.setdefault("clients", {}).setdefault(name, {})
             self._windows[name] = _ClientWindow(saved)
-        self._changed.add(name)
+        self._touched.add(name)
         return self._windows[name]
 
     def flush(self) -> bool:
-        if not self._changed:
-            return False
-        for name in self._changed:
-            self._windows[name].save()
-        self._changed.clear()
-        return True
+        changed = False
+        for name in self._touched:
+            if self._windows[name].save():
+                changed = True
+        self._touched.clear()
+        return changed
 
 
 def add_window_alerts_for_event(
