@@ -43,6 +43,37 @@ def exception_db() -> dict:
     }
 
 
+class AlertWindowTests(unittest.TestCase):
+    def test_flush_compares_all_touched_clients_with_the_last_saved_values(self):
+        windows = sqlite_activity.AlertWindows({"clients": {"alice": {"extra": 1}}})
+        windows.edit("alice")
+        windows.edit("bob")
+        self.assertTrue(windows.flush())
+        clients = windows.state["clients"]
+        self.assertEqual(clients["alice"], {**clients["bob"], "extra": 1})
+        for field, value in (
+            ("last_alerts", {"burst": "2026-06-12T08:00:00+00:00"}),
+            ("times", [datetime(2026, 6, 12, 8, tzinfo=timezone.utc)]),
+            ("day", "2026-06-12"),
+            ("hosts", {"host"}),
+            ("ports", {"port"}),
+        ):
+            with self.subTest(field=field):
+                windows.edit("alice")
+                setattr(windows.edit("bob"), field, value)
+                self.assertTrue(windows.flush())
+                windows.edit("bob")
+                self.assertFalse(windows.flush())
+
+        windows.edit("bob").last_alerts.clear()
+        self.assertIn("burst", clients["bob"]["lastAlerts"])
+        moment = "2026-06-12T09:00:00+00:00"
+        windows.edit("alice").last_alerts["burst"] = moment
+        self.assertTrue(windows.flush())
+        self.assertEqual(clients["bob"]["lastAlerts"], {})
+        self.assertEqual(clients["alice"]["lastAlerts"], {"burst": moment})
+
+
 class ActivityRepositoryWriteTests(unittest.TestCase):
     def make_sqlite_db(self, path: Path) -> None:
         connection = database.initialize(path)
