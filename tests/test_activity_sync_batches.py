@@ -129,9 +129,24 @@ class ActivityBatchTests(unittest.TestCase):
                                  for sql in queries), expected)
             self.assertEqual(sum("INSERT INTO MANAGER_METADATA" in sql and "'ACTIVITY.ALERTWINDOWS'" in sql
                                  for sql in queries), expected)
+            self.assertEqual(sum("INSERT INTO MANAGER_METADATA" in sql and "'ACTIVITY.SOURCEMETADATA'" in sql
+                                 for sql in queries), 1)
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(2 * sync.BATCH_SIZE + 1,)])
         self.assertEqual(self.sql("SELECT count(*) FROM xray_error_events"), [(1,)])
         self.assertEqual(self.offset(), self.path.stat().st_size)
+
+    def test_skipped_batch_advances_offset_without_rewriting_unchanged_window(self):
+        self.path.write_bytes(LINES[2] * sync.BATCH_SIZE + b"skip\n")
+        self.sql("""
+            CREATE TRIGGER reject_duplicate BEFORE INSERT ON manager_metadata
+            WHEN NEW.key='activity.alertWindows' AND EXISTS (
+                SELECT 1 FROM manager_metadata WHERE key=NEW.key AND value=NEW.value
+            )
+            BEGIN SELECT RAISE(ABORT, 'unchanged window'); END
+        """)
+        self.assertIn(f"{sync.BATCH_SIZE} parsed", self.run_sync())
+        self.assertEqual(self.offset(), self.path.stat().st_size)
+        self.assertIn("0 parsed", self.run_sync())
 
     def test_burst_across_batches_and_unfinished_line_with_multibyte_host(self):
         prefix = b"skip\n" * (sync.BATCH_SIZE - 2) + b"".join(LINES[1:4])

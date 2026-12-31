@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-import ipaddress
 import re
 from contextlib import contextmanager
 from datetime import timedelta
@@ -11,13 +9,16 @@ from pathlib import Path
 
 from xray_vps_manager.activity import bypass, settings
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity.destinations import classify_value, host_for_match, ip_key, normalize_value
+from xray_vps_manager.activity.destinations import block_matches_host, classify_value, ip_key, normalize_value
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import NotFoundError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
+
+# Прежнее имя для вызывающих, которые записывают событие в своей транзакции.
+record_blocked_event_hit = activity_repository.record_blocked_event_hit
 
 FOREVER_DURATION_VALUES = {"", "0", "forever", "unlimited", "never", "none", "бессрочно"}
 
@@ -132,47 +133,6 @@ def list_block_rows(*, db_path: str | Path | None = None) -> list[dict]:
         }
         for item in block_items(db_path=db_path)
     ]
-
-
-def block_matches_host(item: dict, host: str) -> bool:
-    value = item.get("value", "")
-    kind = item.get("kind", "")
-    host_value = host_for_match(host)
-    if not value or not host_value:
-        return False
-    if kind == "cidr":
-        try:
-            return ipaddress.ip_address(host_value) in ipaddress.ip_network(value, strict=False)
-        except ValueError:
-            return False
-    if kind == "ip":
-        return ip_key(host_value) == ip_key(value)
-    if kind == "mask":
-        return fnmatch.fnmatchcase(host_value, value)
-    if kind == "domain":
-        return host_value == value or host_value.endswith("." + value)
-    return False
-
-
-def event_is_blocked(event: dict) -> bool:
-    outbound = str(event.get("outbound") or "").lower()
-    risks = {str(risk).lower() for risk in event.get("risks", [])}
-    return outbound == "blocked" or "blocked" in risks
-
-
-def record_blocked_event_hit(connection, event: dict) -> dict | None:
-    if not event_is_blocked(event):
-        return None
-    client_name = str(event.get("client") or event.get("client_name") or "").strip()
-    host = str(event.get("host") or "").strip()
-    event_time = str(event.get("time") or event.get("event_time") or clock.utc_stamp())
-    if not client_name or not host:
-        return None
-    for item in sqlite_blocklist.active_blocks(connection, event_time):
-        if block_matches_host(item, host):
-            sqlite_blocklist.record_hit(connection, int(item["id"]), client_name, event_time)
-            return item
-    return None
 
 
 def candidate_region(region: str = "") -> str:

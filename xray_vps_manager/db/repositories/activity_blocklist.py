@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from xray_vps_manager.db import database
 
@@ -116,6 +116,17 @@ def delete_block(connection: sqlite3.Connection, value_or_id: str) -> dict[str, 
     with database.transaction(connection):
         connection.execute("DELETE FROM activity_blocklist WHERE id = ?", (item["id"],))
     return item
+
+
+def record_blocked_event_hit(
+    connection: sqlite3.Connection, client_name: str, event_time: str, *, matches: Callable[[dict], bool],
+) -> dict[str, Any] | None:
+    """Учесть первое подходящее правило на момент события в транзакции вызывающего."""
+    for item in active_blocks(connection, event_time):
+        if matches(item):
+            record_hit(connection, int(item["id"]), client_name, event_time)
+            return item
+    return None
 
 
 def record_hit(connection: sqlite3.Connection, blocklist_id: int, client_name: str, event_time: str) -> None:

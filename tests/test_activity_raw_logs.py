@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.support.sandbox import Sandbox, ProcessResult
-from tests.test_activity_t7 import LINES
+from tests.test_activity_t7 import ERROR, LINES
 from tests.test_client_manager_lock import lock_is_free
 
 from xray_vps_manager.system import units as system_units, unit_sync
@@ -24,6 +24,30 @@ from xray_vps_manager.db import database
 
 
 class ActivityRawLogsTests(unittest.TestCase):
+    def test_error_event_and_its_offset_commit_together(self):
+        with Sandbox() as box:
+            box.paths.error_log.write_bytes(ERROR)
+            with database.write_session() as db:
+                db.execute("""
+                    CREATE TRIGGER reject_error_position BEFORE INSERT ON file_offsets
+                    WHEN NEW.name='xray-error-log'
+                    BEGIN SELECT RAISE(ABORT, 'error position failed'); END
+                """)
+            failed = box.run_cli("activity", "sync")
+            self.assertEqual(failed.exit_code, 1)
+            self.assertIn("error position failed", failed.stderr)
+            with database.write_session() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM xray_error_events").fetchone()[0], 0)
+                self.assertIsNone(db.execute("SELECT 1 FROM file_offsets WHERE name='xray-error-log'").fetchone())
+                db.execute("DROP TRIGGER reject_error_position")
+            for _ in range(2):
+                self.assertEqual(raw_logs.sync_error_log(), 0)
+            with database.session() as db:
+                counts = db.execute("SELECT count(*), sum(event_count) FROM xray_error_events").fetchone()
+                self.assertEqual(tuple(counts), (1, 1))
+                row = db.execute("SELECT offset FROM file_offsets WHERE name='xray-error-log'").fetchone()
+                self.assertEqual(row[0], len(ERROR))
+
     def test_copytruncate_holds_manager_activity_and_traffic_locks(self) -> None:
         """XR-REV-018. Проверяем блокировки при публикации поколения вместо рестарта."""
         with Sandbox() as box:

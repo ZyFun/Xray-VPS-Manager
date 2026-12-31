@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import fnmatch
 import ipaddress
 import re
 from pathlib import Path
 
 from xray_vps_manager.activity.destinations import (
-    classify_value, host_for_match as host_for_exception_match, ip_key, normalize_value,
+    classify_value, ip_key, matches_host, normalize_value,
 )
 from xray_vps_manager.core.clock import utc_stamp
 from xray_vps_manager.db import database
@@ -190,21 +189,7 @@ def _snapshot_items(db: dict, current: dict) -> dict:
 
 
 def exception_matches_host(item: dict, host: str) -> bool:
-    value = item.get("value", "")
-    kind = item.get("kind", "")
-    host_value = host_for_exception_match(host)
-    if not value or not host_value:
-        return False
-    if kind == "cidr":
-        try:
-            return ipaddress.ip_address(host_value) in ipaddress.ip_network(value, strict=False)
-        except ValueError:
-            return False
-    if kind == "ip":
-        return ip_key(host_value) == ip_key(value)
-    if kind == "mask":
-        return fnmatch.fnmatchcase(host_value, value)
-    return host_value == value
+    return matches_host(item, host, blocklist=False)
 
 
 def event_exception(event: dict, exceptions: list[dict] | None = None) -> dict | None:

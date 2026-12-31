@@ -1,5 +1,6 @@
 """Общий разбор адресов для исключений и глобальных блокировок."""
 
+import fnmatch
 import ipaddress
 import re
 from urllib.parse import urlparse
@@ -63,6 +64,32 @@ def host_for_match(host: str) -> str:
         if port.isdigit():
             value = address
     return value
+
+
+def matches_host(item: dict, host: str, *, blocklist: bool) -> bool:
+    value = item.get("value", "")
+    kind = item.get("kind", "")
+    host_value = host_for_match(host)
+    if not value or not host_value:
+        return False
+    if kind == "cidr":
+        try:
+            return ipaddress.ip_address(host_value) in ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            return False
+    if kind == "ip":
+        return ip_key(host_value) == ip_key(value)
+    if kind == "mask":
+        return fnmatch.fnmatchcase(host_value, value)
+    if not blocklist:
+        return host_value == value
+    if kind == "domain":
+        return host_value == value or host_value.endswith("." + value)
+    return False
+
+
+def block_matches_host(item: dict, host: str) -> bool:
+    return matches_host(item, host, blocklist=True)
 
 
 def normalize_value(value: str, *, blocklist: bool) -> str:

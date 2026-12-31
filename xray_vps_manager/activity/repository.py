@@ -14,11 +14,14 @@ from typing import Callable, Iterable
 
 from xray_vps_manager.activity import reports, settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
+from xray_vps_manager.activity.destinations import block_matches_host
+from xray_vps_manager.clients import repository as client_repository
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
+from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 
@@ -54,55 +57,23 @@ def ensure_dirs() -> None:
     os.chmod(export_dir, 0o700)
 
 
-def save_activity_db(db: dict, *, db_path: str | Path | None = None) -> None:
-    write_activity_db_to_sqlite_for_write(db, db_path=db_path, strict=True)
-
-
-def load_activity_db(
-    retention_days: int,
-    enabled: bool,
-    *,
-    db_path: str | Path | None = None,
-    with_alert_windows: bool = False,
-) -> dict:
-    """Снимок состояния активности; ``with_alert_windows`` добавляет ключ ``alertWindows``
-    (состояние окон подозрительной активности), который ``save_activity_db`` записывает
-    вместе с offset. Без ключа строка ``activity.alertWindows`` не трогается."""
+def last_sync_for_read(*, db_path: str | Path | None = None) -> str | None:
     try:
         with database.session(database.database_path(db_path)) as connection:
-            return load_activity_db_from_sqlite(
-                connection, retention_days, enabled, with_alert_windows=with_alert_windows
-            )
+            return sqlite_activity.get_source_metadata(connection).get("lastSync")
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
         raise SQLiteReadUnavailable(f"SQLite activity state cannot be read: {exc}") from exc
 
 
-def load_activity_db_from_sqlite(
-    connection,
-    retention_days: int,
-    enabled: bool,
-    *,
-    with_alert_windows: bool = False,
-) -> dict:
-    metadata = sqlite_activity.get_source_metadata(connection)
-    db = {
-        "version": int(metadata.get("version") or 1),
-        # Сводка по клиентам больше не ведётся (VIREI-248); ключ оставлен пустым для вызывающих.
-        "clients": {},
-        "accessLog": sqlite_activity.get_access_log_state(connection),
-        "retentionDays": retention_days,
-        "enabled": enabled,
-    }
-    for key in ("lastSync", "lastPrune", "lastCounterPrune"):
-        if metadata.get(key):
-            db[key] = metadata[key]
-    if with_alert_windows:
-        db["alertWindows"] = sqlite_activity.get_metadata_json(
-            connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY
-        )
-    return db
+def known_credential_connections(name: str) -> list[str]:
+    """При недоступности списка отчёт по-прежнему строится по записанным событиям."""
+    try:
+        with database.session(read_snapshot=True) as connection, database.transaction(connection):
+            return sorted(client_repository.list_credentials(connection, name))
+    except Exception:
+        return []
 
 
 def append_event(event: dict, *, db_path: str | Path | None = None) -> None:
@@ -550,6 +521,25 @@ def record_pipeline_event_for_write(
         return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
 
 
+def event_is_blocked(event: dict) -> bool:
+    outbound = str(event.get("outbound") or "").lower()
+    risks = {str(risk).lower() for risk in event.get("risks", [])}
+    return outbound == "blocked" or "blocked" in risks
+
+
+def record_blocked_event_hit(connection, event: dict) -> dict | None:
+    if not event_is_blocked(event):
+        return None
+    client_name = str(event.get("client") or event.get("client_name") or "").strip()
+    host = str(event.get("host") or "").strip()
+    event_time = str(event.get("time") or event.get("event_time") or clock.utc_stamp())
+    if not client_name or not host:
+        return None
+    return sqlite_blocklist.record_blocked_event_hit(
+        connection, client_name, event_time, matches=lambda item: block_matches_host(item, host),
+    )
+
+
 def record_pipeline_event(
     connection,
     event: dict,
@@ -580,9 +570,7 @@ def record_pipeline_event(
             )
         )
         if risk_limits is None:
-            from xray_vps_manager.activity import settings as activity_settings
-
-            risk_limits = activity_settings.risk_limits()
+            risk_limits = settings.risk_limits()
         alert_ids.extend(
             sqlite_activity.add_window_alerts_for_event(
                 connection,
@@ -592,9 +580,7 @@ def record_pipeline_event(
                 state=window_state,
             )
         )
-    from xray_vps_manager.activity import blocklist as activity_blocklist
-
-    activity_blocklist.record_blocked_event_hit(connection, event)
+    record_blocked_event_hit(connection, event)
     return {
         "storedDetail": detail_event_id is not None,
         "storedAlerts": len(alert_ids),
@@ -627,9 +613,7 @@ def write_event_to_sqlite_for_write(
                     raise RuntimeError(f"Activity event client is missing from SQLite clients: {client_name}")
                 return False
             sqlite_activity.add_event(connection, event)
-            from xray_vps_manager.activity import blocklist as activity_blocklist
-
-            activity_blocklist.record_blocked_event_hit(connection, event)
+            record_blocked_event_hit(connection, event)
             return True
     except Exception:
         if strict:
@@ -650,29 +634,6 @@ def save_source_metadata(connection, db: dict) -> None:
     # Накопленную сводку удаляем здесь же: после первого сохранения это пустая операция.
     sqlite_activity.delete_summary(connection)
     sqlite_activity.set_source_metadata(connection, metadata)
-
-
-def write_activity_db_to_sqlite_for_write(
-    db: dict,
-    *,
-    db_path: str | Path | None = None,
-    strict: bool = False,
-) -> bool:
-    try:
-        with database.write_session(database.database_path(db_path)) as connection:
-            save_source_metadata(connection, db)
-            alert_windows = db.get("alertWindows")
-            sqlite_activity.upsert_access_log_state(connection, db.get("accessLog"))
-            if isinstance(alert_windows, dict):
-                # В одной транзакции с offset: окна сохранены ровно тогда, когда offset продвинут.
-                sqlite_activity.set_metadata_json(
-                    connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY, alert_windows
-                )
-            return True
-    except Exception:
-        if strict:
-            raise
-        return False
 
 
 def _maintenance_transaction(connection, db_path):

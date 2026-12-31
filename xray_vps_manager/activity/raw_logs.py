@@ -23,7 +23,6 @@ from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.xray.accesslog import RAW_LOG_TIME_RE
 
 ACCESS_LOG_CHUNK_SIZE = 64 * 1024
-ERROR_LOG_OFFSET_NAME = "xray-error-log"
 XRAY_ERROR_RE = re.compile(
     r"^(?P<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\s+\[(?P<level>[^\]]+)\])?\s*(?P<body>.*)$"
 )
@@ -104,42 +103,6 @@ def read_access_log_lines_since(offset: int, path: Path | None = None) -> list[s
         return []
 
 
-def _load_error_offset(connection) -> dict:
-    row = connection.execute(
-        "SELECT path, inode, offset, updated_at FROM file_offsets WHERE name = ?",
-        (ERROR_LOG_OFFSET_NAME,),
-    ).fetchone()
-    if row is None:
-        return {}
-    return {
-        "path": row["path"] or "",
-        "inode": int(row["inode"]) if row["inode"] is not None else None,
-        "offset": int(row["offset"] or 0),
-        "updated": row["updated_at"] or "",
-    }
-
-
-def _save_error_offset(connection, state: dict) -> None:
-    connection.execute(
-        """
-        INSERT INTO file_offsets(name, path, inode, offset, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(name) DO UPDATE SET
-            path = excluded.path,
-            inode = excluded.inode,
-            offset = excluded.offset,
-            updated_at = excluded.updated_at
-        """,
-        (
-            ERROR_LOG_OFFSET_NAME,
-            state.get("path") or "",
-            state.get("inode"),
-            int(state.get("offset") or 0),
-            state.get("updated") or "",
-        ),
-    )
-
-
 def parse_xray_error_line(line: str) -> dict | None:
     match = XRAY_ERROR_RE.match(line.strip())
     if not match:
@@ -185,7 +148,7 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
     try:
         session = nullcontext(connection) if connection is not None else database.session(database.database_path())
         with session as connection:
-            state = _load_error_offset(connection)
+            state = sqlite_activity.get_error_log_state(connection)
             generation = copytruncate.active_generation(error_log, stat)
             previous_inode = state.get("inode")
             previous_offset = int(state.get("offset") or 0)
@@ -204,7 +167,7 @@ def sync_error_log(log: Callable[[str], None] | None = None, *, connection=None)
                         continue
                     sqlite_activity.upsert_xray_error_event(connection, item)
                     parsed += 1
-                _save_error_offset(
+                sqlite_activity.upsert_error_log_state(
                     connection,
                     {
                         "path": str(error_log),
