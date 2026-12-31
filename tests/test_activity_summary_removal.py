@@ -2,7 +2,7 @@
 
 Характеризация: вывод отчётов активности и `xray-activity status` на фикстуре access.log после
 прогона sync с подробным журналом — ожидания не меняются после правки. Регрессия: прогон sync,
-`cleanup` и `save_activity_db` не пишут строку `activity.summary`
+`cleanup` и `save_source_metadata` не пишут строку `activity.summary`
 и удаляют накопленную, повторный прогон её не создаёт.
 """
 
@@ -131,14 +131,14 @@ class ActivityReportsCharacterizationTests(SummaryRemovalCase):
 class SummaryNotWrittenTests(SummaryRemovalCase):
     def recorded_summary_writes(self, action) -> list[str]:
         statements: list[str] = []
-        original = database.open_database
+        original = database.connect
 
         def tracing_open(*args, **kwargs):
             connection = original(*args, **kwargs)
             connection.set_trace_callback(statements.append)
             return connection
 
-        with mock.patch.object(database, "open_database", tracing_open):
+        with mock.patch.object(database, "connect", tracing_open):
             action()
         return [
             sql for sql in statements
@@ -162,12 +162,19 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         self.assertEqual(writes, [])
         self.assertIsNone(self.summary_row())
 
-    def test_save_activity_db_does_not_write_summary_and_removes_old_one(self) -> None:
+    def test_save_source_metadata_does_not_write_summary_and_removes_old_one(self) -> None:
         """`controls` сохраняет состояние при изменении срока хранения и включении журнала."""
         self.seed_summary()
         db = {"version": 1, "enabled": True, "retentionDays": 90, "clients": OLD_SUMMARY, "accessLog": {"offset": 5}}
 
-        writes = self.recorded_summary_writes(lambda: activity_repository.save_activity_db(db, db_path=self.db_path))
+        with database.write_session(self.db_path) as connection:
+            sqlite_activity.upsert_access_log_state(connection, db["accessLog"])
+
+        def save():
+            with database.write_session(self.db_path) as connection:
+                activity_repository.save_source_metadata(connection, db)
+
+        writes = self.recorded_summary_writes(save)
 
         self.assertEqual(writes, [])
         self.assertIsNone(self.summary_row())
@@ -185,12 +192,25 @@ class SummaryNotWrittenTests(SummaryRemovalCase):
         self.assertEqual(writes, [])
         self.assertIsNone(self.summary_row())
 
-    def test_load_activity_db_ignores_stored_summary(self) -> None:
+    def test_status_ignores_stored_summary_offset_and_windows(self) -> None:
         self.seed_summary()
+        statements = []
+        connect = database.connect
 
-        db = activity_repository.load_activity_db(30, True, db_path=self.db_path)
+        def trace(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
 
-        self.assertEqual(db["clients"], {})
+        with mock.patch.object(database, "connect", side_effect=trace):
+            rows, _ = activity_status.status_rows()
+        self.assertIn(["Last sync", "never"], rows)
+        queries = " ".join(statements)
+        self.assertIn(sqlite_activity.ACTIVITY_SOURCE_METADATA_KEY, queries)
+        self.assertNotIn(SUMMARY_KEY, queries)
+        self.assertNotIn("file_offsets", queries)
+        self.assertNotIn(sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY, queries)
+        self.assertIsNotNone(self.summary_row())
 
 
 if __name__ == "__main__":

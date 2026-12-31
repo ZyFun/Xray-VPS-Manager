@@ -73,7 +73,7 @@ def first_event_status(
 
 def status_rows() -> tuple[list[list[object]], list[str]]:
     legacy_enabled = settings.activity_enabled()
-    db = repository.load_activity_db(settings.retention_days(), legacy_enabled)
+    last_sync = repository.last_sync_for_read()
     try:
         capture_status = repository.detail_capture_status_for_read(legacy_enabled=legacy_enabled)
     except SQLiteReadUnavailable:
@@ -108,7 +108,7 @@ def status_rows() -> tuple[list[list[object]], list[str]]:
         ["GeoIP data", str(geoip_path) if geoip_path else "geoip.dat not available"],
         ["Manager DB", manager_db_status()],
         ["First event", first_event_status()],
-        ["Last sync", db.get("lastSync", "never")],
+        ["Last sync", last_sync or "never"],
     ]
     warnings = []
     if capture_status.get("mode") == "off":

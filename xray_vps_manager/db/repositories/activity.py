@@ -19,6 +19,7 @@ DETAIL_MODE_SELECTED = "selected"
 DETAIL_MODES = {DETAIL_MODE_OFF, DETAIL_MODE_ALL, DETAIL_MODE_SELECTED}
 
 ACTIVITY_ACCESS_LOG_OFFSET = "activity-access-log"
+ERROR_LOG_OFFSET = "xray-error-log"
 ACTIVITY_SOURCE_METADATA_KEY = "activity.sourceMetadata"
 ACTIVITY_SUMMARY_KEY = "activity.summary"
 ACTIVITY_DETAIL_MODE_KEY = "activity.detailMode"
@@ -1297,41 +1298,71 @@ def list_event_clients(
     return [row["client_name"] for row in rows]
 
 
+def event_counts(connection: sqlite3.Connection, cutoff: str) -> tuple[int, int]:
+    total = connection.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0]
+    old = connection.execute("SELECT COUNT(*) FROM activity_events WHERE event_time < ?", (cutoff,)).fetchone()[0]
+    return int(total), int(old)
+
+
 def delete_events_before(connection: sqlite3.Connection, cutoff: str) -> int:
     with database.transaction(connection):
         result = connection.execute("DELETE FROM activity_events WHERE event_time < ?", (cutoff,))
     return int(result.rowcount or 0)
 
 
+def _upsert_log_state(connection: sqlite3.Connection, name: str, state: dict[str, Any]) -> None:
+    connection.execute(
+        """
+        INSERT INTO file_offsets(name, path, inode, offset, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET
+            path = excluded.path,
+            inode = excluded.inode,
+            offset = excluded.offset,
+            updated_at = excluded.updated_at
+        """,
+        (
+            name,
+            state.get("path") or "",
+            state.get("inode"),
+            int(state.get("offset") or 0),
+            state.get("updated") or state.get("updated_at") or "",
+        ),
+    )
+
+
+def _log_state_row(connection: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT path, inode, offset, updated_at FROM file_offsets WHERE name = ?", (name,),
+    ).fetchone()
+
+
+def upsert_error_log_state(connection: sqlite3.Connection, state: dict[str, Any]) -> None:
+    """Записывается в транзакции импорта событий error.log."""
+    _upsert_log_state(connection, ERROR_LOG_OFFSET, state)
+
+
+def get_error_log_state(connection: sqlite3.Connection) -> dict[str, Any]:
+    row = _log_state_row(connection, ERROR_LOG_OFFSET)
+    if row is None:
+        return {}
+    return {
+        "path": row["path"] or "",
+        "inode": int(row["inode"]) if row["inode"] is not None else None,
+        "offset": int(row["offset"] or 0),
+        "updated": row["updated_at"] or "",
+    }
+
+
 def upsert_access_log_state(connection: sqlite3.Connection, state: dict[str, Any] | None) -> None:
     if not isinstance(state, dict):
         return
     with database.transaction(connection):
-        connection.execute(
-            """
-            INSERT INTO file_offsets(name, path, inode, offset, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET
-                path = excluded.path,
-                inode = excluded.inode,
-                offset = excluded.offset,
-                updated_at = excluded.updated_at
-            """,
-            (
-                ACTIVITY_ACCESS_LOG_OFFSET,
-                state.get("path") or "",
-                state.get("inode"),
-                int(state.get("offset") or 0),
-                state.get("updated") or state.get("updated_at") or "",
-            ),
-        )
+        _upsert_log_state(connection, ACTIVITY_ACCESS_LOG_OFFSET, state)
 
 
 def get_access_log_state(connection: sqlite3.Connection) -> dict[str, Any]:
-    row = connection.execute(
-        "SELECT path, inode, offset, updated_at FROM file_offsets WHERE name = ?",
-        (ACTIVITY_ACCESS_LOG_OFFSET,),
-    ).fetchone()
+    row = _log_state_row(connection, ACTIVITY_ACCESS_LOG_OFFSET)
     if row is None:
         return {}
     state: dict[str, Any] = {"path": row["path"] or ""}

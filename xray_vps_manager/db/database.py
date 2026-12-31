@@ -466,6 +466,20 @@ def table_count(connection: sqlite3.Connection, table: str, *, allow_unavailable
         raise
 
 
+def page_stats(connection: sqlite3.Connection) -> tuple[int, int, int]:
+    page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+    page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
+    freelist_count = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+    return page_size, page_count, freelist_count
+
+
+def vacuum_and_checkpoint(connection: sqlite3.Connection) -> bool:
+    """После VACUUM переносим страницы из WAL. При занятом читателе SQLite возвращает busy=1."""
+    connection.execute("VACUUM")
+    busy, _, _ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    return not busy
+
+
 def quick_check(connection: sqlite3.Connection) -> str:
     row = connection.execute("PRAGMA quick_check").fetchone()
     return str(row[0] if row else "")

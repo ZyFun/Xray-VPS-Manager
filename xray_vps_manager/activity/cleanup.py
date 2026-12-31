@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, tzinfo
 from pathlib import Path
@@ -72,17 +73,9 @@ def database_stats(
     days = retention_days or settings.retention_days()
     cutoff_dt = repository.retention_cutoff(days, display_tz or clock.manager_timezone().tz, today)
     cutoff = cutoff_dt.isoformat().replace("+00:00", "Z")
-    connection = database.open_database(path, initialize=False, timeout=5.0)
-    try:
-        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-        page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
-        freelist_count = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
-        activity_events = int(connection.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0])
-        old_activity_events = int(
-            connection.execute("SELECT COUNT(*) FROM activity_events WHERE event_time < ?", (cutoff,)).fetchone()[0]
-        )
-    finally:
-        connection.close()
+    with closing(database.open_database(path, initialize=False, timeout=5.0)) as connection:
+        page_size, page_count, freelist_count = database.page_stats(connection)
+        activity_events, old_activity_events = sqlite_activity.event_counts(connection, cutoff)
     return CleanupStats(
         file_bytes=path.stat().st_size,
         page_size=page_size,
@@ -94,25 +87,15 @@ def database_stats(
 
 
 def quick_check(db_path: str | Path = MANAGER_DB_PATH) -> str:
-    connection = database.open_database(db_path, initialize=False, timeout=5.0)
-    try:
-        row = connection.execute("PRAGMA quick_check").fetchone()
-        return str(row[0] if row else "")
-    finally:
-        connection.close()
+    with closing(database.open_database(db_path, initialize=False, timeout=5.0)) as connection:
+        return database.quick_check(connection)
 
 
 def vacuum_database(db_path: str | Path = MANAGER_DB_PATH) -> float:
     start = time.monotonic()
-    connection = database.open_database(db_path, initialize=False, timeout=VACUUM_BUSY_TIMEOUT_SECONDS)
-    try:
-        connection.execute("VACUUM")
-        # В WAL VACUUM пишет копию базы в `-wal`: переносим её в файл базы и усекаем `-wal` до нуля.
-        # Занятость читателем checkpoint возвращает строкой (busy=1), а не исключением.
-        busy, _wal_frames, _checkpointed = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    finally:
-        connection.close()
-    if busy:
+    with closing(database.open_database(db_path, initialize=False, timeout=VACUUM_BUSY_TIMEOUT_SECONDS)) as connection:
+        checkpointed = database.vacuum_and_checkpoint(connection)
+    if not checkpointed:
         raise RuntimeError(
             "VACUUM finished, but manager.db-wal was not truncated: another connection is still reading "
             "manager.db; close it and run cleanup again."

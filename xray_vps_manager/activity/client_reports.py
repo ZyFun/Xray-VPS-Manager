@@ -7,8 +7,7 @@ from collections import defaultdict
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
 from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.clients import credentials as client_credentials
-from xray_vps_manager.clients import repository as client_repository
+from xray_vps_manager.activity.repository import known_credential_connections
 from xray_vps_manager.core import clock
 
 
@@ -22,16 +21,6 @@ def iter_events(name, start, end, display_tz=None):
 
 def known_clients_for_reports(start=None, end=None, display_tz=None):
     return {name: {} for name in activity_repository.event_client_names_for_read(start, end, display_tz=display_tz)}
-
-
-def known_credential_connections(name: str) -> list[str]:
-    try:
-        entry = client_repository.db_clients(client_repository.load_db_sql()).get(name)
-    except Exception:
-        return []
-    if not isinstance(entry, dict):
-        return []
-    return sorted(client_credentials.normalize_entry_credentials(entry))
 
 
 def credential_rows(
