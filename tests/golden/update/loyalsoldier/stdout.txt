@@ -1,0 +1,3 @@
+WARN: Обновляю geo assets из Loyalsoldier fresh rules...
+OK: Updated assets: geoip.dat, geosite.dat
+OK: Source: Loyalsoldier/v2ray-rules-dat 20261006

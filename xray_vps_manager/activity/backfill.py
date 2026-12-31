@@ -5,14 +5,15 @@ from __future__ import annotations
 import gzip
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, tzinfo
 from pathlib import Path
 from typing import Any
 
 from xray_vps_manager.activity import bypass as activity_bypass
 from xray_vps_manager.activity import clients as activity_clients
 from xray_vps_manager.activity import settings
-from xray_vps_manager.core import clock
+from xray_vps_manager.core import clock, copytruncate
+from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
@@ -37,29 +38,14 @@ def _open_text(path: Path):
     return path.open("rt", encoding="utf-8", errors="replace")
 
 
-def _event_in_range(event: dict[str, Any], start: date, end: date) -> bool:
-    event_day = str(event.get("time") or "")[:10]
-    try:
-        parsed = date.fromisoformat(event_day)
-    except ValueError:
-        return False
-    return start <= parsed <= end
+def _event_day(event: dict[str, Any], display_tz: tzinfo) -> date | None:
+    moment = clock.parse_time(event.get("time"))
+    return moment.astimezone(display_tz).date() if moment else None
 
 
-def _retention_start(today: date | None = None) -> date:
-    from datetime import timedelta
-
-    current = today or clock.today_utc_date()
-    return current - timedelta(days=settings.retention_days() - 1)
-
-
-def _event_before_retention(event: dict[str, Any], retention_start: date) -> bool:
-    event_day = str(event.get("time") or "")[:10]
-    try:
-        parsed = date.fromisoformat(event_day)
-    except ValueError:
-        return True
-    return parsed < retention_start
+def _event_before_retention(event: dict[str, Any], retention_start: date, display_tz: tzinfo) -> bool:
+    day = _event_day(event, display_tz)
+    return day is None or day < retention_start
 
 
 def iter_backfill_events(
@@ -69,9 +55,11 @@ def iter_backfill_events(
     client_name: str,
     start: date,
     end: date,
+    display_tz: tzinfo | None = None,
     scan_stats: list[dict[str, Any]] | None = None,
     with_record: bool = False,
 ):
+    display_tz = display_tz or clock.manager_timezone().tz
     for path in files:
         file_stats: dict[str, Any] = {
             "file": str(path),
@@ -92,7 +80,8 @@ def iter_backfill_events(
                     file_stats["parsedEvents"] += 1
                     if client_name != "all" and event.get("client") != client_name:
                         continue
-                    if not _event_in_range(event, start, end):
+                    day = _event_day(event, display_tz)
+                    if day is None or not start <= day <= end:
                         continue
                     file_stats["matchedEvents"] += 1
                     yield (path, event, record) if with_record else (path, event)
@@ -201,9 +190,15 @@ def run_backfill(
     end: date,
     apply: bool = False,
 ) -> dict[str, Any]:
+    try:
+        copytruncate.require_stable(paths().access_log)
+    except OSError as exc:
+        raise StateError(str(exc)) from exc
     files = access_log_files()
+    display_tz, label = clock.activity_display_timezone(period=(start, end))
     stats: dict[str, Any] = {
         "target": client_name,
+        "timezoneLabel": label,
         "start": start.isoformat(),
         "end": end.isoformat(),
         "files": [str(path) for path in files],
@@ -226,7 +221,7 @@ def run_backfill(
         database.session(database.database_path()) as connection,
     ):
         known_client_names = set(sqlite_clients.list_clients(connection))
-        retention_start = _retention_start()
+        retention_start, _ = clock.date_range_from_days(settings.retention_days(), display_tz)
         file_stats: list[dict[str, Any]] = []
         config = activity_bypass.load_config()
         enabled_bypass_routes = sqlite_bypass.list_enabled_routes(connection)
@@ -239,6 +234,7 @@ def run_backfill(
                 client_name=client_name,
                 start=start,
                 end=end,
+                display_tz=display_tz,
                 scan_stats=file_stats,
                 with_record=True,
             ):
@@ -247,7 +243,7 @@ def run_backfill(
                 stats["clients"][event.get("client") or ""] = stats["clients"].get(event.get("client") or "", 0) + 1
                 for risk in event.get("risks", []):
                     stats["risks"][risk] = stats["risks"].get(risk, 0) + 1
-                if _event_before_retention(event, retention_start):
+                if _event_before_retention(event, retention_start, display_tz):
                     stats["retentionSkipped"] += 1
                     continue
                 if event.get("client") not in known_client_names:

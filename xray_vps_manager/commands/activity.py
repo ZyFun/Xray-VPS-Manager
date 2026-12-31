@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import re
-import shlex
 import signal
 import sys
 from datetime import date
@@ -26,6 +25,7 @@ from xray_vps_manager.commands.presenters import print_counter_retention
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.core.errors import ConflictError, LockTimeout, ManagerError, NotFoundError, StateError, ValidationError
 from xray_vps_manager.core.terminal import print_table
+from xray_vps_manager.db import database
 
 from xray_vps_manager.runner import command_entry, fail as _fail, require_root as _require_root
 
@@ -60,6 +60,8 @@ def sync_activity():
 def print_backfill_stats(stats, applied=False):
     print(f"Target: {stats.get('target') or '-'}")
     print(f"Period: {stats.get('start') or '-'} .. {stats.get('end') or '-'}")
+    if stats.get("timezoneLabel"):
+        print(f"Timezone: {stats['timezoneLabel']}")
     print(f"Mode: {'apply' if applied else 'dry-run'}")
     print(f"Files: {len(stats.get('files') or [])}")
     for path in stats.get("files") or []:
@@ -290,10 +292,7 @@ def detail_mode(value=None):
     normalized = str(value or "").strip().lower()
     if normalized not in (DETAIL_MODE_OFF, DETAIL_MODE_ALL, DETAIL_MODE_SELECTED):
         die("Detail mode must be one of: off, all, selected.")
-    try:
-        mode = service.change_detail_mode(normalized)
-    except StateError as exc:
-        die(str(exc))
+    mode = service.change_detail_mode(normalized)
     print(f"Detailed activity mode: {mode}")
     if mode == DETAIL_MODE_SELECTED:
         print("Selected clients can be changed with: xray-activity detail-clients set CLIENT...")
@@ -323,7 +322,7 @@ def detail_clients(command="list", *names):
 def report_client(name, days_value="7"):
     report = service.client_report(name, days_value)
     print(f"Activity report for client: {report['name']}")
-    print(f"Period: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"Period: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     print_table(["DATE", "EVENTS", "HOSTS", "PORTS", "OUTBOUNDS", "RISKS", "BYPASS", "EXCEPTIONS", "TOP HOSTS"], report["rows"])
     credential_rows = report.get("credentialRows") or []
     if len([row for row in credential_rows if row and row[0] != "TOTAL"]) > 1:
@@ -338,7 +337,7 @@ def report_client(name, days_value="7"):
 
 def suspicious(days_value="7"):
     report = service.suspicious_report(days_value)
-    print(f"Suspicious activity report: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"Suspicious activity report: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     if not report["rows"]:
         print("No suspicious activity found by current rules.")
         return
@@ -347,7 +346,7 @@ def suspicious(days_value="7"):
 
 def geoip_risk_details(days_value="7"):
     report = service.geoip_risk_details(days_value)
-    print(f"GeoIP risk details: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"GeoIP risk details: {report['start'].isoformat()} - {report['end'].isoformat()}")
     print(f"Timezone: {report['timezoneLabel']}")
     for client in report["clients"]:
         print()
@@ -367,7 +366,7 @@ def bypass_status():
 
 def bypass_events(days_value="7"):
     report = service.bypass_events(days_value)
-    print(f"GeoIP bypass events: {report['start'].isoformat()} - {report['end'].isoformat()} UTC")
+    print(f"GeoIP bypass events: {report['start'].isoformat()} - {report['end'].isoformat()} {report['timezoneLabel']}")
     rows = report.get("rows") or []
     if not rows:
         print("No GeoIP bypass events found.")
@@ -512,8 +511,8 @@ def list_blocklist(plain=False):
     )
 
 
-def print_block_candidates(client_name, days_value="7", region="RU", plain=False):
-    rows = service.block_candidate_rows(client_name, days_value, region)
+def print_block_candidates(client_name, days_value="7", region="", plain=False):
+    region, rows = service.block_candidate_report(client_name, days_value, region)
     if plain:
         for row in rows:
             print("\t".join([
@@ -523,11 +522,11 @@ def print_block_candidates(client_name, days_value="7", region="RU", plain=False
                 activity_reports.top_items(row["ports"], limit=5),
                 row["lastSeen"],
                 row["sampleTarget"],
-                str(row["sourceEventId"]),
+                str(row["sourceEventId"] or ""),
             ]))
         return
     if not rows:
-        print(f"No GeoIP {region.upper()} candidates found for client: {client_name}")
+        print(f"No GeoIP {region} candidates found for client: {client_name}")
         return
     print_table(
         ["VALUE", "KIND", "EVENTS", "PORTS", "LAST SEEN"],
@@ -926,12 +925,11 @@ def delete_all_exports(confirmed=False):
 
 def download_command(value, ssh_target=None, local_path="~/Downloads"):
     try:
-        archive, ssh_target = activity_exports.download_source(value, ssh_target)
+        command = activity_exports.download_command(value, ssh_target, local_path)
     except ValidationError as exc:
         die(str(exc))
-    target = local_path.rstrip("/") + "/"
     print("Run this command on your local computer:")
-    print(f"scp {shlex.quote(ssh_target + ':' + str(archive))} {activity_exports.quote_local_path(target)}")
+    print(command)
 
 
 def status():
@@ -1114,7 +1112,8 @@ ACTIONS = {
 def main():
     args = [arg for arg in sys.argv[1:] if arg != "--quiet"]
     command, *values = args or ["status"]
-    ACTIONS[command](*values)
+    with database.report_errors(message=f"xray-activity {command}"):
+        ACTIONS[command](*values)
 
 
 if __name__ == "__main__":

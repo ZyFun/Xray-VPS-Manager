@@ -18,7 +18,7 @@ class SettingsWriterTests(unittest.TestCase):
     def test_activity_update_keeps_values_and_populates_same_defaults(self):
         with Sandbox() as box:
             box.paths.server_env.write_text('CUSTOM=keep\nACTIVITY_RETENTION_DAYS=42\n')
-            activity.set_enabled(True)
+            activity.enable_activity()
             self.assertEqual(box.paths.server_env.read_text(),
                 'ACTIVITY_LOGGING_ENABLED=true\nACTIVITY_RETENTION_DAYS=42\n'
                 'ACTIVITY_RISK_BURST_EVENTS=1000\nACTIVITY_RISK_BURST_WINDOW_MINUTES=15\n'

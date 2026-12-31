@@ -1,0 +1,2 @@
+Run this command on your local computer:
+scp root@server.invalid:<ROOT>/root/xray_backups/xray-backup-20261006-120000Z.tar.gz ~/'Backups here/'

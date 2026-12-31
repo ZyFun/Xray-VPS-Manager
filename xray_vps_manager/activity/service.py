@@ -4,16 +4,15 @@
 внутри sync, ротации и других сценариев, уже владеющих activity.lock.
 """
 
-from datetime import date, timedelta
+from datetime import timedelta
 
 from xray_vps_manager.activity import (
     backfill, blocklist, bypass, client_reports, controls, exception_reports, geoip,
     raw_logs, repository, rotation, settings, status, sync,
 )
-from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError, ValidationError
-from xray_vps_manager.core.locks import activity_lock
+from xray_vps_manager.core.locks import activity_lock, manager_lock
 
 
 # Отдельные точки входа для готовых отчётов. Декоратор создаёт новый
@@ -30,7 +29,6 @@ error_event = activity_lock(purpose="error-detail")(repository.xray_error_event_
 raw_log_rows = activity_lock(purpose="raw-logs")(rotation.raw_log_rows)
 raw_log_archive_rows = activity_lock(purpose="raw-log-archives")(raw_logs.raw_log_archive_rows)
 list_block_rows = activity_lock(purpose="blocklist")(blocklist.list_block_rows)
-block_candidate_rows = activity_lock(purpose="block-candidates")(blocklist.block_candidate_rows)
 block_stats_rows = activity_lock(purpose="block-stats")(blocklist.block_stats_rows)
 list_exception_rows = activity_lock(purpose="exceptions")(exception_reports.list_exception_rows)
 exception_candidate_rows = activity_lock(purpose="exception-candidates")(exception_reports.exception_candidate_rows)
@@ -62,6 +60,16 @@ def retention_overview():
     )
 
 
+@activity_lock(purpose="block-candidates")
+def block_candidate_report(client_name: str, days_value: str = "7", region: str = ""):
+    region = blocklist.candidate_region(region)
+    return region, blocklist.block_candidate_rows(client_name, days_value, region)
+
+
+def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "") -> list[dict]:
+    return block_candidate_report(client_name, days_value, region)[1]
+
+
 @activity_lock(purpose="geoip-status")
 def geoip_status():
     return settings.xray_geoip_warning_code(), settings.alerts_enabled()
@@ -87,14 +95,11 @@ def detail_status():
     return _detail_status(), settings.activity_enabled(), settings.alerts_enabled()
 
 
+@manager_lock(purpose="detail-mode")
 @activity_lock(purpose="detail-mode")
-def change_detail_mode(normalized):
-    try:
-        mode = repository.set_detail_mode_for_write(normalized)
-    except Exception as exc:
-        raise StateError(str(exc)) from exc
-    controls.set_enabled(mode != DETAIL_MODE_OFF)
-    return mode
+def change_detail_mode(normalized: str) -> str:
+    controls.set_detail_mode_locked(normalized)
+    return normalized
 
 
 @activity_lock(purpose="detail-clients")
@@ -126,7 +131,9 @@ def counters(bucket_type, limit, client_name=None, days=None):
 def error_events(limit, level=None, days=None):
     if days is None:
         return repository.xray_error_events_for_read(level=level or None, limit=limit)
-    start_day = date.today() - timedelta(days=days - 1)
+    display_tz = clock.manager_timezone().tz
+    start, end = clock.date_range_from_days(days, display_tz)
+    start_iso, end_iso = repository.sqlite_date_bounds(start, end, display_tz)
     return repository.xray_error_events_for_read(
-        level=level or None, start=f"{start_day.isoformat()}T00:00:00Z", limit=limit,
+        level=level or None, start=start_iso, end=end_iso, limit=limit,
     )

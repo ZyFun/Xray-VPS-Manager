@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xray_vps_manager.commands import menu_local_transfer
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.terminal import table_border, table_row
 
 CommandRunner = Callable[[list[str]], None]
@@ -102,8 +102,7 @@ def activity_export_report(choose_client: ClientChooser, call: CommandRunner) ->
     if not name:
         print("Действие отменено.")
         return
-    today = datetime.now(timezone.utc).date()
-    default_start = today - timedelta(days=6)
+    default_start, today = clock.date_range_from_days(7, clock.manager_timezone().tz)
     start = input(f"START_DATE [{default_start.isoformat()}]: ").strip() or default_start.isoformat()
     end = input(f"END_DATE [{today.isoformat()}]: ").strip() or today.isoformat()
     result = subprocess.run(

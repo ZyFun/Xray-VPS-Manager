@@ -1,0 +1,9 @@
+curl -fL --retry 3 --connect-timeout 20 --max-time 240 -o <ROOT>/xray-assets-<TMP>/v2fly-geoip/geoip.dat https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+<ROOT>/usr/local/bin/xray run -test -config <ROOT>/usr/local/etc/xray/config.json
+systemctl stop xray
+systemctl reset-failed xray
+systemctl restart xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray
+systemctl show --property=ActiveState,SubState,NRestarts xray

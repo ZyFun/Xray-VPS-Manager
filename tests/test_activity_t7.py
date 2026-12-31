@@ -55,7 +55,7 @@ class ActivityT7Tests(unittest.TestCase):
         return self.cli("sync")
 
     def test_sync_golden_rolling_burst_and_summary(self):
-        """B7.2 меняет только source в событиях, raw_json и предупреждениях (XR-REV-005)."""
+        """B7.2 меняет source (XR-REV-005). B7.5 меняет только зону периода в сводке (XR-REV-040)."""
         self.prepare()
         # После VIREI-248 старый снимок удаляется, актуальная сводка строится по событиям.
         self.sql("INSERT INTO manager_metadata(key, value) VALUES ('activity.summary', '{}')")
@@ -193,69 +193,66 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT geoip_events, blocked_events FROM activity_client_counters "
                                   "WHERE bucket_type='day'"), [(1, 1)])
 
-    def test_enable_skips_unread_tail(self):
-        """Текущее поведение, баг XR-REV-060. enable сдвигает общий offset до конца файла."""
+    def test_enable_preserves_unread_tail(self):
+        """B7.7 исправляет XR-REV-060. После off команда enable оставляет хвост следующему sync."""
         config = self.paths.config.read_bytes()
         self.cli("disable")
         self.access.write_bytes(LINES[0])
         self.cli("sync")
         self.check_offset(len(LINES[0]))
-        self.access.write_bytes(ACCESS)
-        self.assertIn("current access.log position", self.cli("enable"))
+        with self.access.open("ab") as stream:
+            stream.writelines(LINES[1:])
+        self.assertIn("saved access.log position", self.cli("enable"))
+        self.check_offset(len(LINES[0]))
+        self.assertIn("4 parsed, 4 detailed, 4 counter updates, 2 alerts", self.cli("sync"))
         self.check_offset(len(ACCESS))
+        self.assertEqual(self.sql("SELECT total_events FROM activity_client_counters WHERE bucket_type='day'"), [(5,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_alert_events"), [(3,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(4,)])
+        before = self.box.db_rows(*PIPELINE, "file_offsets")
         self.assertIn("0 parsed, 0 detailed, 0 counter updates, 0 alerts", self.cli("sync"))
-        self.assertEqual(self.sql("SELECT total_events FROM activity_client_counters WHERE bucket_type='day'"), [(1,)])
-        self.assertEqual(self.sql("SELECT count(*) FROM activity_alert_events"), [(1,)])
-        self.assertEqual(self.sql("SELECT * FROM activity_events"), [])
+        self.assertEqual(self.box.db_rows(*PIPELINE, "file_offsets"), before)
         self.assertEqual(self.paths.config.read_bytes(), config)
         self.assertEqual(self.box.processes.calls, [])
 
-    def test_rotation_drains_renames_compresses_then_restarts_once(self):
-        """Текущее поведение, баг XR-REV-018. Плановая ротация вызывает try-restart."""
+    def test_rotation_drains_and_compresses_without_restarting(self):
+        """XR-REV-018 исправлен. Оба открытых файла остаются у Xray без try-restart."""
         self.prepare()
         self.access.write_bytes(ACCESS)
         self.paths.error_log.write_bytes(ERROR)
         logs = [(path, path.stat().st_ino, path.read_bytes()) for path in (self.access, self.paths.error_log)]
-        access_inode = self.access.stat().st_ino
-        command = ("systemctl", "try-restart", "xray.service")
-
-        def at_restart(argv, **kwargs):
-            self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
-            self.assertEqual(self.sql("SELECT message FROM xray_error_events"), [("fixture warning",)])
-            retained, = self.access.parent.glob(".access.log.traffic-*.open")
-            self.assertEqual(retained.stat().st_ino, access_inode)
-            for path, inode, raw in logs:
-                self.assertIn((inode, len(raw)), self.sql("SELECT inode, offset FROM file_offsets WHERE path=?", str(path)))
-                self.assertNotEqual(path.stat().st_ino, inode)
-                self.assertEqual(path.read_bytes(), b"")
-                archive, = path.parent.glob(f"{path.name}.*.gz")
-                self.assertEqual(gzip.decompress(archive.read_bytes()), raw)
-            return self.box.processes.ok()
-
-        self.box.processes.script({command: at_restart})
         result = self.cli("rotate-raw-logs", "--due")
         self.assertLess(result.index("5 parsed"), result.index("Rotated raw logs: 2 files"))
-        self.assertIn("Xray try-restart completed.", result)
-        sealed, = self.access.parent.glob(".access.log.traffic-*.sealed")
-        self.assertEqual(sealed.stat().st_ino, access_inode)
-        self.assertEqual(sealed.read_bytes(), ACCESS)
+        self.assertNotIn("restart", result.lower())
+        self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(5,)])
+        self.assertEqual(self.sql("SELECT message FROM xray_error_events"), [("fixture warning",)])
+        for path, inode, raw in logs:
+            self.assertIn((inode, len(raw)), self.sql("SELECT inode, offset FROM file_offsets WHERE path=?", str(path)))
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertEqual(path.read_bytes(), b"")
+            archive, = path.parent.glob(f"{path.name}.*.gz")
+            self.assertEqual(gzip.decompress(archive.read_bytes()), raw)
+        reference, = self.access.parent.glob(".access.log.traffic-*.indexed")
+        self.assertTrue(reference.with_suffix(".index").exists())
         self.assertFalse(list(self.access.parent.glob(".access.log.traffic-*.open")))
         self.assertIn("not due yet", self.cli("rotate-raw-logs", "--due"))
-        self.assertEqual(self.box.processes.calls, [command])
+        self.assertEqual(self.box.processes.calls, [])
         self.assertIn("Duplicates: 5", self.cli("backfill", "all", DAY, DAY, "--apply", "--yes"))
 
-    def test_backfill_and_report_use_utc_day(self):
-        """Текущее поведение, баг XR-REV-040. 01:40 МСК относится ко вчерашнему дню UTC."""
+    def test_backfill_and_report_use_manager_day(self):
+        """B7.5 исправляет XR-REV-040. 01:40 МСК входит в местный день, в БД остаётся вчерашний момент UTC."""
         self.access.write_bytes(LINES[0].replace(b"13:40", b"01:40"))
-        self.assertIn("Matched events: 0", self.cli("backfill", "alice", DAY, DAY, "--dry-run"))
-        args = ("backfill", "alice", "2026-10-05", "2026-10-05")
+        self.assertIn("Matched events: 0", self.cli("backfill", "alice", "2026-10-05", "2026-10-05", "--dry-run"))
+        args = ("backfill", "alice", DAY, DAY)
         self.assertIn("Matched events: 1", self.cli(*args, "--dry-run"))
         self.assertEqual(self.sql("SELECT * FROM activity_events"), [])
         self.assertIn("Inserted events: 1", self.cli(*args, "--apply", "--yes"))
         self.assertIn("Duplicates: 1", self.cli(*args, "--apply", "--yes"))
         self.assertEqual(self.sql("SELECT event_time FROM activity_events"), [("2026-10-05T22:40:00Z",)])
-        self.assertIn("Total events: 0", self.cli("client", "alice", "1"))
-        self.assertIn("| 2026-10-05 | 1 ", self.cli("client", "alice", "2"))
+        self.assertIn("Total events: 1", self.cli("client", "alice", "1"))
+        report = self.cli("client", "alice", "2")
+        self.assertIn("| 2026-10-05 | 0 ", report)
+        self.assertIn("| 2026-10-06 | 1 ", report)
         for table in (*COUNTERS, "activity_alert_events", "file_offsets"):
             self.assertEqual(self.sql(f"SELECT * FROM {table}"), [])
 
@@ -317,7 +314,9 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.db_rows(*COUNTERS), counters)
 
     def test_status_limits_alerts_errors_and_counter_reports(self):
-        """B7.3 добавляет срок счётчиков в status и retention-overview (XR-REV-007)."""
+        """B7.3 добавляет срок счётчиков (XR-REV-007). B7.5 включает обе ошибки за 30 сентября
+        по Москве и убирает неверную подпись UTC из периода GeoIP (XR-REV-040).
+        """
         # Две строки по разные стороны полуночи UTC и повтор предупреждения (ID 4).
         self.paths.error_log.write_bytes(
             b"2026/09/30 02:59:59 [Warning] app/proxyman: old warning\n"
@@ -371,17 +370,31 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT host FROM activity_alert_events"), [("203.0.113.7",)])
         self.assertEqual(self.sql("SELECT count(*) FROM activity_events"), [(3,)])
 
-    def test_alert_only_geoip_has_no_block_or_exception_candidates(self):
-        """Текущее поведение, баг XR-REV-041. Для кандидатов недостаточно alert-log."""
+    def test_alert_only_geoip_supplies_block_and_exception_candidates(self):
+        """B7.6 исправляет XR-REV-041. При выключенной детализации оба списка берутся из alert-log."""
         self.cli("detail-mode", "off")
         self.access.write_bytes(ACCESS)
         self.assertIn("0 detailed, 5 counter updates, 3 alerts", self.cli("sync"))
         report = self.cli("geoip-risks", "7")
         self.assertIn("one.example", report)
         self.assertIn("geoip-warning-DE", report)
-        for region in ("RU", "DE"):
-            self.assertEqual(self.cli("block-candidates", "alice", "7", region, "--plain"), "")
-        self.assertEqual(self.cli("exception-candidates", "7", "--plain"), "")
+        ru = self.cli("block-candidates", "alice", "7", "RU", "--plain").splitlines()
+        self.assertCountEqual([line.split("\t")[0] for line in ru], ["one.example", "203.0.113.7"])
+        de = self.cli("block-candidates", "alice", "7", "DE", "--plain").splitlines()
+        self.assertEqual(len(de), 1)
+        values = de[0].split("\t")
+        self.assertEqual(values[:4], ["other.example", "domain", "1", "8443(1)"])
+        self.assertEqual(values[6:], [""])  # ID предупреждения нельзя передать как ID подробной записи.
+        candidates = self.cli("exception-candidates", "7", "--plain").splitlines()
+        self.assertCountEqual([line.split("\t")[0] for line in candidates],
+                              ["one.example", "203.0.113.7", "other.example"])
+        self.cli("exception-add", "*.example")
+        self.assertEqual(self.cli("exception-candidates", "7", "--plain").split("\t")[0], "203.0.113.7")
+        with runtime(self.box):
+            self.cli("block-add", values[0], "alice", "forever", "test", values[6])
+            self.assertEqual(self.sql("SELECT source_client_name, source_event_id FROM activity_blocklist"),
+                             [("alice", None)])
+            self.assertEqual(self.cli("block-candidates", "alice", "7", "DE", "--plain"), "")
 
     def test_exceptions_filter_reports_without_deleting_events(self):
         self.sync()
@@ -406,33 +419,46 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.db_rows(*PIPELINE), raw)
 
     def test_exception_star_suppresses_every_destination(self):
-        """Текущее поведение, баг XR-REV-068. Маска * скрывает и домены, и IP."""
+        """B7.9 исправляет XR-REV-068 a. Отказ для * сохраняет оба отчёта и исходные события."""
         self.sync()
-        before = self.box.db_rows(*PIPELINE)
-        self.assertIn("Kind: mask", self.cli("exception-add", "*"))
-        self.assertIn("No GeoIP risk events", self.cli("geoip-risks", "7"))
-        self.assertNotIn("xray-geoip:", self.cli("suspicious", "7"))
-        self.assertEqual(self.box.db_rows(*PIPELINE), before)
+        before = self.box.db_rows(*PIPELINE, "activity_exceptions")
+        geoip = self.cli("geoip-risks", "7")
+        suspicious = self.cli("suspicious", "7")
+        self.assertIn("one.example", geoip)
+        self.assertIn("xray-geoip:", suspicious)
+        self.cli("exception-add", "*", error="Exception mask must contain at least one letter or digit.")
+        self.assertEqual(self.cli("geoip-risks", "7"), geoip)
+        self.assertEqual(self.cli("suspicious", "7"), suspicious)
+        self.assertEqual(self.box.db_rows(*PIPELINE, "activity_exceptions"), before)
 
     def test_exception_validation_and_duplicate_networks(self):
-        """Текущее поведение, баг XR-REV-068. Неоднозначные значения и дубли сети."""
-        for value, kind in (("?", "mask"), ("*.*", "mask"), ("example.com:abc", "domain"),
-                            ("example.com.", "domain"), ("203.0.113.5/24", "cidr"), ("203.0.113.0/24", "cidr")):
-            self.assertIn(f"Kind: {kind}", self.cli("exception-add", value))
-        self.cli("exception-add", "[2001:db8::1]:443",
-                 error="Exception may contain only letters, digits, dot, dash, underscore, *, ?, /, and :.")
-        rows = self.cli("exceptions", "--plain")
-        self.assertIn("203.0.113.5/24\tcidr", rows)
-        self.assertIn("203.0.113.0/24\tcidr", rows)
+        """B7.9 исправляет XR-REV-068 a–c. Проверяем маски и домены, снимаем порт IPv6 и храним сеть один раз."""
+        for value in ("?", "*.*"):
+            self.cli("exception-add", value, error="Exception mask must contain at least one letter or digit.")
+        for value in ("example.com:abc", "example.com."):
+            self.cli("exception-add", value, error="Exception domain must be a valid hostname.")
+        self.assertEqual(self.cli("exceptions", "--plain"), "")
+        self.assertIn("Kind: cidr", self.cli("exception-add", "203.0.113.5/24", "first"))
+        for value in ("203.0.113.0/24", "203.0.113.254/24"):
+            self.assertEqual(self.cli("exception-add", value), "Exception already exists: 203.0.113.0/24\n")
+        self.assertIn("Kind: ip", self.cli("exception-add", "[2001:db8::1]:443"))
+        self.assertEqual(self.cli("exceptions", "--plain").splitlines(), [
+            "2001:db8::1\tip\t2026-10-06T12:00:00Z\tmanual",
+            "203.0.113.0/24\tcidr\t2026-10-06T12:00:00Z\tfirst",
+        ])
 
     def test_legacy_bypass_only_candidate(self):
-        """Текущее поведение, баг XR-REV-068. Историческая запись только с bypass попадает в кандидаты."""
+        """B7.6 исправляет XR-REV-068 d. Одна метка bypass не повод для исключения или блокировки."""
         self.sync(LINES[2])
         # Формат старой записи без bypassTag. Современный sync сохраняет и GeoIP, и bypass.
         self.sql("""UPDATE activity_events SET raw_json=json_set(raw_json, '$.risks', json_array('xray-bypass:RU'))""")
         self.sql("INSERT INTO activity_event_risks(event_id, risk) VALUES (1, 'xray-bypass:RU')")
         candidates = self.cli("exception-candidates", "7", "--plain")
-        self.assertIn("dns.example\tdomain\t1\talice(1)\txray-bypass:RU(1)", candidates)
+        self.assertEqual(candidates, "")
+        self.assertEqual(self.cli("block-candidates", "alice", "7", "RU", "--plain"), "")
+        self.sql("INSERT INTO activity_event_risks(event_id, risk) VALUES (1, 'blocked')")
+        self.assertIn("dns.example\tdomain\t1\talice(1)\tblocked(1)\t",
+                      self.cli("exception-candidates", "7", "--plain"))
         self.cli("exception-add", "dns.example")
         self.assertEqual(self.cli("exception-candidates", "7", "--plain"), "")
 
@@ -471,6 +497,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.cli("blocklist", "--plain"), "")
 
     def test_export_contents_download_and_delete(self):
+        """B7.5 исправляет XR-REV-040. Зона периода совпадает с московскими датами выборки."""
         self.sync()
         raw = self.box.db_rows(*PIPELINE)
         path = Path(self.cli("export", "alice", DAY, DAY, "--path-only").strip())
@@ -483,7 +510,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual([event["host"] for event in events], [
             "one.example", "203.0.113.7", "dns.example", "other.example", "one.example",
         ])
-        self.assertEqual(summary["period"], {"start": DAY, "end": DAY, "timezone": "UTC"})
+        self.assertEqual(summary["period"], {"start": DAY, "end": DAY, "timezone": "Europe/Moscow"})
         self.assertEqual((summary["client"], summary["eventCount"], summary["uniqueHosts"]), ("alice", 5, 4))
         row = self.cli("export-list", "--plain").strip().split("\t")
         self.assertEqual((row[0], row[3:]), (str(path), ["alice", f"{DAY}..{DAY}", "5"]))
@@ -497,43 +524,33 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.processes.calls, [])
 
     def test_directory_with_archive_suffix(self):
-        """Текущее поведение, баг XR-REV-072. Каталог виден в списке и ломает удаление одного архива."""
-        directory = self.paths.export_dir / "directory.tar.gz"
+        """XR-REV-072 исправлен. Каталог пропускается при обходе и отклоняется до удаления."""
+        directory = self.paths.export_dir / "x.tar.gz"
         directory.mkdir(parents=True)
-        self.assertIn(str(directory), self.cli("export-list", "--plain"))
-        result = self.box.run_cli("activity", "export-delete", directory.name,
-                                  capture_exceptions=(PermissionError, IsADirectoryError))
-        self.assertIsNone(result.exit_code)
-        self.assertEqual(result.exception.filename, str(directory))
+        self.assertEqual(self.cli("export-list", "--plain"), "")
+        for command in ("export-delete", "download-command"):
+            self.cli(command, directory.name, error=f"Activity export is not a regular file: {directory}")
         self.assertIn("No activity export archives", self.cli("export-delete-all", "--yes"))
         self.assertTrue(directory.is_dir())
 
     def test_scp_ipv6_and_named_home(self):
-        """Текущее поведение, баг XR-REV-072. IPv6 без скобок и ~user внутри кавычек."""
+        """XR-REV-072 исправлен. IPv6 в скобках, а ~user раскрывается локальной оболочкой."""
         env = self.paths.server_env
         env.write_text(env.read_text().replace("server.example", "2001:db8::10"))
         path = Path(self.cli("export", "alice", DAY, DAY, "--path-only").strip())
-        self.assertIn(shlex.quote(f"root@2001:db8::10:{path}"), self.cli("download-command", path.name))
-        self.assertIn("'~bob/Downloads/'", self.cli("download-command", path.name, "host.example", "~bob/Downloads"))
+        self.assertIn(shlex.quote(f"root@[2001:db8::10]:{path}"), self.cli("download-command", path.name))
+        self.assertIn("~bob/Downloads/", self.cli("download-command", path.name, "host.example", "~bob/Downloads"))
 
     def test_export_non_ascii_event_in_c_locale(self):
-        """Текущее поведение, баг XR-REV-072. Без режима UTF-8 локаль C ломает экспорт."""
+        """XR-REV-072 исправлен. Экспорт использует UTF-8 независимо от локали процесса."""
         self.sync(LINES[0].replace(b"one.example", "пример.example".encode()))
         self.assertEqual(self.sql("SELECT host FROM activity_events"), [("пример.example",)])
         previous = locale.setlocale(locale.LC_CTYPE)
         try:
             locale.setlocale(locale.LC_CTYPE, "C")
-            encoding = locale.getpreferredencoding(False)
-            result = self.box.run_cli("activity", "export", "alice", DAY, DAY, "--path-only",
-                                      capture_exceptions=(UnicodeEncodeError,))
+            path = self.cli("export", "alice", DAY, DAY, "--path-only").strip()
         finally:
             locale.setlocale(locale.LC_CTYPE, previous)
-        # Python с -X utf8 использует UTF-8 и в локали C.
-        if encoding.lower().replace("-", "") == "utf8":
-            self.assertEqual(result.exit_code, 0, result)
-            with tarfile.open(result.stdout.strip(), "r:gz") as archive:
-                self.assertEqual(json.loads(archive.extractfile("events.jsonl").read())["host"], "пример.example")
-        else:
-            self.assertIsNone(result.exit_code)
-            self.assertIn("пример.example", result.exception.object)
-            self.assertEqual(list(self.paths.export_dir.iterdir()), [])
+        with tarfile.open(path, "r:gz") as archive:
+            event = json.loads(archive.extractfile("events.jsonl").read().decode("utf-8"))
+            self.assertEqual(event["host"], "пример.example")

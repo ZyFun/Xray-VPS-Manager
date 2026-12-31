@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, tzinfo
 from pathlib import Path
 import time
 from typing import Callable
@@ -64,27 +65,17 @@ class CleanupResult:
 Logger = Callable[[str], None]
 
 
-def _cutoff_for_retention(days: int) -> str:
-    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
-    cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-    return cutoff_dt.isoformat().replace("+00:00", "Z")
-
-
-def database_stats(db_path: str | Path = MANAGER_DB_PATH, *, retention_days: int | None = None) -> CleanupStats:
+def database_stats(
+    db_path: str | Path = MANAGER_DB_PATH, *, retention_days: int | None = None,
+    today: date | None = None, display_tz: tzinfo | None = None,
+) -> CleanupStats:
     path = Path(db_path)
     days = retention_days or settings.retention_days()
-    cutoff = _cutoff_for_retention(days)
-    connection = database.open_database(path, initialize=False, timeout=5.0)
-    try:
-        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-        page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
-        freelist_count = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
-        activity_events = int(connection.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0])
-        old_activity_events = int(
-            connection.execute("SELECT COUNT(*) FROM activity_events WHERE event_time < ?", (cutoff,)).fetchone()[0]
-        )
-    finally:
-        connection.close()
+    cutoff_dt = repository.retention_cutoff(days, display_tz or clock.manager_timezone().tz, today)
+    cutoff = cutoff_dt.isoformat().replace("+00:00", "Z")
+    with closing(database.open_database(path, initialize=False, timeout=5.0)) as connection:
+        page_size, page_count, freelist_count = database.page_stats(connection)
+        activity_events, old_activity_events = sqlite_activity.event_counts(connection, cutoff)
     return CleanupStats(
         file_bytes=path.stat().st_size,
         page_size=page_size,
@@ -96,25 +87,15 @@ def database_stats(db_path: str | Path = MANAGER_DB_PATH, *, retention_days: int
 
 
 def quick_check(db_path: str | Path = MANAGER_DB_PATH) -> str:
-    connection = database.open_database(db_path, initialize=False, timeout=5.0)
-    try:
-        row = connection.execute("PRAGMA quick_check").fetchone()
-        return str(row[0] if row else "")
-    finally:
-        connection.close()
+    with closing(database.open_database(db_path, initialize=False, timeout=5.0)) as connection:
+        return database.quick_check(connection)
 
 
 def vacuum_database(db_path: str | Path = MANAGER_DB_PATH) -> float:
     start = time.monotonic()
-    connection = database.open_database(db_path, initialize=False, timeout=VACUUM_BUSY_TIMEOUT_SECONDS)
-    try:
-        connection.execute("VACUUM")
-        # В WAL VACUUM пишет копию базы в `-wal`: переносим её в файл базы и усекаем `-wal` до нуля.
-        # Занятость читателем checkpoint возвращает строкой (busy=1), а не исключением.
-        busy, _wal_frames, _checkpointed = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    finally:
-        connection.close()
-    if busy:
+    with closing(database.open_database(db_path, initialize=False, timeout=VACUUM_BUSY_TIMEOUT_SECONDS)) as connection:
+        checkpointed = database.vacuum_and_checkpoint(connection)
+    if not checkpointed:
         raise RuntimeError(
             "VACUUM finished, but manager.db-wal was not truncated: another connection is still reading "
             "manager.db; close it and run cleanup again."
@@ -122,7 +103,10 @@ def vacuum_database(db_path: str | Path = MANAGER_DB_PATH) -> float:
     return time.monotonic() - start
 
 
-def _apply_retention(days: int, *, configured_days: int, db_path: str | Path) -> int:
+def _apply_retention(
+    days: int, *, configured_days: int, db_path: str | Path,
+    today: date | None = None, display_tz: tzinfo | None = None,
+) -> int:
     """Разовый срок определяет только границу удаления. В метаданных остаётся настройка."""
     with database.report_errors(), database.write_session(db_path) as connection:
         metadata = sqlite_activity.get_source_metadata(connection)
@@ -130,10 +114,12 @@ def _apply_retention(days: int, *, configured_days: int, db_path: str | Path) ->
         if "enabled" not in metadata:
             metadata["enabled"] = settings.activity_enabled()
         # Более длинный срок не заменяет плановую очистку. Оставляем её lastPrune прежним.
+        display_tz = display_tz or clock.manager_timezone().tz
         removed = repository.prune_activity(
             metadata.copy() if days > configured_days else metadata,
             retention_days=days,
-            today=clock.today_utc_date(),
+            today=today or clock.today(display_tz),
+            display_tz=display_tz,
             now=clock.utc_now_seconds(),
             force=True,
             connection=connection,
@@ -157,7 +143,10 @@ def cleanup_activity_data(
         days = settings.parse_retention_days(str(configured_days if retention_days is None else retention_days))
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
-    before = database_stats(db_path, retention_days=days)
+    # Бэкап и VACUUM могут пересечь полночь. Весь отчёт относится к одной границе.
+    display_tz = clock.manager_timezone().tz
+    today = clock.today(display_tz)
+    before = database_stats(db_path, retention_days=days, today=today, display_tz=display_tz)
     # До остановки units, бэкапа и retention: при нехватке места база не меняется.
     database.ensure_free_space(
         db_path,
@@ -173,7 +162,9 @@ def cleanup_activity_data(
         backup_path = database.backup_database(db_path, backup_dir=backup_dir, label="pre-cleanup")
 
         log(f"Applying one-time detailed activity retention: {days} days...")
-        removed = _apply_retention(days, configured_days=configured_days, db_path=db_path)
+        removed = _apply_retention(
+            days, configured_days=configured_days, db_path=db_path, today=today, display_tz=display_tz,
+        )
 
         log("Running SQLite quick_check before VACUUM...")
         check = quick_check(db_path)
@@ -182,7 +173,7 @@ def cleanup_activity_data(
 
         log("Compacting manager.db with VACUUM and truncating manager.db-wal...")
         vacuum_seconds = vacuum_database(db_path)
-        after = database_stats(db_path, retention_days=days)
+        after = database_stats(db_path, retention_days=days, today=today, display_tz=display_tz)
         return CleanupResult(
             retention_days=days,
             configured_retention_days=configured_days,

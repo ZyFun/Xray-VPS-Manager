@@ -1,0 +1,4 @@
+WARN: Обновляю geo assets из official latest Xray...
+OK: SHA256 digest verified
+OK: Updated assets: geoip.dat, geosite.dat
+OK: Source: official Xray 26.2.2

@@ -221,13 +221,12 @@ class ConfigOnlyClientTests(unittest.TestCase):
         self.assertEqual(self.counter_totals(), {"alice": 1})
 
     def test_rotate_raw_logs_due_rotates_when_log_has_config_only_client(self) -> None:
+        """XR-REV-018. При любом результате pre-sync Xray продолжает работать."""
         self.write_log(access_line(ALICE, "a1.example"), access_line(BOB, "b1.example"), access_line(ALICE, "a2.example"))
         messages: list = []
-        restart = ("systemctl", "try-restart", "xray.service")
-        self.box.processes.script({restart: self.box.processes.ok()})
 
         result = rotation.rotate_raw_logs(only_if_due=True, log=messages.append)
-        self.assertEqual(self.box.processes.calls, [restart])
+        self.assertEqual(self.box.processes.calls, [])
 
         self.assertEqual(result, 0)
         archives = sorted(self.box.paths.log_dir.glob("access.log.*.gz"))
@@ -242,14 +241,13 @@ class ConfigOnlyClientTests(unittest.TestCase):
         self.assertEqual(state.get("lastRunDate"), "2026-10-14")
 
     def test_rotate_raw_logs_due_rotates_and_fails_when_pre_sync_cannot_read_sqlite(self) -> None:
+        """XR-REV-018. При любом результате pre-sync Xray продолжает работать."""
         self.write_log(access_line(ALICE, "a1.example"), access_line(BOB, "b1.example"))
         self.db_path.unlink()
         messages: list = []
-        restart = ("systemctl", "try-restart", "xray.service")
-        self.box.processes.script({restart: self.box.processes.ok()})
 
         result = rotation.rotate_raw_logs(only_if_due=True, log=messages.append)
-        self.assertEqual(self.box.processes.calls, [restart])
+        self.assertEqual(self.box.processes.calls, [])
 
         self.assertEqual(result, 1)
         archives = sorted(self.box.paths.log_dir.glob("access.log.*.gz"))

@@ -5,17 +5,23 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from collections import Counter
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterable
 
-from xray_vps_manager.activity import settings
+from xray_vps_manager.activity import reports, settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODE_SELECTED
+from xray_vps_manager.activity.destinations import block_matches_host
+from xray_vps_manager.clients import repository as client_repository
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.clock import manager_timezone, parse_time, utc_stamp
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
+from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 
@@ -51,55 +57,23 @@ def ensure_dirs() -> None:
     os.chmod(export_dir, 0o700)
 
 
-def save_activity_db(db: dict, *, db_path: str | Path | None = None) -> None:
-    write_activity_db_to_sqlite_for_write(db, db_path=db_path, strict=True)
-
-
-def load_activity_db(
-    retention_days: int,
-    enabled: bool,
-    *,
-    db_path: str | Path | None = None,
-    with_alert_windows: bool = False,
-) -> dict:
-    """Снимок состояния активности; ``with_alert_windows`` добавляет ключ ``alertWindows``
-    (состояние окон подозрительной активности), который ``save_activity_db`` записывает
-    вместе с offset. Без ключа строка ``activity.alertWindows`` не трогается."""
+def last_sync_for_read(*, db_path: str | Path | None = None) -> str | None:
     try:
         with database.session(database.database_path(db_path)) as connection:
-            return load_activity_db_from_sqlite(
-                connection, retention_days, enabled, with_alert_windows=with_alert_windows
-            )
+            return sqlite_activity.get_source_metadata(connection).get("lastSync")
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
         raise SQLiteReadUnavailable(f"SQLite activity state cannot be read: {exc}") from exc
 
 
-def load_activity_db_from_sqlite(
-    connection,
-    retention_days: int,
-    enabled: bool,
-    *,
-    with_alert_windows: bool = False,
-) -> dict:
-    metadata = sqlite_activity.get_source_metadata(connection)
-    db = {
-        "version": int(metadata.get("version") or 1),
-        # Сводка по клиентам больше не ведётся (VIREI-248); ключ оставлен пустым для вызывающих.
-        "clients": {},
-        "accessLog": sqlite_activity.get_access_log_state(connection),
-        "retentionDays": retention_days,
-        "enabled": enabled,
-    }
-    for key in ("lastSync", "lastPrune", "lastCounterPrune"):
-        if metadata.get(key):
-            db[key] = metadata[key]
-    if with_alert_windows:
-        db["alertWindows"] = sqlite_activity.get_metadata_json(
-            connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY
-        )
-    return db
+def known_credential_connections(name: str) -> list[str]:
+    """При недоступности списка отчёт по-прежнему строится по записанным событиям."""
+    try:
+        with database.session(read_snapshot=True) as connection, database.transaction(connection):
+            return sorted(client_repository.list_credentials(connection, name))
+    except Exception:
+        return []
 
 
 def append_event(event: dict, *, db_path: str | Path | None = None) -> None:
@@ -172,6 +146,12 @@ def _prune_due(last: str | None, now: datetime) -> bool:
     return previous is None or now - previous >= timedelta(hours=20)
 
 
+def retention_cutoff(days: int, display_tz: tzinfo, today: date | None = None) -> datetime:
+    """Начало первого сохраняемого дня событий в UTC. У счётчиков свой срок."""
+    first = (today or clock.today(display_tz)) - timedelta(days=max(1, days) - 1)
+    return clock.local_midnight(first, display_tz).astimezone(timezone.utc)
+
+
 def prune_activity(
     db: dict,
     retention_days: int,
@@ -193,14 +173,13 @@ def prune_activity(
         return 0
     removed = 0
     with _maintenance_transaction(connection, db_path) as connection:
+        env = settings.server_env_values()
+        if display_tz is None:
+            display_tz = manager_timezone(env).tz
         if details_due:
-            cutoff_date = today - timedelta(days=retention_days - 1)
-            cutoff_dt = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
+            cutoff_dt = retention_cutoff(retention_days, display_tz, today)
             removed = prune_sqlite_activity_for_write(cutoff_dt, strict=True, connection=connection)
         if counters_due:
-            env = settings.server_env_values()
-            if display_tz is None:
-                display_tz = manager_timezone(env).tz
             prune_client_counters(connection, now, settings.counter_retention_days(env), display_tz)
     if details_due:
         db["lastPrune"] = utc_stamp()
@@ -211,9 +190,11 @@ def prune_activity(
     return removed
 
 
-def sqlite_date_bounds(start: date, end: date) -> tuple[str, str]:
-    start_dt = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc)
-    end_dt = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+def sqlite_date_bounds(start: date, end: date, display_tz: tzinfo | None = None) -> tuple[str, str]:
+    """Полуоткрытый интервал для event_time. У местных полуночей могут быть разные смещения."""
+    tz = display_tz or manager_timezone().tz
+    start_dt = clock.local_midnight(start, tz).astimezone(timezone.utc)
+    end_dt = clock.local_midnight(end + timedelta(days=1), tz).astimezone(timezone.utc)
     return start_dt.isoformat().replace("+00:00", "Z"), end_dt.isoformat().replace("+00:00", "Z")
 
 
@@ -223,11 +204,12 @@ def iter_events_for_read(
     end: date,
     time_parser: Callable[[str | None], datetime | None],
     *,
+    display_tz: tzinfo | None = None,
     db_path: str | Path | None = None,
 ) -> Iterable[dict]:
     try:
         with database.session(database.database_path(db_path)) as connection:
-            start_key, end_key = sqlite_date_bounds(start, end)
+            start_key, end_key = sqlite_date_bounds(start, end, display_tz)
             yield from sqlite_activity.iter_events(
                 connection,
                 client_name=name,
@@ -244,6 +226,8 @@ def event_client_names_for_read(
     start: date | None = None,
     end: date | None = None,
     *,
+    display_tz: tzinfo | None = None,
+    include_alerts: bool = False,
     db_path: str | Path | None = None,
 ) -> list[str]:
     try:
@@ -251,8 +235,10 @@ def event_client_names_for_read(
             start_key = None
             end_key = None
             if start is not None and end is not None:
-                start_key, end_key = sqlite_date_bounds(start, end)
-            return sqlite_activity.list_event_clients(connection, start=start_key, end=end_key)
+                start_key, end_key = sqlite_date_bounds(start, end, display_tz)
+            return sqlite_activity.list_event_clients(
+                connection, start=start_key, end=end_key, include_alerts=include_alerts,
+            )
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
@@ -331,9 +317,11 @@ def geoip_alerts_after_for_read(
 def alert_events_for_read(
     *,
     risk_prefix: str | None = None,
+    risk: str | None = None,
     client_name: str | None = None,
     start: str | None = None,
     end: str | None = None,
+    before: tuple[str, int] | None = None,
     limit: int = 100,
     db_path: str | Path | None = None,
 ) -> list[dict]:
@@ -342,15 +330,79 @@ def alert_events_for_read(
             return sqlite_activity.list_alert_events(
                 connection,
                 risk_prefix=risk_prefix,
+                risk=risk,
                 client_name=client_name,
                 start=start,
                 end=end,
+                before=before,
                 limit=limit,
             )
     except SQLiteReadUnavailable:
         raise
     except Exception as exc:
         raise SQLiteReadUnavailable(f"SQLite activity alerts cannot be read: {exc}") from exc
+
+
+def candidate_events_for_read(
+    days_value: str, *, client_name: str | None = None, region: str = "",
+) -> Iterable[tuple[dict, dict[str, int]]]:
+    """Выбрать один журнал на клиента за период. Вернуть событие и счётчики предупреждений."""
+    start, end, tz, _ = clock.activity_report_period(int(days_value or "7", 10))
+    names = [client_name] if client_name is not None else event_client_names_for_read(
+        start, end, display_tz=tz, include_alerts=True,
+    )
+    start_key, end_key = sqlite_date_bounds(start, end, tz)
+    for name in names:
+        if not name:
+            continue
+        has_details = False
+        for event in iter_events_for_read(name, start, end, clock.parse_time, display_tz=tz):
+            has_details = True
+            saved = event.get("risks") or []
+            # Не восстанавливаем предупреждение по outbound поверх явной старой метки bypass.
+            risks = saved if any(r.startswith("xray-bypass:") for r in saved) else reports.risk_names_for_event(event)
+            warnings = {risk: 1 for risk in risks if not risk.startswith("xray-bypass:")}
+            if warnings:
+                yield event, warnings
+        if has_details:
+            continue
+
+        alerts = _candidate_alert_rows(name, start_key, end_key, region)
+        for _, hour in groupby(alerts, key=lambda alert: alert["time"][:13]):
+            yield from _candidate_alerts(hour)
+
+
+def _candidate_alert_rows(name: str, start: str, end: str, region: str) -> Iterable[dict]:
+    # Порядок совпадает с ORDER BY. Одного времени недостаточно на границе страниц.
+    before = None
+    page_size = 256
+    while True:
+        page = alert_events_for_read(
+            client_name=name, start=start, end=end, before=before, limit=page_size,
+            risk=f"xray-geoip:{region}" if region else None,
+        )
+        yield from page
+        if len(page) < page_size:
+            return
+        before = page[-1]["time"], page[-1]["id"]
+
+
+def _candidate_alerts(alerts: Iterable[dict]) -> Iterable[tuple[dict, dict[str, int]]]:
+    # Один запрос даёт строку на каждый риск. Внутри часа UTC GeoIP дополнительно
+    # разделён по bypassTag, а другие риски того же адреса и порта остаются общими.
+    groups: dict[tuple, tuple[dict, Counter]] = {}
+    for alert in alerts:
+        risk = alert["risk"]
+        # У порогов счётчик относится ко всему окну клиента, а не к последнему адресу.
+        if not risk or risk.startswith("xray-bypass:") or risk in {"burst", "unique-hosts", "unique-ports"}:
+            continue
+        key = (alert["connection"], alert["host"], alert["port"], alert["outbound"])
+        if key not in groups:
+            # SQL возвращает последнюю запись первой. ID alert-log не ссылается на activity_events.
+            groups[key] = dict(alert, id=None), Counter()
+        _, counts = groups[key]
+        counts[risk] += alert["event_count"]
+    yield from groups.values()
 
 
 def mark_alerts_admin_notified_for_write(
@@ -469,6 +521,25 @@ def record_pipeline_event_for_write(
         return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
 
 
+def event_is_blocked(event: dict) -> bool:
+    outbound = str(event.get("outbound") or "").lower()
+    risks = {str(risk).lower() for risk in event.get("risks", [])}
+    return outbound == "blocked" or "blocked" in risks
+
+
+def record_blocked_event_hit(connection, event: dict) -> dict | None:
+    if not event_is_blocked(event):
+        return None
+    client_name = str(event.get("client") or event.get("client_name") or "").strip()
+    host = str(event.get("host") or "").strip()
+    event_time = str(event.get("time") or event.get("event_time") or clock.utc_stamp())
+    if not client_name or not host:
+        return None
+    return sqlite_blocklist.record_blocked_event_hit(
+        connection, client_name, event_time, matches=lambda item: block_matches_host(item, host),
+    )
+
+
 def record_pipeline_event(
     connection,
     event: dict,
@@ -495,12 +566,11 @@ def record_pipeline_event(
                 connection,
                 event,
                 raw_ref_event_id=detail_event_id,
+                display_tz=display_tz,
             )
         )
         if risk_limits is None:
-            from xray_vps_manager.activity import settings as activity_settings
-
-            risk_limits = activity_settings.risk_limits()
+            risk_limits = settings.risk_limits()
         alert_ids.extend(
             sqlite_activity.add_window_alerts_for_event(
                 connection,
@@ -510,9 +580,7 @@ def record_pipeline_event(
                 state=window_state,
             )
         )
-    from xray_vps_manager.activity import blocklist as activity_blocklist
-
-    activity_blocklist.record_blocked_event_hit(connection, event)
+    record_blocked_event_hit(connection, event)
     return {
         "storedDetail": detail_event_id is not None,
         "storedAlerts": len(alert_ids),
@@ -545,9 +613,7 @@ def write_event_to_sqlite_for_write(
                     raise RuntimeError(f"Activity event client is missing from SQLite clients: {client_name}")
                 return False
             sqlite_activity.add_event(connection, event)
-            from xray_vps_manager.activity import blocklist as activity_blocklist
-
-            activity_blocklist.record_blocked_event_hit(connection, event)
+            record_blocked_event_hit(connection, event)
             return True
     except Exception:
         if strict:
@@ -568,29 +634,6 @@ def save_source_metadata(connection, db: dict) -> None:
     # Накопленную сводку удаляем здесь же: после первого сохранения это пустая операция.
     sqlite_activity.delete_summary(connection)
     sqlite_activity.set_source_metadata(connection, metadata)
-
-
-def write_activity_db_to_sqlite_for_write(
-    db: dict,
-    *,
-    db_path: str | Path | None = None,
-    strict: bool = False,
-) -> bool:
-    try:
-        with database.write_session(database.database_path(db_path)) as connection:
-            save_source_metadata(connection, db)
-            alert_windows = db.get("alertWindows")
-            sqlite_activity.upsert_access_log_state(connection, db.get("accessLog"))
-            if isinstance(alert_windows, dict):
-                # В одной транзакции с offset: окна сохранены ровно тогда, когда offset продвинут.
-                sqlite_activity.set_metadata_json(
-                    connection, sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY, alert_windows
-                )
-            return True
-    except Exception:
-        if strict:
-            raise
-        return False
 
 
 def _maintenance_transaction(connection, db_path):

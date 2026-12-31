@@ -4,12 +4,6 @@ from __future__ import annotations
 
 from xray_vps_manager.activity import exceptions as activity_exceptions
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity import reports as activity_reports
-from xray_vps_manager.core import clock
-
-
-def iter_events(name, start, end):
-    yield from activity_repository.iter_events_for_read(name, start, end, clock.parse_time)
 
 
 # Прежние точки входа команд. Транзакциями владеет фасад исключений.
@@ -24,50 +18,42 @@ def list_exception_rows() -> list[dict]:
 
 
 def exception_candidate_rows(days_value: str = "7") -> list[dict]:
-    days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
-    clients = activity_client_names_for_reports(start, end)
     exceptions = activity_exceptions.exception_items_for_read()
     candidates = {}
-    for name in sorted(clients):
-        for event in iter_events(name, start, end):
-            if activity_exceptions.event_exception(event, exceptions):
-                continue
-            risks = activity_reports.risk_names_for_event(event)
-            if not risks:
-                continue
-            host = event.get("host") or ""
-            if not host:
-                continue
-            try:
-                value, kind = activity_exceptions.classify_exception_value(host, fatal=False)
-            except ValueError:
-                continue
-            row = candidates.setdefault(
-                value,
-                {
-                    "value": value,
-                    "kind": kind,
-                    "events": 0,
-                    "clients": {},
-                    "risks": {},
-                    "ports": {},
-                    "lastSeen": "",
-                    "sampleTarget": event.get("target") or host,
-                },
-            )
-            row["events"] += 1
-            row["clients"][name] = row["clients"].get(name, 0) + 1
-            for risk in risks:
-                row["risks"][risk] = row["risks"].get(risk, 0) + 1
-            if event.get("port"):
-                port = str(event.get("port"))
-                row["ports"][port] = row["ports"].get(port, 0) + 1
-            if event.get("time", "") > row["lastSeen"]:
-                row["lastSeen"] = event.get("time", "")
-                row["sampleTarget"] = event.get("target") or host
+    for event, risks in activity_repository.candidate_events_for_read(days_value):
+        if activity_exceptions.event_exception(event, exceptions):
+            continue
+        name = event["client"]
+        host = event.get("host") or ""
+        if not host:
+            continue
+        try:
+            value, kind = activity_exceptions.classify_exception_value(host, fatal=False)
+        except ValueError:
+            continue
+        row = candidates.setdefault(
+            value,
+            {
+                "value": value,
+                "kind": kind,
+                "events": 0,
+                "clients": {},
+                "risks": {},
+                "ports": {},
+                "lastSeen": "",
+                "sampleTarget": event.get("target") or host,
+            },
+        )
+        # Например, SMTP и GeoIP описывают одни и те же обращения.
+        count = max(risks.values())
+        row["events"] += count
+        row["clients"][name] = row["clients"].get(name, 0) + count
+        for risk, hits in risks.items():
+            row["risks"][risk] = row["risks"].get(risk, 0) + hits
+        if event.get("port"):
+            port = str(event.get("port"))
+            row["ports"][port] = row["ports"].get(port, 0) + count
+        if event.get("time", "") > row["lastSeen"]:
+            row["lastSeen"] = event.get("time", "")
+            row["sampleTarget"] = event.get("target") or host
     return sorted(candidates.values(), key=lambda row: (row["events"], row["value"]), reverse=True)
-
-
-def activity_client_names_for_reports(start=None, end=None):
-    return {name: {} for name in activity_repository.event_client_names_for_read(start, end)}

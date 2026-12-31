@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import gzip
 import json
 import os
 import re
@@ -10,19 +12,22 @@ import tarfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from stat import S_ISREG
+from typing import Callable, Iterator
 
 from xray_vps_manager.activity import client_reports, reports, repository, settings
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import ValidationError
+from xray_vps_manager.core.local_transfer import default_ssh_target, format_ssh_target
 from xray_vps_manager.core.locks import activity_lock
 from xray_vps_manager.core.paths import paths
 
 
 @activity_lock(purpose="export")
 def export_client(name, start, end, *, progress=None) -> Path:
-    events = list(client_reports.iter_events(name, start, end))
-    archive = create_client_export(name, start, end, events, reports.aggregate_events(events))
+    display_tz, label = clock.activity_display_timezone(period=(start, end))
+    events = list(client_reports.iter_events(name, start, end, display_tz))
+    archive = create_client_export(name, start, end, events, reports.aggregate_events(events), timezone_label=label)
     if progress:
         progress(f"Export created: {archive}")
         progress(f"Events: {len(events)}")
@@ -30,7 +35,7 @@ def export_client(name, start, end, *, progress=None) -> Path:
     return archive
 
 
-def create_client_export(name: str, start, end, events: list[dict], aggregate: dict) -> Path:
+def create_client_export(name: str, start, end, events: list[dict], aggregate: dict, *, timezone_label: str) -> Path:
     export_dir = paths().export_dir
     repository.ensure_dirs()
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -44,12 +49,15 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
         events_path = temp_dir / "events.jsonl"
         summary_path = temp_dir / "summary.json"
         readme_path = temp_dir / "README.txt"
-        events_path.write_text("\n".join(json.dumps(event, ensure_ascii=False) for event in events) + ("\n" if events else ""))
+        events_path.write_text(
+            "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + ("\n" if events else ""),
+            encoding="utf-8",
+        )
         summary_path.write_text(
             json.dumps(
                 {
                     "client": name,
-                    "period": {"start": start.isoformat(), "end": end.isoformat(), "timezone": "UTC"},
+                    "period": {"start": start.isoformat(), "end": end.isoformat(), "timezone": timezone_label},
                     "generatedAt": clock.utc_stamp(),
                     "eventCount": aggregate["events"],
                     "uniqueHosts": len(aggregate["hosts"]),
@@ -60,12 +68,14 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
                 indent=2,
                 ensure_ascii=False,
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
         readme_path.write_text(
             "Xray VPS Manager activity export.\n"
             "This archive contains connection metadata only, not decrypted HTTPS contents.\n"
-            "Treat it as sensitive personal data.\n"
+            "Treat it as sensitive personal data.\n",
+            encoding="utf-8",
         )
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(events_path, arcname="events.jsonl")
@@ -76,31 +86,38 @@ def create_client_export(name: str, start, end, events: list[dict], aggregate: d
     return archive
 
 
+def _resolve_path(path: Path) -> Path:
+    # В Python 3.12 Path.resolve при цикле ссылок выдаёт RuntimeError вместо OSError.
+    return Path(os.path.realpath(path, strict=True))
+
+
 def resolve_export_archive(value: str) -> Path:
     export_dir = paths().export_dir
     path = Path(value).expanduser()
     if not path.exists():
         path = export_dir / value
-    if not path.exists():
-        raise FileNotFoundError(value)
-    export_root = export_dir.resolve()
-    archive = path.resolve()
+    return _archive_file(path, _resolve_path(export_dir))
+
+
+def _archive_file(path: Path, export_root: Path) -> Path:
+    # Ядро отвергает ссылку на «файл/», но realpath может убрать завершающий слеш.
+    if not S_ISREG(path.stat().st_mode):
+        raise ValidationError(f"Activity export is not a regular file: {path}")
+    archive = _resolve_path(path)
     if archive.parent != export_root:
-        raise PermissionError(str(path))
+        raise ValidationError(f"Refusing to use an archive outside {paths().export_dir}: {path}")
     if not archive.name.endswith(".tar.gz"):
-        raise ValueError("not-tar-gz")
+        raise ValidationError("Refusing to use a file that does not look like a .tar.gz activity export.")
+    if not archive.is_file():
+        raise ValidationError(f"Activity export is not a regular file: {path}")
     return archive
 
 
 def _checked_archive(value):
     try:
         return resolve_export_archive(value)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         raise ValidationError(f"Activity export archive not found: {value}") from None
-    except PermissionError as exc:
-        raise ValidationError(f"Refusing to use an archive outside {paths().export_dir}: {exc}") from exc
-    except ValueError:
-        raise ValidationError("Refusing to use a file that does not look like a .tar.gz activity export.") from None
 
 
 @activity_lock(purpose="download-command")
@@ -109,6 +126,8 @@ def download_source(value, ssh_target):
     if not ssh_target:
         server_addr = (settings.server_env_values().get("SERVER_ADDR") or os.environ.get("SERVER_ADDR", "")).strip()
         ssh_target = default_ssh_target(server_addr)
+    else:
+        ssh_target = format_ssh_target(ssh_target)
     return archive, ssh_target
 
 
@@ -117,16 +136,39 @@ def list_exports():
     return export_archive_rows(reports.format_size)
 
 
-def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
+def _archive_entries(*, warnings: list[str] | None = None) -> Iterator[tuple[Path, Path]]:
+    """В списке остаётся имя ссылки, удаляется только проверенный файл внутри каталога."""
     export_dir = paths().export_dir
-    rows = []
-    if not export_dir.exists():
-        return rows
-    for path in sorted(export_dir.glob("*.tar.gz"), key=lambda item: item.stat().st_mtime if item.exists() else 0, reverse=True):
-        try:
-            stat = path.stat()
-        except OSError:
+    try:
+        root = _resolve_path(export_dir)
+    except FileNotFoundError:
+        return
+    for path in export_dir.iterdir():
+        if not path.name.endswith(".tar.gz"):
             continue
+        try:
+            archive = _archive_file(path, root)
+        except (ValidationError, FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue  # Циклическая ссылка внутри каталога не указывает на файл.
+            if warnings is None:
+                raise
+            warnings.append(f"WARN: failed to check {path}: {exc}")
+            continue
+        yield path, archive
+
+
+def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
+    entries = []
+    for entry, path in _archive_entries():
+        try:
+            entries.append((entry, path, path.stat()))
+        except FileNotFoundError:
+            continue
+    rows = []
+    for entry, path, stat in sorted(entries, key=lambda item: item[2].st_mtime, reverse=True):
         client = "-"
         period = "-"
         events = "-"
@@ -142,11 +184,17 @@ def export_archive_rows(format_size: Callable[[int], str]) -> list[dict]:
                     end = period_data.get("end") or "-"
                     period = f"{start}..{end}"
                     events = str(summary.get("eventCount", "-"))
+        except (OSError, tarfile.ReadError) as exc:
+            # tarfile может обернуть ошибку чтения в ReadError. Повреждённый
+            # формат по-прежнему даёт строку без сводки, сбой ОС виден CLI.
+            cause = exc.__cause__ if isinstance(exc, tarfile.ReadError) else exc
+            if isinstance(cause, OSError) and not isinstance(cause, gzip.BadGzipFile):
+                raise cause
         except Exception:
             pass
         rows.append({
-            "path": str(path),
-            "file": path.name,
+            "path": str(entry),
+            "file": entry.name,
             "created": datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "size": format_size(stat.st_size),
             "client": client,
@@ -164,33 +212,23 @@ def delete_export(value: str) -> tuple[Path, int]:
     return archive, size
 
 
-def export_archives() -> list[Path]:
-    export_dir = paths().export_dir
-    if not export_dir.exists():
-        return []
-    archives = []
-    for path in sorted(export_dir.glob("*.tar.gz")):
-        try:
-            archive = path.resolve()
-            if archive.parent == export_dir.resolve() and archive.is_file():
-                archives.append(archive)
-        except OSError:
-            continue
-    return archives
+def export_archives(*, warnings: list[str] | None = None) -> list[Path]:
+    return sorted({archive for _, archive in _archive_entries(warnings=warnings)})
 
 
 @activity_lock(purpose="export-delete-all", allow_missing_holder_on_enospc=True)
 def remove_exports():
-    if not paths().export_dir.exists() or not export_archives():
-        return None
-    return delete_all_exports()
+    removed, total_size, warnings = delete_all_exports()
+    if removed or warnings:
+        return removed, total_size, warnings
+    return None
 
 
 def delete_all_exports() -> tuple[int, int, list[str]]:
     total_size = 0
     removed = 0
     warnings = []
-    for archive in export_archives():
+    for archive in export_archives(warnings=warnings):
         try:
             size = archive.stat().st_size
             archive.unlink()
@@ -202,24 +240,17 @@ def delete_all_exports() -> tuple[int, int, list[str]]:
     return removed, total_size, warnings
 
 
-def default_ssh_target(server_addr: str) -> str:
-    server_addr = (server_addr or "").strip()
-    if server_addr:
-        return server_addr if "@" in server_addr else f"root@{server_addr}"
-    return "root@SERVER_HOST"
-
-
 def quote_local_path(value: str) -> str:
     if value == "~":
         return "~"
-    if value.startswith("~/"):
-        rest = value[2:]
-        return "~/" + (shlex.quote(rest) if rest else "")
+    home, separator, rest = value.partition("/")
+    if separator and re.fullmatch(r"~(?:[A-Za-z0-9_][A-Za-z0-9_.-]*)?", home):
+        return home + separator + (shlex.quote(rest) if rest else "")
     return shlex.quote(value)
 
 
-def download_command(value: str, ssh_target: str, local_path: str) -> str:
-    archive = resolve_export_archive(value)
+def download_command(value: str, ssh_target: str | None, local_path: str) -> str:
+    archive, ssh_target = download_source(value, ssh_target)
     target = local_path.rstrip("/") + "/"
     return f"scp {shlex.quote(ssh_target + ':' + str(archive))} {quote_local_path(target)}"
 

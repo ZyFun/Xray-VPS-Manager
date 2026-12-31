@@ -2,83 +2,33 @@
 
 from __future__ import annotations
 
-import fnmatch
-import ipaddress
 import re
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import urlparse
 
-from xray_vps_manager.activity import reports as activity_reports
+from xray_vps_manager.activity import bypass, settings
 from xray_vps_manager.activity import repository as activity_repository
-from xray_vps_manager.activity.exceptions import EXCEPTION_VALUE_RE
+from xray_vps_manager.activity.destinations import block_matches_host, classify_value, ip_key, normalize_value
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import NotFoundError
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.db.repositories import activity_blocklist as sqlite_blocklist
 from xray_vps_manager.db.repositories import clients as sqlite_clients
-from xray_vps_manager.xray.accesslog import parse_target
+
+# Прежнее имя для вызывающих, которые записывают событие в своей транзакции.
+record_blocked_event_hit = activity_repository.record_blocked_event_hit
 
 FOREVER_DURATION_VALUES = {"", "0", "forever", "unlimited", "never", "none", "бессрочно"}
 
 
 def normalize_block_value(value: str, fatal: bool = True) -> str:
-    def fail(message: str) -> None:
-        raise ValueError(message)
-
-    raw = str(value or "").strip()
-    if not raw:
-        fail("Blocklist value must not be empty.")
-
-    if raw.startswith(("tcp:", "udp:")):
-        _network, host, _port = parse_target(raw)
-        raw = host or raw
-
-    if "://" in raw:
-        parsed = urlparse(raw)
-        raw = parsed.hostname or raw
-
-    for prefix in ("domain:", "full:"):
-        if raw.lower().startswith(prefix):
-            raw = raw.split(":", 1)[1]
-            break
-
-    raw = raw.strip().strip("[]").strip().lower()
-    if not raw:
-        fail("Blocklist value must contain a domain, IP, CIDR, or wildcard mask.")
-
-    if "/" not in raw and raw.count(":") == 1:
-        host, port = raw.rsplit(":", 1)
-        if port.isdigit():
-            raw = host.strip("[]")
-
-    if not EXCEPTION_VALUE_RE.fullmatch(raw):
-        fail("Blocklist value may contain only letters, digits, dot, dash, underscore, *, ?, /, and :.")
-    return raw
+    return normalize_value(value, blocklist=True)
 
 
 def classify_block_value(value: str, fatal: bool = True) -> tuple[str, str]:
-    normalized = normalize_block_value(value, fatal=fatal)
-    if "/" in normalized:
-        try:
-            ipaddress.ip_network(normalized, strict=False)
-            return normalized, "cidr"
-        except ValueError:
-            if fatal:
-                raise ValueError("CIDR block must be a valid IP network, for example 203.0.113.0/24.")
-            raise
-    try:
-        ipaddress.ip_address(normalized)
-        return normalized, "ip"
-    except ValueError:
-        pass
-    if ":" in normalized:
-        raise ValueError("Blocklist value is not a valid IP address or domain.")
-    if "*" in normalized or "?" in normalized:
-        return normalized, "mask"
-    return normalized, "domain"
+    return classify_value(value, blocklist=True, fatal=fatal)
 
 
 def normalize_source(value: str) -> str:
@@ -185,73 +135,29 @@ def list_block_rows(*, db_path: str | Path | None = None) -> list[dict]:
     ]
 
 
-def host_for_match(host: str) -> str:
-    value = str(host or "").strip().strip("[]").lower()
-    if not value:
-        return ""
-    if "/" not in value and value.count(":") == 1:
-        candidate, port = value.rsplit(":", 1)
-        if port.isdigit():
-            value = candidate.strip("[]")
-    return value
+def candidate_region(region: str = "") -> str:
+    if code := region.strip().upper() or settings.xray_geoip_warning_code():
+        return code
+    regions = {route["regionCode"] for route in bypass.load_enabled_routes().values() if route.get("regionCode")}
+    # Без однозначной настройки сохраняем прежний выбор для исторических данных.
+    return regions.pop() if len(regions) == 1 else "RU"
 
 
-def block_matches_host(item: dict, host: str) -> bool:
-    value = item.get("value", "")
-    kind = item.get("kind", "")
-    host_value = host_for_match(host)
-    if not value or not host_value:
-        return False
-    if kind == "cidr":
-        try:
-            return ipaddress.ip_address(host_value) in ipaddress.ip_network(value, strict=False)
-        except ValueError:
-            return False
-    if kind == "ip":
-        return host_value == value
-    if kind == "mask":
-        return fnmatch.fnmatchcase(host_value, value)
-    if kind == "domain":
-        return host_value == value or host_value.endswith("." + value)
-    return False
-
-
-def event_is_blocked(event: dict) -> bool:
-    outbound = str(event.get("outbound") or "").lower()
-    risks = {str(risk).lower() for risk in event.get("risks", [])}
-    return outbound == "blocked" or "blocked" in risks
-
-
-def record_blocked_event_hit(connection, event: dict) -> dict | None:
-    if not event_is_blocked(event):
-        return None
-    client_name = str(event.get("client") or event.get("client_name") or "").strip()
-    host = str(event.get("host") or "").strip()
-    event_time = str(event.get("time") or event.get("event_time") or clock.utc_stamp())
-    if not client_name or not host:
-        return None
-    for item in sqlite_blocklist.active_blocks(connection, event_time):
-        if block_matches_host(item, host):
-            sqlite_blocklist.record_hit(connection, int(item["id"]), client_name, event_time)
-            return item
-    return None
-
-
-def event_has_geoip_region(event: dict, region: str) -> bool:
-    expected = region.upper()
-    for risk in activity_reports.geoip_risks_for_event(event):
-        if risk.split(":", 1)[1].upper() == expected:
-            return True
-    return False
-
-
-def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "RU") -> list[dict]:
-    days = int(days_value or "7", 10)
-    start, end = clock.date_range_from_days(days)
-    active_values = {item["value"] for item in active_block_items()}
+def block_candidate_rows(client_name: str, days_value: str = "7", region: str = "") -> list[dict]:
+    region = candidate_region(region)
+    active = active_block_items()
+    blocked = {ip_key(item["value"]) if item.get("kind") == "ip" else item["value"] for item in active}
+    covering = {
+        "domain": [item for item in active if item.get("kind") in ("domain", "mask")],
+        "ip": [item for item in active if item.get("kind") == "cidr"],
+    }
     candidates: dict[str, dict] = {}
-    for event in activity_repository.iter_events_for_read(client_name, start, end, clock.parse_time):
-        if not event_has_geoip_region(event, region):
+    for event, risks in activity_repository.candidate_events_for_read(days_value, client_name=client_name, region=region):
+        count = max(
+            (n for risk, n in risks.items() if risk.startswith("xray-geoip:") and risk.split(":", 1)[1].upper() == region),
+            default=0,
+        )
+        if not count:
             continue
         host = event.get("host") or ""
         if not host:
@@ -260,7 +166,12 @@ def block_candidate_rows(client_name: str, days_value: str = "7", region: str = 
             value, kind = classify_block_value(host, fatal=False)
         except ValueError:
             continue
-        if value in active_values:
+        if kind == "ip":
+            value = ip_key(value)
+        if value in blocked:
+            continue
+        if value not in candidates and any(block_matches_host(item, value) for item in covering.get(kind, ())):
+            blocked.add(value)
             continue
         row = candidates.setdefault(
             value,
@@ -271,17 +182,17 @@ def block_candidate_rows(client_name: str, days_value: str = "7", region: str = 
                 "ports": {},
                 "lastSeen": "",
                 "sampleTarget": event.get("target") or host,
-                "sourceEventId": int(event.get("id") or 0),
+                "sourceEventId": event["id"],
             },
         )
-        row["events"] += 1
+        row["events"] += count
         if event.get("port"):
             port = str(event.get("port"))
-            row["ports"][port] = row["ports"].get(port, 0) + 1
+            row["ports"][port] = row["ports"].get(port, 0) + count
         if event.get("time", "") > row["lastSeen"]:
             row["lastSeen"] = event.get("time", "")
             row["sampleTarget"] = event.get("target") or host
-            row["sourceEventId"] = int(event.get("id") or 0)
+            row["sourceEventId"] = event["id"]
     return sorted(candidates.values(), key=lambda row: (row["events"], row["value"]), reverse=True)
 
 

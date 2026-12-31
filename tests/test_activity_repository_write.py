@@ -43,6 +43,37 @@ def exception_db() -> dict:
     }
 
 
+class AlertWindowTests(unittest.TestCase):
+    def test_flush_compares_all_touched_clients_with_the_last_saved_values(self):
+        windows = sqlite_activity.AlertWindows({"clients": {"alice": {"extra": 1}}})
+        windows.edit("alice")
+        windows.edit("bob")
+        self.assertTrue(windows.flush())
+        clients = windows.state["clients"]
+        self.assertEqual(clients["alice"], {**clients["bob"], "extra": 1})
+        for field, value in (
+            ("last_alerts", {"burst": "2026-06-12T08:00:00+00:00"}),
+            ("times", [datetime(2026, 6, 12, 8, tzinfo=timezone.utc)]),
+            ("day", "2026-06-12"),
+            ("hosts", {"host"}),
+            ("ports", {"port"}),
+        ):
+            with self.subTest(field=field):
+                windows.edit("alice")
+                setattr(windows.edit("bob"), field, value)
+                self.assertTrue(windows.flush())
+                windows.edit("bob")
+                self.assertFalse(windows.flush())
+
+        windows.edit("bob").last_alerts.clear()
+        self.assertIn("burst", clients["bob"]["lastAlerts"])
+        moment = "2026-06-12T09:00:00+00:00"
+        windows.edit("alice").last_alerts["burst"] = moment
+        self.assertTrue(windows.flush())
+        self.assertEqual(clients["bob"]["lastAlerts"], {})
+        self.assertEqual(clients["alice"]["lastAlerts"], {"burst": moment})
+
+
 class ActivityRepositoryWriteTests(unittest.TestCase):
     def make_sqlite_db(self, path: Path) -> None:
         connection = database.initialize(path)
@@ -264,41 +295,33 @@ class ActivityRepositoryWriteTests(unittest.TestCase):
             finally:
                 connection.close()
 
-    def test_save_activity_db_writes_alert_windows_only_when_loaded(self) -> None:
-        """VIREI-246: `alertWindows` сохраняется вместе с summary и offset; снимок без ключа строку не трогает."""
+    def test_batch_writes_only_changed_alert_windows_together_with_offset(self) -> None:
+        """VIREI-246. Повторное сохранение позиции без изменений окна не затирает его."""
         key = sqlite_activity.ACTIVITY_ALERT_WINDOW_STATE_KEY
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / "manager.db"
             self.make_sqlite_db(db_path)
-            connection = database.open_database(db_path)
-            try:
-                sqlite_activity.set_metadata_json(
-                    connection, key, {"clients": {"alice": {"eventTimes": ["2026-06-12T07:30:00Z"]}}}
-                )
-            finally:
-                connection.close()
-
-            plain = activity_repository.load_activity_db(30, True, db_path=db_path)
-            db = activity_repository.load_activity_db(30, True, db_path=db_path, with_alert_windows=True)
-
-            self.assertNotIn("alertWindows", plain)
-            self.assertEqual(db["alertWindows"], {"clients": {"alice": {"eventTimes": ["2026-06-12T07:30:00Z"]}}})
-
-            db["alertWindows"]["clients"]["alice"]["eventTimes"].append("2026-06-12T08:00:00Z")
-            db["accessLog"]["offset"] = 2000
-            activity_repository.save_activity_db(db, db_path=db_path)
-            plain["accessLog"]["offset"] = 3000
-            activity_repository.save_activity_db(plain, db_path=db_path)
-
-            connection = database.open_database(db_path)
-            try:
+            initial = {"clients": {"alice": {"eventTimes": ["2026-06-12T07:30:00Z"]}}}
+            with database.write_session(db_path) as connection:
+                sqlite_activity.set_metadata_json(connection, key, initial)
+                windows = activity_repository.load_alert_windows(connection)
+                self.assertEqual(windows.state, initial)
+                windows.edit("alice").times.append(datetime(2026, 6, 12, 8, tzinfo=timezone.utc))
+                activity_repository.save_batch_progress(connection, windows, {"offset": 2000})
+            with database.write_session(db_path) as connection:
+                self.assertEqual(sqlite_activity.get_access_log_state(connection)["offset"], 2000)
+                connection.execute("""
+                    CREATE TRIGGER reject_second_window_write BEFORE INSERT ON manager_metadata
+                    WHEN NEW.key='activity.alertWindows'
+                    BEGIN SELECT RAISE(ABORT, 'unchanged window'); END
+                """)
+                activity_repository.save_batch_progress(connection, windows, {"offset": 3000})
+            with database.session(db_path) as connection:
                 self.assertEqual(
                     sqlite_activity.get_metadata_json(connection, key)["clients"]["alice"]["eventTimes"],
                     ["2026-06-12T07:30:00Z", "2026-06-12T08:00:00Z"],
                 )
                 self.assertEqual(sqlite_activity.get_access_log_state(connection)["offset"], 3000)
-            finally:
-                connection.close()
 
     def test_save_and_load_exceptions_use_sqlite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -317,21 +340,20 @@ class ActivityRepositoryWriteTests(unittest.TestCase):
                 [{"value": "*.example.com", "kind": "mask", "source": "manual", "createdAt": "2026-06-12T08:01:00Z"}],
             )
 
-    def test_load_activity_db_reads_offset_from_sqlite_and_ignores_summary(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            db_path = Path(tmp_dir) / "manager.db"
-            self.make_sqlite_db(db_path)
+    def test_status_reads_last_sync_and_live_settings_without_a_snapshot(self) -> None:
+        with Sandbox(db=None) as box:
+            self.make_sqlite_db(box.paths.manager_db)
+            box.paths.server_env.write_text("ACTIVITY_LOGGING_ENABLED=true\nACTIVITY_RETENTION_DAYS=30\n")
+            with database.session() as connection:
+                self.assertEqual(sqlite_activity.get_access_log_state(connection)["offset"], 1000)
+            result = box.run_cli("activity", "status")
+            self.assertEqual(result.exit_code, 0, result.stderr)
+            output = " ".join(result.stdout.split())
+            self.assertIn("Detailed retention | 30 days", output)
+            self.assertIn("Detailed mode | all", output)
+            self.assertIn("Last sync | 2026-06-12T07:40:00Z", output)
 
-            db = activity_repository.load_activity_db(30, True, db_path=db_path)
-
-            # Изменённое ожидание VIREI-248: сводка по клиентам больше не читается.
-            self.assertEqual(db["clients"], {})
-            self.assertEqual(db["accessLog"]["offset"], 1000)
-            self.assertEqual(db["retentionDays"], 30)
-            self.assertEqual(db["enabled"], True)
-            self.assertEqual(db["lastSync"], "2026-06-12T07:40:00Z")
-
-    def test_save_activity_db_writes_offset_and_removes_summary(self) -> None:
+    def test_saving_source_metadata_removes_summary_and_preserves_offset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / "manager.db"
             self.make_sqlite_db(db_path)
@@ -350,7 +372,9 @@ class ActivityRepositoryWriteTests(unittest.TestCase):
                 "clients": {"alice": {"totalEvents": 2}},
             }
 
-            activity_repository.save_activity_db(db, db_path=db_path)
+            with database.write_session(db_path) as connection:
+                sqlite_activity.upsert_access_log_state(connection, db["accessLog"])
+                activity_repository.save_source_metadata(connection, db)
 
             connection = database.open_database(db_path)
             try:

@@ -32,7 +32,7 @@ class ActivityStatusTests(unittest.TestCase):
 
             with (
                 mock.patch.object(activity_status, "MANAGER_DB_PATH", db_path),
-                mock.patch.object(activity_status.repository, "load_activity_db", return_value={"lastSync": "now"}),
+                mock.patch.object(activity_status.repository, "last_sync_for_read", return_value="now"),
                 mock.patch.object(activity_status.repository, "load_json", return_value={"log": {"access": "/var/log/xray/access.log"}}),
                 mock.patch.object(activity_status.activity_exceptions, "exception_items_for_read", return_value=[]),
                 mock.patch.object(activity_status.activity_blocklist, "block_items", return_value=[]),

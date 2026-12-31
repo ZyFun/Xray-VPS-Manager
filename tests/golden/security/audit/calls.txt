@@ -1,0 +1,5 @@
+/usr/local/bin/xray version
+/usr/local/bin/xray version
+/usr/sbin/sshd -T
+/usr/local/bin/xray version
+/usr/local/bin/xray version

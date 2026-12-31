@@ -8,6 +8,11 @@ from xray_vps_manager.db.repositories import activity
 
 
 class ActivityClientReportsTests(unittest.TestCase):
+    def test_credential_connections_are_scoped_to_one_client(self):
+        with Sandbox():
+            self.assertEqual(client_reports.known_credential_connections("alice"), ["vless-reality"])
+            self.assertEqual(client_reports.known_credential_connections("missing"), [])
+
     def test_client_report_groups_period_events_by_connection(self) -> None:
         events = [
             {

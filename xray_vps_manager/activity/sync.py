@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from itertools import batched
 from typing import Callable
 
@@ -14,7 +13,7 @@ from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity.constants import DETAIL_MODE_OFF
 from xray_vps_manager.clients import repository as client_repository
-from xray_vps_manager.core import clock
+from xray_vps_manager.core import clock, copytruncate
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -52,38 +51,47 @@ def config_only_clients(config: dict, clients: dict) -> dict:
     }
 
 
-def initialize_access_offset(db: dict) -> None:
+def initialize_access_offset(connection) -> bool:
+    """Начать с конца только для первого файла или при замене физического inode."""
     access_log = paths().access_log
-    state = db.setdefault("accessLog", {})
-    if access_log.exists():
+    state = sqlite_activity.get_access_log_state(connection)
+    saved = state.get("inode")
+    # При первом включении без файла уже сохранён путь. Пустая запись
+    # после disable не имеет пути и по-прежнему требует инициализации.
+    waiting = saved is None and state.get("path") == str(access_log) and state["offset"] == 0
+    try:
         stat = access_log.stat()
-        state.update({
-            "path": str(access_log),
-            "inode": stat.st_ino,
-            "offset": stat.st_size,
-            "updated": clock.utc_stamp(),
-        })
+    except FileNotFoundError:
+        if saved is not None or waiting:
+            return False
+        position = _progress(None, 0)
     else:
-        state.update({
-            "path": str(access_log),
-            "inode": None,
-            "offset": 0,
-            "updated": clock.utc_stamp(),
-        })
+        rotation = copytruncate.active_rotation(access_log, stat)
+        if waiting:
+            return False
+        generation = rotation.current if rotation else stat.st_ino
+        if saved == generation:
+            # До следующего sync усечённый файл может вырасти до прежнего размера.
+            if state["offset"] > stat.st_size:
+                sqlite_activity.upsert_access_log_state(connection, _progress(generation, 0))
+            return False
+        # Позиция из другого поколения несопоставима с размером текущего.
+        if rotation and saved is not None and rotation.same_file(access_log, saved):
+            return False
+        position = _progress(generation, stat.st_size)
+    sqlite_activity.upsert_access_log_state(connection, position)
+    return True
 
 
-def retention_cutoff(days: int):
-    cutoff_date = clock.today_utc_date() - timedelta(days=max(1, int(days)) - 1)
-    return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-
-
-def run_independent_maintenance(log: LogFunc, connection=None) -> dict[str, int]:
+def run_independent_maintenance(log: LogFunc, connection=None, *, display_tz=None) -> dict[str, int]:
+    display_tz = display_tz or clock.manager_timezone().tz
+    today = clock.today(display_tz)
     removed_alerts = repository.prune_alerts_for_write(
-        retention_cutoff(settings.alert_retention_days()), connection=connection
+        repository.retention_cutoff(settings.alert_retention_days(), display_tz, today), connection=connection
     )
     error_sync_result = raw_logs.sync_error_log(log, connection=connection)
     removed_errors = repository.prune_xray_errors_for_write(
-        retention_cutoff(settings.xray_error_event_retention_days()), connection=connection
+        repository.retention_cutoff(settings.xray_error_event_retention_days(), display_tz, today), connection=connection
     )
     return {
         "removed_alerts": removed_alerts,
@@ -137,14 +145,15 @@ class _Counts:
 
 def _skip_access_log(connection, log, reason, *, failed=False):
     log(reason)
-    maintenance = run_independent_maintenance(log, connection)
+    display_tz = clock.manager_timezone().tz
+    maintenance = run_independent_maintenance(log, connection, display_tz=display_tz)
     log_maintenance_result(log, maintenance)
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         previous = metadata.get("lastCounterPrune")
         repository.prune_activity(
-            metadata, settings.retention_days(), clock.today_utc_date(), clock.utc_now_seconds(),
-            counters_only=True, connection=connection,
+            metadata, settings.retention_days(), clock.today(display_tz), clock.utc_now_seconds(),
+            counters_only=True, connection=connection, display_tz=display_tz,
         )
         if metadata.get("lastCounterPrune") != previous:
             sqlite_activity.set_source_metadata(connection, metadata)
@@ -257,7 +266,7 @@ def _finish_sync(connection, detail_mode, display_tz):
     with database.write_transaction(connection):
         metadata = sqlite_activity.get_source_metadata(connection)
         removed = repository.prune_activity(
-            metadata, retention_days, clock.today_utc_date(), clock.utc_now_seconds(),
+            metadata, retention_days, clock.today(display_tz), clock.utc_now_seconds(),
             connection=connection, display_tz=display_tz,
         )
         metadata.update(enabled=detail_mode != DETAIL_MODE_OFF, retentionDays=retention_days,
@@ -304,7 +313,7 @@ def _sync(connection, log):
 
     with database.report_errors(message="Activity maintenance failed after access log sync"):
         removed = _finish_sync(connection, capture_status["mode"], display_tz)
-        maintenance = run_independent_maintenance(log, connection)
+        maintenance = run_independent_maintenance(log, connection, display_tz=display_tz)
     log(
         "Activity sync saved: "
         f"{counts.processed} parsed, {counts.detailed} detailed, {counts.processed} counter updates, "

@@ -3,24 +3,19 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timedelta, timezone
 import threading
 
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
-from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODES
 from xray_vps_manager.core import clock, process, settings as core_settings
 from xray_vps_manager.core.compensation import compensate
-from xray_vps_manager.core.errors import ConflictError, ValidationError
+from xray_vps_manager.core.errors import ConflictError, StateError, ValidationError
 from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
-
-
-def load_activity_db() -> dict:
-    return repository.load_activity_db(settings.retention_days(), settings.activity_enabled())
 
 
 def access_log_setting() -> str:
@@ -33,23 +28,17 @@ def access_log_available_for_parsing() -> bool:
     return bool(setting and setting != "none")
 
 
-def set_enabled(value: bool) -> None:
-    env = settings.with_activity_defaults(settings.server_env_values())
-    env["ACTIVITY_LOGGING_ENABLED"] = "true" if value else "false"
-    settings.write_server_env(env)
-
-
 @contextmanager
-def _retention_change(key: str, days: int):
-    """Блокировки уже взяты сценарием. Сбой замены файла откатывает DELETE."""
+def _settings_change(key: str, value: int | str, *, message: str = "Activity retention update failed"):
+    """Блокировки уже взяты сценарием. Сбой замены файла откатывает изменения БД."""
     def restore():
         if core_settings.env_bytes() != original:
             core_settings.replace_env_if_unchanged(original, expected=updated)
 
-    with database.report_errors(message="Activity retention update failed"), ExitStack() as commit:
+    with database.report_errors(message=message), ExitStack() as commit:
         original = core_settings.env_bytes()
         env = settings.with_activity_defaults(settings.server_env_values())
-        env[key] = str(days)
+        env[key] = str(value)
         updated = core_settings.env_text(env).encode()
         replacing = False
         try:
@@ -80,11 +69,13 @@ def change_retention(days: int, *, progress) -> tuple[int, int]:
 def set_retention_days(value: str) -> tuple[int, int]:
     """Сохраняет постоянный срок под блокировкой change_retention."""
     days = settings.parse_retention_days(value)
-    with _retention_change("ACTIVITY_RETENTION_DAYS", days) as (connection, env):
+    with _settings_change("ACTIVITY_RETENTION_DAYS", days) as (connection, env):
         metadata = sqlite_activity.get_source_metadata(connection)
         metadata.update(retentionDays=days, enabled=settings.activity_enabled(env))
+        display_tz = clock.manager_timezone(env).tz
         removed = repository.prune_activity(
-            metadata, days, clock.today_utc_date(), clock.utc_now_seconds(), force=True, connection=connection,
+            metadata, days, clock.today(display_tz), clock.utc_now_seconds(), force=True,
+            connection=connection, display_tz=display_tz,
         )
         repository.save_source_metadata(connection, metadata)
     return days, removed
@@ -98,7 +89,7 @@ def set_counter_retention_days(value: str) -> tuple[int, int]:
     with (
         manager_lock(purpose="counter-retention"),
         activity_lock(purpose="counter-retention"),
-        _retention_change("ACTIVITY_COUNTER_RETENTION_DAYS", days) as (connection, env),
+        _settings_change("ACTIVITY_COUNTER_RETENTION_DAYS", days) as (connection, env),
     ):
         removed = repository.prune_client_counters(
             connection, clock.utc_now_seconds(), days, clock.manager_timezone(env).tz,
@@ -112,16 +103,12 @@ def _set_env_value(key: str, value: str) -> None:
     settings.write_server_env(env)
 
 
-def _cutoff_for_retention(days: int):
-    cutoff_date = clock.today_utc_date() - timedelta(days=days - 1)
-    return datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc)
-
-
 @activity_lock(purpose="alert-retention")
 def set_alert_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
-    _set_env_value("ACTIVITY_ALERT_RETENTION_DAYS", str(days))
-    removed = repository.prune_alerts_for_write(_cutoff_for_retention(days), strict=True)
+    with _settings_change("ACTIVITY_ALERT_RETENTION_DAYS", days) as (connection, env):
+        cutoff = repository.retention_cutoff(days, clock.manager_timezone(env).tz)
+        removed = repository.prune_alerts_for_write(cutoff, strict=True, connection=connection)
     return days, removed
 
 
@@ -134,8 +121,9 @@ def set_alert_detection_enabled(value: bool) -> bool:
 @activity_lock(purpose="error-retention")
 def set_xray_error_event_retention_days(value: str) -> tuple[int, int]:
     days = settings.parse_retention_days(value)
-    _set_env_value("XRAY_ERROR_EVENT_RETENTION_DAYS", str(days))
-    removed = repository.prune_xray_errors_for_write(_cutoff_for_retention(days), strict=True)
+    with _settings_change("XRAY_ERROR_EVENT_RETENTION_DAYS", days) as (connection, env):
+        cutoff = repository.retention_cutoff(days, clock.manager_timezone(env).tz)
+        removed = repository.prune_xray_errors_for_write(cutoff, strict=True, connection=connection)
     return days, removed
 
 
@@ -195,34 +183,47 @@ def risk_limit_rows() -> list[list[object]]:
     ]
 
 
+def set_detail_mode_locked(mode: str) -> bool:
+    """Под manager.lock → activity.lock меняет режим и возвращает признак инициализации позиции."""
+    if mode not in DETAIL_MODES:
+        raise ValidationError("Detail mode must be one of: off, all, selected.")
+    enabled = mode != DETAIL_MODE_OFF
+    message = "Activity enable failed" if mode == DETAIL_MODE_ALL else "Activity detail mode update failed"
+    initialized = False
+    with _settings_change(
+        "ACTIVITY_LOGGING_ENABLED", "true" if enabled else "false", message=message,
+    ) as (connection, env):
+        sqlite_activity.set_detail_mode(connection, mode)
+        if mode == DETAIL_MODE_ALL:
+            try:
+                initialized = sync.initialize_access_offset(connection)
+            except OSError as exc:
+                raise StateError(f"Cannot read access log position: {exc}") from exc
+        metadata = sqlite_activity.get_source_metadata(connection)
+        metadata.update(enabled=enabled, retentionDays=settings.retention_days(env))
+        repository.save_source_metadata(connection, metadata)
+    return initialized
+
+
+@manager_lock(purpose="enable")
 @activity_lock(purpose="enable")
 def enable_activity() -> list[str]:
     repository.ensure_dirs()
-    set_enabled(True)
-    repository.set_detail_mode_for_write(DETAIL_MODE_ALL)
-    db = load_activity_db()
-    db["enabled"] = True
-    db["detailMode"] = DETAIL_MODE_ALL
-    db["retentionDays"] = settings.retention_days()
-    sync.initialize_access_offset(db)
-    repository.save_activity_db(db)
-    messages = [
-        "Activity log parsing enabled.",
-        "Collection starts from the current access.log position; older access log lines are not imported.",
-    ]
+    initialized = set_detail_mode_locked(DETAIL_MODE_ALL)
+    messages = ["Activity log parsing enabled."]
+    if initialized:
+        messages.append("Collection starts from the current access.log position; older access log lines are not imported.")
+    else:
+        messages.append("Collection continues from the saved access.log position.")
     if not access_log_available_for_parsing():
         messages.append("WARN: Xray access log is not configured. Parser is enabled, but no events will be collected until access log exists.")
     return messages
 
 
+@manager_lock(purpose="disable")
 @activity_lock(purpose="disable")
 def disable_activity() -> list[str]:
-    set_enabled(False)
-    repository.set_detail_mode_for_write(DETAIL_MODE_OFF)
-    db = load_activity_db()
-    db["enabled"] = False
-    db["detailMode"] = DETAIL_MODE_OFF
-    repository.save_activity_db(db)
+    set_detail_mode_locked(DETAIL_MODE_OFF)
     return [
         "Detailed activity logging disabled.",
         "Alert-log, lightweight counters, and Xray access log config were not changed. Existing activity logs were kept.",

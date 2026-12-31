@@ -117,7 +117,7 @@ class CounterRetentionTests(unittest.TestCase):
             return self.box.db_rows("activity_events"), activity.get_access_log_state(db)
 
     def test_missing_log_does_not_delay_pruning_or_advance_access_state(self):
-        """169-R02. При пропуске журнала и его возврате сроки обслуживаются независимо."""
+        """169-R02. Сроки независимы. По XR-REV-040 в Москве уже 7 октября, все три события старше дня."""
         self.env.write_text(self.env.read_text() + f"{KEY}=2\n")
         self.box.paths.access_log.unlink()
         initial = {"lastSync": "2026-10-05T00:00:00Z", "lastPrune": "2026-10-05T00:00:00Z"}
@@ -135,7 +135,7 @@ class CounterRetentionTests(unittest.TestCase):
                 self.assertEqual({key: metadata[key] for key in initial}, initial)
             self.box.paths.access_log.touch()
             with clock.frozen(self.box.now + timedelta(hours=1)):
-                self.assertIn("2 detailed pruned", self.cli("sync"))
+                self.assertIn("3 detailed pruned", self.cli("sync"))
             with clock.frozen(self.box.now + timedelta(hours=20, seconds=-1)):
                 self.cli("sync")
                 self.assertEqual(prune.call_count, 1)
@@ -192,6 +192,7 @@ class CounterRetentionTests(unittest.TestCase):
         self.assertEqual(settings.counter_retention_days(), 2)
 
     def test_longer_one_off_cleanup_uses_counter_setting_and_does_not_defer_sync(self):
+        """XR-REV-040. Плановый срок в один день уже не включает 6 октября по Москве."""
         self.env.write_text(self.env.read_text() + f"{KEY}=2\n")
         before = self.env.read_bytes()
         self.box.processes.script_program("systemctl", lambda *args, **kw: self.box.processes.ok())
@@ -201,7 +202,7 @@ class CounterRetentionTests(unittest.TestCase):
         backup, = self.box.paths.db_backup_dir.glob("manager-pre-cleanup-*.db")
         self.check_buckets(self.old + self.kept, path=backup)
         self.check_buckets(self.kept)
-        self.assertIn("2 detailed pruned", self.cli("sync"))
+        self.assertIn("3 detailed pruned", self.cli("sync"))
         self.check_buckets(self.kept)
         self.assertEqual(self.env.read_bytes(), before)
 

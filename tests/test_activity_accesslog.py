@@ -8,6 +8,8 @@ from tests.support.sandbox import Sandbox
 from tests.test_activity_t7 import PIPELINE
 from xray_vps_manager.activity import backfill, geoip as activity_geoip, sync
 from xray_vps_manager.activity.clients import activity_event, config_clients
+from xray_vps_manager.db import database
+from xray_vps_manager.db.repositories import activity as sqlite_activity
 from xray_vps_manager.traffic import sync as traffic
 from xray_vps_manager.xray import accesslog, geoip
 
@@ -151,7 +153,8 @@ class ActivityAccessLogTests(TestCase):
             result = traffic.sync_access_log(db, {("alice", "main"): "alice"}, "2026-10-06T12:00:00Z")
             self.assertEqual(result.seen, {("alice", "main")} if new else set())
             self.assertEqual(db["accessLog"]["offset"], expected)
-            self.assertEqual(sync.repository.load_activity_db(365, True)["accessLog"]["offset"], expected)
+            with database.session() as connection:
+                self.assertEqual(sqlite_activity.get_access_log_state(connection)["offset"], expected)
             state = self.box.db_rows(*PIPELINE)
             if not new:
                 self.assertEqual(state, before)

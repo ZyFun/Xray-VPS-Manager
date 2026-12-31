@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +73,7 @@ class ActivityRepositoryReadTests(unittest.TestCase):
                 date(2026, 6, 12),
                 clock.parse_time,
                 db_path=db_path,
+                display_tz=timezone.utc,
             )
         )
 
@@ -82,7 +83,9 @@ class ActivityRepositoryReadTests(unittest.TestCase):
             self.make_sqlite_db(db_path)
 
             events = self.read_events("sqlite_client", db_path)
-            clients = activity_repository.event_client_names_for_read(date(2026, 6, 12), date(2026, 6, 12), db_path=db_path)
+            clients = activity_repository.event_client_names_for_read(
+                date(2026, 6, 12), date(2026, 6, 12), db_path=db_path, display_tz=timezone.utc,
+            )
             exceptions = activity_exceptions.exception_items_for_read(db_path=db_path)
 
             self.assertEqual([event["host"] for event in events], ["sqlite.example.com"])

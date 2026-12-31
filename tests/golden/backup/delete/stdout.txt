@@ -1,0 +1,2 @@
+Deleted backup: <ROOT>/root/xray_backups/xray-backup-20261006-120000Z.tar.gz
+Freed: <SIZE>

@@ -1,0 +1,12 @@
+<ESC>[32mOK: Обёртки менеджера используют <ROOT>/python (Python 3.12.8).<ESC>[0m
+<ESC>[32mOK: Systemd units синхронизированы из установленного пакета.<ESC>[0m
+<ESC>[32mOK: systemd daemon-reload выполнен.<ESC>[0m
+<ESC>[32mOK: xray-traffic-sync.timer обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-raw-log-rotate.timer обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-client-expire.timer обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-traffic-sync.service обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-raw-log-rotate.service обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-client-expire.service обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-telegram-poller.service обновлён через try-restart.<ESC>[0m
+<ESC>[32mOK: xray-test прошёл после обновления.<ESC>[0m
+<ESC>[32mOK: Xray VPS Manager восстановлен из backup: 20261005120000-v3.3.6-to-v<CURRENT><ESC>[0m

@@ -40,14 +40,6 @@ def show_activity_status(call: CommandRunner) -> None:
     call(["xray-activity", "status"])
 
 
-def enable_activity_parser(call: CommandRunner) -> None:
-    call(["xray-activity", "enable"])
-
-
-def disable_activity_parser(call: CommandRunner) -> None:
-    call(["xray-activity", "disable"])
-
-
 def sync_activity_now(call: CommandRunner) -> None:
     call(["xray-activity", "sync"])
 

@@ -1,0 +1,3 @@
+/usr/local/sbin/xray-traffic-sync --quiet
+/usr/local/sbin/xray-activity sync --quiet
+/usr/local/bin/xray version

@@ -1,0 +1,3 @@
+WARN: Обновляю geo assets из v2fly geoip/domain-list source (geoip.dat only)...
+OK: Updated assets: geoip.dat
+OK: Source: v2fly/geoip 20261005 (geoip.dat only)

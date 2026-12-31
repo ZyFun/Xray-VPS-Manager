@@ -14,6 +14,18 @@ from xray_vps_manager.xray import blocklist as xray_blocklist
 
 
 class ActivityBlocklistTests(unittest.TestCase):
+    def test_only_first_active_match_counts_and_only_for_blocked_events(self):
+        with Sandbox(), database.write_session() as connection:
+            for value in ("api.example.com", "example.com", "*.example.com"):
+                activity_blocklist.add_block(value, connection=connection)
+            event = {"time": "2026-10-06T12:00:00Z", "client": "alice", "host": "api.example.com"}
+            self.assertIsNone(activity_blocklist.record_blocked_event_hit(connection, event))
+            for marker in ({"risks": ["blocked"]}, {"outbound": "blocked"}):
+                hit = activity_blocklist.record_blocked_event_hit(connection, {**event, **marker})
+                self.assertEqual(hit["value"], "*.example.com")
+            counts = {row["value"]: row["totalHits"] for row in sqlite_blocklist.list_hit_stats(connection)}
+            self.assertEqual(counts, {"*.example.com": 2, "api.example.com": 0, "example.com": 0})
+
     def test_add_block_missing_source(self) -> None:
         """B2.4 / XR-REV-070: вместо IntegrityError фасад сообщает, какая ссылка отсутствует."""
         with Sandbox() as box:

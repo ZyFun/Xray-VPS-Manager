@@ -1,0 +1,5 @@
+Restore failed. Rolling back to pre-restore backup...
+Rolled back to pre-restore backup: <ROOT>/root/xray_backups/xray-backup-20261006-120000000000Z.tar.gz
+ERROR: Restore failed: Не удалось запустить установленную конфигурацию Xray (restore)
+Command '['<ROOT>/usr/local/bin/xray', 'run', '-test', '-config', '<ROOT>/usr/local/etc/xray/config.json']' returned non-zero exit status 1.
+fixture: config rejected

@@ -4,6 +4,7 @@ import shlex
 import unittest
 
 from tests.support.sandbox import Sandbox
+from xray_vps_manager.core import clock
 
 
 VERSION = ("/usr/local/bin/xray", "version")
@@ -139,25 +140,48 @@ class ActivityMenuT7Tests(unittest.TestCase):
             "xray-activity raw-log-retention error 21", "xray-activity raw-log-rotate-time 04:15",
         ])
 
-    def test_blocklist_uses_ru_even_if_warning_region_is_de(self):
-        """Текущее поведение, баг XR-REV-041. Пункт выбора кандидата всегда запрашивает RU."""
+    def test_blocklist_uses_configured_warning_region(self):
+        """B7.6 исправляет XR-REV-041. Пункт меню и запрос используют один настроенный регион."""
         with self.box.paths.server_env.open("a") as env:
             env.write("ACTIVITY_XRAY_GEOIP_WARNING_CODE=DE\n")
         output = self.menu("Блокировки IP/доменов", [
             "7", "1", "2", "1", "7", "1", "test", "2", "14",
             "3", "other.example", "manual", "1", "4", "1", "5", "6",
         ], [
-            "xray-activity blocklist", "xray-activity block-candidates alice 7 RU --plain",
+            "xray-activity blocklist", "xray-activity block-candidates alice 7 DE --plain",
             "xray-activity block-add one.example alice 14 test 9",
             "xray-activity block-add other.example '' forever manual",
             "xray-activity blocklist --plain", "xray-activity block-delete 7",
             "xray-activity block-stats", "xray-activity block-sync",
         ], {
-            "xray-activity block-candidates alice 7 RU --plain":
+            "xray-activity block-candidates alice 7 DE --plain":
                 f"one.example\tdomain\t1\t443(1)\t{STAMP}\ttcp:one.example:443\t9\n",
             "xray-activity blocklist --plain": f"7\tone.example\tdomain\talice\t{STAMP}\tforever\tactive\t\ttest\n",
         })
-        self.assertIn("Добавить из GeoIP RU", output)
+        self.assertIn("Добавить из GeoIP DE", output)
+        self.assertIn("из GeoIP DE-событий", output)
+        self.assertNotIn("GeoIP RU", output)
+
+    def test_blocklist_alert_candidate_without_detail_id_and_empty_result(self):
+        with self.box.paths.server_env.open("a") as env:
+            env.write("ACTIVITY_XRAY_GEOIP_WARNING_CODE=de\n")
+        command = "xray-activity block-candidates alice 7 DE --plain"
+        output = self.menu("Блокировки IP/доменов", [
+            "7", "2", "1", "", "1", "", "1", "2", "1", "1",
+        ], [command, "xray-activity block-add one.example alice forever '' ''",
+            "xray-activity block-candidates alice 1 DE --plain"], {
+            command: f"one.example\tdomain\t2\t443(2)\t{STAMP}\ttcp:one.example:443\t\n",
+        })
+        self.assertIn("Кандидаты GeoIP DE для этого клиента не найдены.", output)
+        self.assertNotIn("GeoIP RU", output)
+
+    def test_export_defaults_to_seven_manager_days_after_local_midnight(self):
+        command = "xray-activity export alice 2026-10-01 2026-10-07 --path-only"
+        with clock.frozen(clock.parse_time("2026-10-06T23:30:00Z")):
+            output = self.menu("Экспорт activity", ["8", "1", *EXPORT_INPUT], [command, DOWNLOAD],
+                               {command: ARCHIVE + "\n"})
+        self.assertIn("START_DATE [2026-10-01]", output)
+        self.assertIn("END_DATE [2026-10-07]", output)
 
     def test_export_selection_confirmations_and_cancellation(self):
         output = self.menu("Экспорт activity", [

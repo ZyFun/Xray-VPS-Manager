@@ -1,0 +1,7 @@
+WARN: Запускаю диагностику сервера: перед обновлением
+WARN: Будет выполнено обновление Xray: 26.1.1 -> 26.2.2
+OK: SHA256 digest verified
+OK: Latest Xray 26.2.2 works with current config
+OK: Backup created: <ROOT>/usr/local/lib/xray-backups/20261006120000-26.1.1
+WARN: Запускаю диагностику сервера: после обновления
+OK: Xray updated successfully: 26.2.2

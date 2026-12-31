@@ -34,14 +34,15 @@ def set_owner_mode(path: Path, *, uid: int, gid: int, mode: int) -> None:
 
 def read_line_batch(
     path: Path, *, inode: int | None, offset: int, limit: int, sealed: bool = False,
-    previous_extent: tuple[int, int] | None = None,
+    previous_extent: tuple[int, int] | None = None, identify: Callable | None = None,
 ) -> LineBatch:
     """Вернуть полные строки LF и позицию чтения в открытом файле."""
     with path.open("rb", buffering=0) as source:
         stat_info = os.fstat(source.fileno())
-        same_inode = inode == stat_info.st_ino
+        generation = identify(path, stat_info) if identify else stat_info.st_ino
+        same_inode = inode == generation
         known_size = offset if same_inode else 0
-        if previous_extent is not None and previous_extent[0] == stat_info.st_ino:
+        if previous_extent is not None and previous_extent[0] == generation:
             known_size = max(known_size, previous_extent[1])
         truncated = stat_info.st_size < known_size
         if not same_inode or truncated or offset < 0:
@@ -52,14 +53,14 @@ def read_line_batch(
             previous = source.read(1)
             if not previous:
                 # Файл обрезали между fstat и чтением. Следующий прогон сверит позицию заново.
-                return LineBatch(b"", stat_info.st_ino, offset, offset, True)
+                return LineBatch(b"", generation, offset, offset, True)
             starts_at_line = previous == b"\n"
         budget = limit - bool(offset)
         data = source.read(budget)
         end_of_file = os.fstat(source.fileno()).st_size
 
     return complete_line_batch(
-        data, inode=stat_info.st_ino, offset=offset, budget=budget, end_of_file=end_of_file,
+        data, inode=generation, offset=offset, budget=budget, end_of_file=end_of_file,
         starts_at_line=starts_at_line, sealed=sealed, truncated=truncated,
     )
 
