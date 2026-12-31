@@ -99,6 +99,117 @@ class ActivityEnableTests(unittest.TestCase):
         self.assertEqual(self.position(), (self.path.stat().st_ino, len(ACCESS)))
         self.assertIn("0 parsed", self.cli("sync"))
 
+    def mode_state(self):
+        return self.box.paths.server_env.read_bytes(), self.box.db_rows(
+            "manager_metadata", "file_offsets", "activity_capture_clients",
+        )
+
+    def test_disable_rolls_back_on_sql_error_then_retry_preserves_unread_events(self):
+        """177-A01. Отказ записи режима не должен выключать только флаг server.env."""
+        self.cli("enable")
+        self.append(LINES[0])
+        before = self.mode_state()
+        with database.write_session() as db:
+            db.execute("""
+                CREATE TRIGGER reject_mode BEFORE INSERT ON manager_metadata
+                WHEN NEW.key='activity.detailMode' AND NEW.value='off'
+                BEGIN SELECT RAISE(ABORT, 'mode failed'); END
+            """)
+        result = self.box.run_cli("activity", "disable")
+        self.assertEqual((result.exit_code, result.stdout), (1, ""))
+        self.assertIn("mode failed", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.mode_state(), before)
+        self.assertIn("1 parsed, 1 detailed, 1 counter updates", self.cli("sync"))
+        with database.write_session() as db:
+            db.execute("DROP TRIGGER reject_mode")
+        self.append(LINES[1])
+        self.cli("disable")
+        self.assertIn("1 parsed, 0 detailed, 1 counter updates", self.cli("sync"))
+        self.assertIn("0 parsed", self.cli("sync"))
+
+    def test_mode_switch_rolls_back_if_source_metadata_cannot_be_saved(self):
+        self.cli("enable")
+        before = self.mode_state()
+        with database.write_session() as db:
+            db.execute("""
+                CREATE TRIGGER reject_metadata BEFORE INSERT ON manager_metadata
+                WHEN NEW.key='activity.sourceMetadata'
+                BEGIN SELECT RAISE(ABORT, 'metadata failed'); END
+            """)
+        for args in (("disable",), ("detail-mode", "off"), ("detail-mode", "selected")):
+            with self.subTest(args=args):
+                result = self.box.run_cli("activity", *args)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("metadata failed", result.stderr)
+                self.assertEqual(self.mode_state(), before)
+
+    def test_mode_switch_rolls_back_on_late_env_error(self):
+        self.cli("enable")
+        self.cli("detail-clients", "set", "alice")
+        replace = settings.replace_env_if_unchanged
+
+        def fail_after_rename(data, *, expected):
+            replace(data, expected=expected)
+            if expected == before[0]:
+                raise OSError("late env failure")
+
+        for args in (("disable",), ("detail-mode", "off"), ("detail-mode", "selected")):
+            with self.subTest(args=args):
+                self.cli("detail-mode", "off" if args[-1] == "selected" else "all")
+                before = self.mode_state()
+                with patch.object(settings, "replace_env_if_unchanged", side_effect=fail_after_rename):
+                    result = self.box.run_cli("activity", *args)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("late env failure", result.stderr)
+                self.assertEqual(self.mode_state(), before)
+
+    def test_disable_restores_env_if_commit_is_rejected(self):
+        self.cli("enable")
+        before = self.mode_state()
+        with database.write_session() as db:
+            db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+            db.execute("CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+            db.execute("""
+                CREATE TRIGGER reject_commit AFTER UPDATE ON manager_metadata
+                WHEN NEW.key='activity.detailMode'
+                BEGIN INSERT INTO child VALUES (1); END
+            """)
+        result = self.box.run_cli("activity", "disable")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("FOREIGN KEY", result.stderr)
+        self.assertEqual(self.mode_state(), before)
+
+    def test_off_and_selected_never_rewrite_saved_offset_or_windows(self):
+        self.cli("enable")
+        self.append(LINES[0])
+        self.cli("sync")
+        self.cli("detail-clients", "set", "alice")
+        config = self.box.paths.config.read_bytes()
+        with database.write_session() as db:
+            metadata = activity.get_source_metadata(db)
+            db.execute("""
+                CREATE TRIGGER reject_position BEFORE INSERT ON file_offsets
+                BEGIN SELECT RAISE(ABORT, 'unexpected offset write'); END
+            """)
+            db.execute("""
+                CREATE TRIGGER reject_windows BEFORE INSERT ON manager_metadata
+                WHEN NEW.key='activity.alertWindows'
+                BEGIN SELECT RAISE(ABORT, 'unexpected window write'); END
+            """)
+        for args, mode in (
+            (("disable",), "off"), (("detail-mode", "selected"), "selected"), (("detail-mode", "off"), "off"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*args)
+                enabled = mode != "off"
+                self.assertEqual(self.box.env()["ACTIVITY_LOGGING_ENABLED"], str(enabled).lower())
+                with database.session() as db:
+                    self.assertEqual(activity.get_detail_mode(db), mode)
+                    self.assertEqual(activity.get_source_metadata(db), {**metadata, "enabled": enabled})
+                    self.assertEqual(activity.list_detail_clients(db), ["alice"])
+                self.assertEqual(self.box.paths.config.read_bytes(), config)
+
     def test_zero_offset_survives_mode_switches_and_temporarily_missing_log(self):
         self.cli("sync")
         start = (self.path.stat().st_ino, 0)

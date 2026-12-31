@@ -234,6 +234,7 @@ class ActivityDispatchTests(unittest.TestCase):
         ) as holder, Sandbox() as box:
             print(box.paths.activity_lock, file=holder.stdin, flush=True)
             self.assertEqual(holder.stdout.readline(), "ready\n")
+            box.paths.manager_lock.touch()
 
             def snapshot():
                 return {p.relative_to(box.root): p.read_bytes() for p in box.root.rglob("*") if p.is_file()}
@@ -246,7 +247,10 @@ class ActivityDispatchTests(unittest.TestCase):
                     args = examples.get(name, " ".join(["1"] * form.minimum)).split()
                     with self.subTest(name=name):
                         # Настоящий flock в другом процессе. Подменяем только ход времени.
-                        timer.monotonic.side_effect = [0, 59.9, 60]
+                        ticks = [0, 59.9, 60]
+                        if name in {"enable", "disable", "detail-mode"}:
+                            ticks.insert(0, 0)  # Сначала свободная manager.lock.
+                        timer.monotonic.side_effect = ticks
                         timer.sleep.reset_mock()
                         result = box.run_cli("activity", name, *args, "--quiet")
                         self.assertEqual((result.exit_code, result.stdout), (1, ""))
@@ -279,7 +283,7 @@ class ActivityDispatchTests(unittest.TestCase):
 
             box.processes.script_program("systemctl", systemctl)
             for command, code in (
-                ("detail-clients", 0), ("detail-mode all", 0), ("enable", 0), ("disable", 0),
+                ("detail-clients", 0), ("detail-mode", 0),
                 ("retention 14", 0), ("cleanup 7 --yes", 0), ("raw-log-rotate-time 04:00", 0),
                 ("counter-retention", 0),
                 ("risk-limits set 10 5 50 20", 0), ("export-delete-all --yes", 0),
@@ -293,15 +297,19 @@ class ActivityDispatchTests(unittest.TestCase):
                     self.assertEqual(events, [("enter", "activity.lock"), ("exit", "activity.lock")])
                     self.assertTrue(free_lock(box.paths.activity_lock))
 
-    def test_counter_retention_writer_locks_manager_before_activity(self):
-        """169-SR-002. Только запись срока счётчиков требует обеих блокировок."""
+    def test_settings_writers_lock_manager_before_activity(self):
+        """169-SR-002, 177-R01. Оба ресурса удерживаются до завершения записи."""
         with Sandbox() as box, trace_locks() as events:
-            result = box.run_cli("activity", "counter-retention", "7")
-            self.assertEqual((result.exit_code, result.stderr), (0, ""))
-            self.assertEqual(events, [
-                ("enter", "manager.lock"), ("enter", "activity.lock"),
-                ("exit", "activity.lock"), ("exit", "manager.lock"),
-            ])
+            for command in ("counter-retention 7", "detail-mode all", "detail-mode selected",
+                            "detail-mode off", "enable", "disable"):
+                with self.subTest(command=command):
+                    events.clear()
+                    result = box.run_cli("activity", *command.split())
+                    self.assertEqual((result.exit_code, result.stderr), (0, ""))
+                    self.assertEqual(events, [
+                        ("enter", "manager.lock"), ("enter", "activity.lock"),
+                        ("exit", "activity.lock"), ("exit", "manager.lock"),
+                    ])
 
     def test_sync_reconciles_once_after_unlock_even_for_nonzero_return(self):
         with Sandbox() as box:
