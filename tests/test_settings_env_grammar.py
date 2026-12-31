@@ -173,7 +173,7 @@ class EnvGrammarTests(unittest.TestCase):
         with Sandbox() as box:
             box.paths.server_env.write_text('export custom="  a # b  "\nEMPTY=\n')
             traffic.set_total_multiplier('1.5')
-            activity.set_enabled(True)
+            activity.enable_activity()
             values = settings.read_env()
             self.assertEqual(values['CUSTOM'], '  a # b  ')
             self.assertEqual(values['EMPTY'], '')

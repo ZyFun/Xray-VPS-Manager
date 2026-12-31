@@ -10,10 +10,9 @@ from xray_vps_manager.activity import (
     backfill, blocklist, bypass, client_reports, controls, exception_reports, geoip,
     raw_logs, repository, rotation, settings, status, sync,
 )
-from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
 from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError, ValidationError
-from xray_vps_manager.core.locks import activity_lock
+from xray_vps_manager.core.locks import activity_lock, manager_lock
 
 
 # Отдельные точки входа для готовых отчётов. Декоратор создаёт новый
@@ -96,17 +95,11 @@ def detail_status():
     return _detail_status(), settings.activity_enabled(), settings.alerts_enabled()
 
 
+@manager_lock(purpose="detail-mode")
 @activity_lock(purpose="detail-mode")
-def change_detail_mode(normalized):
-    if normalized == DETAIL_MODE_ALL:
-        controls.enable_all_locked()
-        return DETAIL_MODE_ALL
-    try:
-        mode = repository.set_detail_mode_for_write(normalized)
-    except Exception as exc:
-        raise StateError(str(exc)) from exc
-    controls.set_enabled(mode != DETAIL_MODE_OFF)
-    return mode
+def change_detail_mode(normalized: str) -> str:
+    controls.set_detail_mode_locked(normalized)
+    return normalized
 
 
 @activity_lock(purpose="detail-clients")

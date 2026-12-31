@@ -8,7 +8,7 @@ import threading
 from xray_vps_manager.activity import repository
 from xray_vps_manager.activity import settings
 from xray_vps_manager.activity import sync
-from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF
+from xray_vps_manager.activity.constants import DETAIL_MODE_ALL, DETAIL_MODE_OFF, DETAIL_MODES
 from xray_vps_manager.core import clock, process, settings as core_settings
 from xray_vps_manager.core.compensation import compensate
 from xray_vps_manager.core.errors import ConflictError, StateError, ValidationError
@@ -16,10 +16,6 @@ from xray_vps_manager.core.locks import activity_lock, manager_lock
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
-
-
-def load_activity_db() -> dict:
-    return repository.load_activity_db(settings.retention_days(), settings.activity_enabled())
 
 
 def access_log_setting() -> str:
@@ -30,12 +26,6 @@ def access_log_setting() -> str:
 def access_log_available_for_parsing() -> bool:
     setting = access_log_setting()
     return bool(setting and setting != "none")
-
-
-def set_enabled(value: bool) -> None:
-    env = settings.with_activity_defaults(settings.server_env_values())
-    env["ACTIVITY_LOGGING_ENABLED"] = "true" if value else "false"
-    settings.write_server_env(env)
 
 
 @contextmanager
@@ -193,24 +183,33 @@ def risk_limit_rows() -> list[list[object]]:
     ]
 
 
-def enable_all_locked() -> bool:
-    """Общий сценарий enable и detail-mode all, вызывающий уже держит activity.lock."""
-    with _settings_change("ACTIVITY_LOGGING_ENABLED", "true", message="Activity enable failed") as (connection, env):
-        sqlite_activity.set_detail_mode(connection, DETAIL_MODE_ALL)
-        try:
-            initialized = sync.initialize_access_offset(connection)
-        except OSError as exc:
-            raise StateError(f"Cannot read access log position: {exc}") from exc
+def set_detail_mode_locked(mode: str) -> bool:
+    """Под manager.lock → activity.lock меняет режим и возвращает признак инициализации позиции."""
+    if mode not in DETAIL_MODES:
+        raise ValidationError("Detail mode must be one of: off, all, selected.")
+    enabled = mode != DETAIL_MODE_OFF
+    message = "Activity enable failed" if mode == DETAIL_MODE_ALL else "Activity detail mode update failed"
+    initialized = False
+    with _settings_change(
+        "ACTIVITY_LOGGING_ENABLED", "true" if enabled else "false", message=message,
+    ) as (connection, env):
+        sqlite_activity.set_detail_mode(connection, mode)
+        if mode == DETAIL_MODE_ALL:
+            try:
+                initialized = sync.initialize_access_offset(connection)
+            except OSError as exc:
+                raise StateError(f"Cannot read access log position: {exc}") from exc
         metadata = sqlite_activity.get_source_metadata(connection)
-        metadata.update(enabled=True, retentionDays=settings.retention_days(env))
+        metadata.update(enabled=enabled, retentionDays=settings.retention_days(env))
         repository.save_source_metadata(connection, metadata)
     return initialized
 
 
+@manager_lock(purpose="enable")
 @activity_lock(purpose="enable")
 def enable_activity() -> list[str]:
     repository.ensure_dirs()
-    initialized = enable_all_locked()
+    initialized = set_detail_mode_locked(DETAIL_MODE_ALL)
     messages = ["Activity log parsing enabled."]
     if initialized:
         messages.append("Collection starts from the current access.log position; older access log lines are not imported.")
@@ -221,14 +220,10 @@ def enable_activity() -> list[str]:
     return messages
 
 
+@manager_lock(purpose="disable")
 @activity_lock(purpose="disable")
 def disable_activity() -> list[str]:
-    set_enabled(False)
-    repository.set_detail_mode_for_write(DETAIL_MODE_OFF)
-    db = load_activity_db()
-    db["enabled"] = False
-    db["detailMode"] = DETAIL_MODE_OFF
-    repository.save_activity_db(db)
+    set_detail_mode_locked(DETAIL_MODE_OFF)
     return [
         "Detailed activity logging disabled.",
         "Alert-log, lightweight counters, and Xray access log config were not changed. Existing activity logs were kept.",
