@@ -36,7 +36,7 @@ from xray_vps_manager.routing import bypass
 from xray_vps_manager.runner import command_entry, error_exit, fail as _fail
 
 MENU_VERSION = f"v{__version__}"
-MENU_UPDATED = "2026-12-08 21:14 UTC"
+MENU_UPDATED = "2027-01-02 16:59 UTC"
 WARP_SERVER_HINT = (
     "Без каскада WARP можно включить на этом сервере.\n"
     "Чтобы сохранить выбор страны в каскаде, включайте WARP на исходящем сервере."
