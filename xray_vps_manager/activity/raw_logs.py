@@ -13,8 +13,10 @@ from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Callable
 
-from xray_vps_manager.core import clock, copytruncate
-from xray_vps_manager.core.access_log_files import discard_unrenamed_references, prepare_traffic_archive_removal
+from xray_vps_manager.core import clock, copytruncate, fs, indexed_gzip
+from xray_vps_manager.core.access_log_files import (
+    discard_unrenamed_references, indexed_archive, prepare_traffic_archive_removal,
+)
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.locks import traffic_lock
 from xray_vps_manager.core.paths import paths
@@ -40,17 +42,10 @@ class AccessLogTruncated(AccessLogReadError):
         self.size = size
 
 
-def _complete_lines(handle: BinaryIO, remaining: int) -> Iterator[bytes]:
+def _split_lines(chunks: Iterator[bytes]) -> Iterator[bytes]:
     """До границы прогона сохраняем между порциями только незавершённую строку."""
     pending = bytearray()
-    while remaining:
-        try:
-            chunk = handle.read(min(ACCESS_LOG_CHUNK_SIZE, remaining))
-            if not chunk:
-                raise AccessLogTruncated(os.fstat(handle.fileno()).st_size)
-        except OSError as exc:
-            raise AccessLogReadError(str(exc)) from exc
-        remaining -= len(chunk)
+    for chunk in chunks:
         for part in BytesIO(chunk):
             if not part.endswith(b"\n"):
                 pending.extend(part)
@@ -60,6 +55,69 @@ def _complete_lines(handle: BinaryIO, remaining: int) -> Iterator[bytes]:
                 pending.clear()
             else:
                 yield part
+
+
+def _complete_lines(handle: BinaryIO, remaining: int) -> Iterator[bytes]:
+    def chunks(left):
+        while left:
+            try:
+                chunk = handle.read(min(ACCESS_LOG_CHUNK_SIZE, left))
+                if not chunk:
+                    raise AccessLogTruncated(os.fstat(handle.fileno()).st_size)
+            except OSError as exc:
+                raise AccessLogReadError(str(exc)) from exc
+            left -= len(chunk)
+            yield chunk
+
+    return _split_lines(chunks(remaining))
+
+
+def activity_archives(path: Path) -> Iterator[copytruncate.Generation]:
+    """Только явно опубликованные для активности поколения, от старых к новым."""
+    pattern = re.compile(rf"\.{re.escape(path.name)}\.activity-\d{{8}}-\d{{12}}Z\.indexed")
+    try:
+        copytruncate.require_stable(path)
+        try:
+            references = sorted(item for item in path.parent.iterdir() if pattern.fullmatch(item.name))
+        except FileNotFoundError:
+            return
+        for reference in references:
+            record = copytruncate.Generation.read(reference)
+            if (reference != copytruncate.activity_reference_path(path, record.stamp) or not record.index
+                    or (record.previous != record.inode and record.previous >= record.current)):
+                raise OSError(f"Invalid activity log generation: {reference}")
+            yield record
+    except OSError as exc:
+        raise AccessLogReadError(str(exc)) from exc
+
+
+def archived_lines(path: Path, record: copytruncate.Generation, offset: int) -> Iterator[bytes]:
+    """Распаковать только блоки хвоста. Обрывок в конце не переносится в следующее поколение."""
+    reference = copytruncate.activity_reference_path(path, record.stamp)
+
+    def chunks(start):
+        try:
+            archive = indexed_archive(path, reference, record)
+            while start < record.size:
+                data, _ = archive.read_window(start, indexed_gzip.BLOCK_SIZE)
+                start += len(data)
+                yield data
+        except OSError as exc:
+            raise AccessLogReadError(str(exc)) from exc
+
+    return _split_lines(chunks(offset))
+
+
+def release_activity_archive(path: Path, record: copytruncate.Generation) -> None:
+    """Только после фиксации следующего поколения в SQLite."""
+    reference = copytruncate.activity_reference_path(path, record.stamp)
+    try:
+        reference.unlink()
+        fs.sync_path(path.parent)
+        if not copytruncate.link_exists(copytruncate.reference_path(path, record.stamp)):
+            reference.with_suffix(".index").unlink(missing_ok=True)
+    except OSError as exc:
+        raise AccessLogReadError(str(exc)) from exc
 
 
 def _close_access_log(handle: BinaryIO, exc_type, _exc, _traceback) -> None:

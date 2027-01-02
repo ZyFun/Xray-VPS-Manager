@@ -1,5 +1,6 @@
 """B7.7, XR-REV-060. Общая позиция чтения при включении подробного журнала."""
 
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +92,61 @@ class ActivityEnableTests(unittest.TestCase):
 
     def test_menu_before_log_creation_preserves_the_first_events(self):
         self.check_first_events(self.menu_all)
+
+    def queue_before_first_sync(self):
+        self.path.unlink()
+        self.cli("enable")
+        self.cli("disable")
+        self.append(LINES[0])
+        with database.write_session() as db:
+            db.execute("""
+                CREATE TRIGGER reject_offset BEFORE UPDATE ON file_offsets
+                WHEN NEW.name='activity-access-log' BEGIN SELECT RAISE(ABORT, 'pre-sync'); END
+            """)
+        result = self.box.run_cli("activity", "rotate-raw-logs")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("rotating anyway", result.stdout)
+        with database.write_session() as db:
+            db.execute("DROP TRIGGER reject_offset")
+        self.assertEqual(self.position(), (None, 0))
+
+    def test_waiting_before_first_sync_keeps_zero_for_same_file(self):
+        self.queue_before_first_sync()
+        self.append(LINES[1])
+        self.cli("enable")
+        self.assertEqual(self.position(), (None, 0))
+        self.assertIn("2 parsed, 2 detailed", self.cli("sync"))
+        self.assertIn("0 parsed", self.cli("sync"))
+
+    def test_waiting_before_first_sync_after_volume_renumbering(self):
+        self.queue_before_first_sync()
+        self.append(LINES[1])
+        record = copytruncate.last_rotation(self.path)
+        # У файла и всех жёстких ссылок тот же том, в записи остался старый номер.
+        marker = copytruncate.activity_reference_path(self.path, record.stamp)
+        marker.write_bytes(replace(record, device=record.device + 1).encode())
+        self.assertEqual(copytruncate.active_generation(self.path, self.path.stat()), record.current)
+        self.cli("enable")
+        self.assertEqual(self.position(), (None, 0))
+        self.assertIn("2 parsed, 2 detailed, 2 counter updates", self.cli("sync"))
+        self.assertEqual(self.position(), (record.current, len(LINES[1])))
+        before = self.box.db_rows(*PIPELINE, "file_offsets")
+        self.assertIn("0 parsed", self.cli("sync"))
+        self.assertEqual(self.box.db_rows(*PIPELINE, "file_offsets"), before)
+
+    def test_waiting_before_first_sync_drains_old_file_after_replacement(self):
+        self.queue_before_first_sync()
+        self.path.rename(self.path.with_suffix(".old"))
+        self.append(LINES[1])
+        self.cli("enable")
+        self.assertEqual(self.position(), (self.path.stat().st_ino, len(LINES[1])))
+        with database.session() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM activity_events").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT sum(total_events) FROM activity_client_counters "
+                                        "WHERE bucket_type='hour'").fetchone()[0], 1)
+        self.append(LINES[2])
+        self.assertIn("1 parsed, 1 detailed", self.cli("sync"))
+        self.assertIn("0 parsed", self.cli("sync"))
 
     def test_disable_without_a_saved_position_does_not_enable_import(self):
         self.cli("disable")
@@ -311,6 +367,7 @@ class ActivityEnableTests(unittest.TestCase):
         self.assertIn("1 parsed, 1 detailed", self.cli("sync"))
 
     def test_older_generation_after_several_rotations_without_sync(self):
+        """VIREI-269. Две строки из архивов учитываются перед пятью новыми даже без очереди трафика."""
         def rotate(n):
             self.append(LINES[0])
             copytruncate.rotate(self.path, f"20261006-12000{n}000000Z", indexed=True)
@@ -328,7 +385,8 @@ class ActivityEnableTests(unittest.TestCase):
             access_log_files.remove_traffic_archive(reference)
         self.cli("enable")
         self.assertEqual(self.position(), old)
-        self.assertIn("5 parsed, 5 detailed", self.cli("sync"))
+        self.assertIn("7 parsed, 7 detailed", self.cli("sync"))
+        self.assertIn("0 parsed", self.cli("sync"))
         self.path.rename(self.path.with_suffix(".old"))
         rotate(4)
         rotate(5)

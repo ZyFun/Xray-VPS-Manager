@@ -284,16 +284,26 @@ def write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connec
 
 
 @contextmanager
+def durable_write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Закрепить изменения перед удалением файлов, затем вернуть обычный режим соединения."""
+    previous = connection.execute("PRAGMA synchronous").fetchone()[0]
+    # EXTRA синхронизирует каталог после удаления rollback journal и равен FULL в WAL.
+    connection.execute("PRAGMA synchronous = EXTRA")
+    try:
+        with write_transaction(connection):
+            if (mode := journal_mode(connection)) not in ("wal", "delete", "truncate", "persist"):
+                raise StateError(f"SQLite journal mode does not support durable commits: {mode}")
+            yield connection
+    finally:
+        connection.execute(f"PRAGMA synchronous = {previous}")
+
+
+@contextmanager
 def write_session(path: str | Path | None = None, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
     try:
-        with session(path) as connection:
-            if durable:
-                # EXTRA синхронизирует каталог после удаления rollback journal и равен FULL в WAL.
-                connection.execute("PRAGMA synchronous = EXTRA")
-            with write_transaction(connection):
-                if durable and (mode := journal_mode(connection)) not in ("wal", "delete", "truncate", "persist"):
-                    raise StateError(f"SQLite journal mode does not support durable commits: {mode}")
-                yield connection
+        writer = durable_write_transaction if durable else write_transaction
+        with session(path) as connection, writer(connection):
+            yield connection
     except sqlite3.OperationalError as exc:
         primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
         if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

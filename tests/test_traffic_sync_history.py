@@ -18,7 +18,7 @@ from xray_vps_manager.db.repositories import clients as sqlite_clients
 from xray_vps_manager.db.repositories import connections as sqlite_connections
 from xray_vps_manager.db.repositories import traffic as sqlite_traffic
 from xray_vps_manager.traffic import sync as traffic_sync
-from xray_vps_manager.activity import raw_logs, rotation
+from xray_vps_manager.activity import raw_logs, rotation, sync as activity_sync
 from xray_vps_manager.xray import accesslog
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "traffic_sync"
@@ -1295,7 +1295,8 @@ class TrafficT5Tests(unittest.TestCase):
         self.assertFalse(index.exists())
         self.assertTrue(compressed.exists())
 
-    def test_retention_removes_both_index_and_reference_to_expired_compressed_archive(self) -> None:
+    def test_retention_waits_for_both_readers_of_expired_compressed_archive(self) -> None:
+        """VIREI-269. Истечение срока больше не удаляет новое поколение из очереди трафика."""
         path = self.box.paths.access_log
         path.write_bytes((FIXTURES / "access-tail.log").read_bytes())
         with (
@@ -1310,6 +1311,12 @@ class TrafficT5Tests(unittest.TestCase):
         expired = (RUN3 - timedelta(days=2)).timestamp()
         os.utime(compressed, (expired, expired))
 
+        self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=RUN3), 0)
+        self.assertEqual(activity_sync.sync_activity(lambda _: None), 0)
+        self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=RUN3), 0)
+        self.assertTrue(index.exists())
+        self.sandbox.run(RUN3, "statsquery-run1.json")
+        self.assertFalse(reference.exists())
         self.assertEqual(raw_logs.prune_rotated_logs(path, 1, now=RUN3), 1)
         self.assertFalse(compressed.exists())
         self.assertFalse(reference.exists())

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from itertools import batched
+from itertools import batched, chain
 from typing import Callable
 
 from xray_vps_manager.activity import bypass as activity_bypass
@@ -18,11 +19,13 @@ from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
 from xray_vps_manager.db.repositories import activity as sqlite_activity
+from xray_vps_manager.db.repositories import settings as sqlite_settings
 from xray_vps_manager.db.storage import SQLiteReadUnavailable
 from xray_vps_manager.xray.accesslog import parse_access_line
 
 LogFunc = Callable[[str], None]
 BATCH_SIZE = 500
+_PENDING_ENABLE = "activity.pendingEnable"
 
 
 def known_clients(connection=None, *, config=None) -> dict:
@@ -51,7 +54,44 @@ def config_only_clients(config: dict, clients: dict) -> dict:
     }
 
 
-def initialize_access_offset(connection) -> bool:
+def drain_before_replacement() -> bool:
+    """Под manager.lock и activity.lock, до транзакции смены режима и позиции."""
+    path = paths().access_log
+    with database.report_errors(message="Cannot read access log position"), database.session() as connection:
+        pending = sqlite_settings.get_metadata(connection, _PENDING_ENABLE) == str(path)
+        archives = raw_logs.activity_archives(path)
+        first = next(archives, None)
+        if first is None:
+            return pending
+        if not pending:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                return False
+            state = sqlite_activity.get_access_log_state(connection)
+            saved = state.get("inode")
+            rotation = copytruncate.active_rotation(path, stat)
+            if saved is None:
+                # До первого sync именно архивы показывают, заменяли ли файл
+                # после включения с начальной позицией 0 без inode.
+                waiting = state.get("path") == str(path) and state["offset"] == 0
+                if waiting and all(record.matches_published_log(path, stat) for record in chain((first,), archives)):
+                    return False
+            elif (rotation.same_file(path, saved) if rotation else saved == stat.st_ino):
+                return False
+            # Уже первый пакет может заменить прежний inode. До его записи
+            # закрепляем решение начать с конца даже при сбое следующего пакета.
+            with database.durable_write_transaction(connection):
+                sqlite_settings.set_metadata(connection, _PENDING_ENABLE, str(path))
+        # После смены физического файла прежний курсор нельзя затереть размером
+        # нового до обработки архивов. Режим детализации здесь ещё прежний.
+        messages = []
+        if _sync(connection, messages.append, archives_only=True):
+            raise StateError("Cannot finish archived activity before enable: " + " ".join(messages))
+        return True
+
+
+def initialize_access_offset(connection, *, start_at_end: bool = False) -> bool:
     """Начать с конца только для первого файла или при замене физического inode."""
     access_log = paths().access_log
     state = sqlite_activity.get_access_log_state(connection)
@@ -62,24 +102,29 @@ def initialize_access_offset(connection) -> bool:
     try:
         stat = access_log.stat()
     except FileNotFoundError:
+        if start_at_end:
+            raise
         if saved is not None or waiting:
             return False
         position = _progress(None, 0)
     else:
         rotation = copytruncate.active_rotation(access_log, stat)
-        if waiting:
+        if waiting and not start_at_end:
             return False
         generation = rotation.current if rotation else stat.st_ino
-        if saved == generation:
+        if not start_at_end and saved == generation:
             # До следующего sync усечённый файл может вырасти до прежнего размера.
             if state["offset"] > stat.st_size:
                 sqlite_activity.upsert_access_log_state(connection, _progress(generation, 0))
             return False
         # Позиция из другого поколения несопоставима с размером текущего.
-        if rotation and saved is not None and rotation.same_file(access_log, saved):
+        if not start_at_end and rotation and saved is not None and rotation.same_file(access_log, saved):
             return False
         position = _progress(generation, stat.st_size)
     sqlite_activity.upsert_access_log_state(connection, position)
+    if start_at_end:
+        # В транзакции смены режима. При отказе server.env откатится и удаление.
+        sqlite_settings.delete_metadata(connection, _PENDING_ENABLE)
     return True
 
 
@@ -208,22 +253,47 @@ def _next_batch(batches, connection, inode, offset):
         raise
 
 
-def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts, display_tz) -> bool:
+def _access_batches(connection, tail, state):
+    path = paths().access_log
+    saved, position = state.get("inode"), state.get("offset", 0)
+    for record in raw_logs.activity_archives(path):
+        # После сбоя между COMMIT и unlink ссылка ещё есть, а позиция уже
+        # в следующем поколении. Метки возрастают даже при переводе часов.
+        if saved is None or saved == record.previous or saved < record.current:
+            # После усечения pre-sync мог не успеть сбросить позицию. Как у
+            # живого файла, позиция за концом поколения означает чтение с нуля.
+            offset = position if saved == record.previous and 0 <= position <= record.size else 0
+            for lines in batched(raw_logs.archived_lines(path, record, offset), BATCH_SIZE):
+                end = offset + sum(map(len, lines))
+                yield record.previous, offset, end, lines, True
+                offset = end
+            # Здесь зафиксированы все полные строки, в том числе если активный
+            # файл ещё пуст. Отдельная граница нужна и при оборванной строке.
+            saved, position = record.current, 0
+            with database.durable_write_transaction(connection):
+                sqlite_activity.upsert_access_log_state(connection, _progress(saved, position))
+        raw_logs.release_activity_archive(path, record)
+
+    if tail is None:
+        return
     inode, offset, stream = tail
-    same_file = state.get("inode") == inode
-    if same_file and state.get("offset") != offset:
+    if saved == inode and position != offset:
         _reset_access_position(connection, inode)
     batches = batched(stream, BATCH_SIZE)
     lines = _next_batch(batches, connection, inode, offset)
-    if not lines:
-        if not same_file:
-            _reset_access_position(connection, inode)
-        return True
+    if not lines and saved != inode:
+        _reset_access_position(connection, inode)
+    while lines:
+        end = offset + sum(map(len, lines))
+        yield inode, offset, end, lines, False
+        offset = end
+        lines = _next_batch(batches, connection, inode, offset)
 
-    routes = activity_bypass.load_enabled_routes(connection)
+
+def _pipeline_options(connection, capture_status, display_tz):
     with database.report_errors(message="SQLite activity state cannot be read"):
         windows = repository.load_alert_windows(connection)
-    options = {
+    return {
         "detail_mode": capture_status["mode"],
         "selected_clients": capture_status["selectedClients"],
         "alerts_enabled": settings.alerts_enabled(),
@@ -231,11 +301,19 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
         "risk_limits": settings.risk_limits(),
         "display_tz": display_tz,
     }
-    number = 0
-    while lines:
-        number += 1
-        start = offset
-        offset += sum(map(len, lines))
+
+
+def _write_batches(connection, tail, state, clients, foreign_clients, config, capture_status, log, counts, display_tz) -> bool:
+    batches = _access_batches(connection, tail, state)
+    for number, (inode, start, offset, lines, archived) in enumerate(batches, 1):
+        if number == 1:
+            routes = activity_bypass.load_enabled_routes(connection)
+            options = _pipeline_options(connection, capture_status, display_tz)
+            if archived:
+                cutoff = repository.retention_cutoff(settings.retention_days(), display_tz)
+                options["detail_cutoff"] = cutoff.isoformat().replace("+00:00", "Z")
+        if not archived:
+            options.pop("detail_cutoff", None)
         batch = _Counts()
         events = _parse_batch(lines, clients, foreign_clients, config, routes, batch)
         saving_progress = False
@@ -243,7 +321,7 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
             with database.write_transaction(connection):
                 _write_events(connection, events, options, batch)
                 saving_progress = True
-                repository.save_batch_progress(connection, windows, _progress(inode, offset))
+                repository.save_batch_progress(connection, options["window_state"], _progress(inode, offset))
         except Exception as exc:
             previous = "previous batches committed, " if number > 1 else ""
             position = f"in batch {number}; {previous}access log offset remains at byte {start}"
@@ -256,7 +334,6 @@ def _write_batches(connection, tail, state, clients, foreign_clients, config, ca
                 log(f"Activity pipeline write failed {position}: {exc}")
             return False
         counts.include(batch)
-        lines = _next_batch(batches, connection, inode, offset)
     return True
 
 
@@ -283,29 +360,36 @@ def _capture_status(connection):
         return {"mode": "all" if legacy_enabled else DETAIL_MODE_OFF, "selectedClients": []}
 
 
-def _sync(connection, log):
+def _sync(connection, log, *, archives_only=False):
     access_log = paths().access_log
     config = repository.load_json(paths().config, {})
     clients = known_clients(connection, config=config)
     foreign_clients = config_only_clients(config, clients)
-    if not clients and not foreign_clients:
-        return _skip_access_log(connection, log, "No clients found; skipping access log parsing.")
-
+    no_clients = not clients and not foreign_clients
     with database.report_errors(message="SQLite activity state cannot be read"):
         state = sqlite_activity.get_access_log_state(connection)
     counts = _Counts()
     try:
-        with raw_logs.read_access_tail(access_log, state) as tail:
-            if tail is None:
-                reason = f"Access log not found: {access_log}; skipping access log parsing."
-                return _skip_access_log(connection, log, reason)
+        # При пустом списке клиентов не трогаем живой журнал, но подтверждаем
+        # пропущенные строки закрытых поколений и освобождаем их для очистки.
+        source = nullcontext() if archives_only or no_clients else raw_logs.read_access_tail(access_log, state)
+        with source as tail:
             capture_status = _capture_status(connection)
             display_tz = clock.manager_timezone().tz
             if not _write_batches(
                 connection, tail, state, clients, foreign_clients, config, capture_status, log, counts, display_tz,
             ):
                 return 1
+            if archives_only:
+                return 0
+            if no_clients:
+                return _skip_access_log(connection, log, "No clients found; skipping access log parsing.")
+            if tail is None:
+                reason = f"Access log not found: {access_log}; skipping access log parsing."
+                return _skip_access_log(connection, log, reason)
     except raw_logs.AccessLogReadError as exc:
+        if archives_only:
+            raise
         return _skip_access_log(connection, log, f"Cannot read access log: {exc}", failed=True)
     finally:
         # Повтор уже не прочитает пропущенные строки из зафиксированных батчей.

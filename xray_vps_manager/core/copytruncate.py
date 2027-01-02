@@ -63,12 +63,15 @@ class Generation:
             if record.previous >= record.current:
                 raise OSError(f"Invalid log generation order: {path}")
             instant = datetime.min + (record.previous - _GENERATION_BASE) * datetime.resolution
+            stamp = instant.strftime(STAMP_FORMAT)
             try:
-                previous = Generation.read(reference_path(path, instant.strftime(STAMP_FORMAT)))
+                previous = Generation.read(activity_reference_path(path, stamp))
             except FileNotFoundError:
-                # Трафик уже дочитал очередь. Без доказательства замены
-                # оставляем позицию для sync, чтобы не пропустить хвост.
-                return True
+                try:
+                    previous = Generation.read(reference_path(path, stamp))
+                except FileNotFoundError:
+                    # Без доказательства замены оставляем позицию для sync.
+                    return True
             if (previous.current != record.previous or previous.volume != self.volume
                     or previous.inode != self.inode):
                 raise OSError(f"Invalid previous log generation: {path}")
@@ -77,6 +80,14 @@ class Generation:
 
     def matches(self, info) -> bool:
         return (info.st_dev, info.st_ino) == (self.device, self.inode)
+
+    def matches_published_log(self, path: Path, info) -> bool:
+        """После публикации номер тома может измениться у журнала и метки вместе."""
+        if self.inode != info.st_ino:
+            return False
+        if self.volume != info.st_dev:
+            raise OSError(f"Log and generation are on different devices: {path}")
+        return True
 
     def encode(self) -> bytes:
         return _RECORD.pack(self.stamp.encode(), self.device, self.inode, self.previous,
@@ -200,13 +211,7 @@ def require_stable(path: Path) -> None:
 def active_rotation(path: Path, info) -> Generation | None:
     require_stable(path)
     record = last_rotation(path)
-    if record is None or record.inode != info.st_ino:
-        return None
-    # При публикации журнал и маркер находятся на одном томе. После перезагрузки
-    # его номер может измениться у обоих. Для незавершённого armed проверка строже.
-    if record.volume != info.st_dev:
-        raise OSError(f"Log and generation are on different devices: {path}")
-    return record
+    return record if record and record.matches_published_log(path, info) else None
 
 
 def active_generation(path: Path, info) -> int:
@@ -266,17 +271,39 @@ def reference_path(path: Path, stamp: str) -> Path:
     return path.with_name(f".{path.name}.traffic-{stamp}.indexed")
 
 
-def _outputs(path: Path, record: Generation):
+def activity_reference_path(path: Path, stamp: str) -> Path:
+    return path.with_name(f".{path.name}.activity-{stamp}.indexed")
+
+
+def link_exists(path: Path) -> bool:
+    """Ошибка проверки очереди не означает, что архив уже можно удалить."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _outputs(path: Path, record: Generation, *, recovering: bool = False):
     yield "archive.gz", archive_path(path, record.stamp)
     if record.index:
         reference = reference_path(path, record.stamp)
         yield "index", reference.with_suffix(".index")
         yield "record", reference
+        # Два читателя освобождают свои ссылки независимо. Все имена публикуются
+        # в одной фазе prepared, до проверки размера и усечения.
+        activity = activity_reference_path(path, record.stamp)
+        index = activity.with_suffix(".index")
+        if recovering and not link_exists(activity) and not link_exists(index):
+            # До обновления прерванная операция armed имела только очередь трафика.
+            return
+        yield "index", index
+        yield "record", activity
 
 
-def _check_outputs(path: Path, record: Generation, stage: _Stage) -> None:
+def _check_outputs(path: Path, record: Generation, stage: _Stage, *, recovering: bool = False) -> None:
     stage.check()
-    for name, target in _outputs(path, record):
+    for name, target in _outputs(path, record, recovering=recovering):
         if not os.path.samestat(stage.stat(name), target.lstat()):
             raise OSError(f"Changed output of log rotation: {target}")
 
@@ -311,7 +338,7 @@ def _recover_stage(path: Path, stage: _Stage) -> None:
     if "armed" in names:
         record = Generation.read("armed", opener=stage.opener)
         if record != last_rotation(path):
-            _check_outputs(path, record, stage)
+            _check_outputs(path, record, stage, recovering=True)
             info = path.lstat()
             _check_log(path, info)
             if not record.matches(info) or info.st_size >= record.size:
