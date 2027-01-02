@@ -533,6 +533,7 @@ class CopytruncateTests(unittest.TestCase):
         self.assertEqual(self.archives(self.error), [ERROR])
 
     def test_expiry_collects_orphan_index_after_interrupted_queue_cleanup(self):
+        """VIREI-269. Осиротевший индекс убирается только после дочитывания активностью."""
         self.rotate()
         ref, = access_log_files.traffic_archives(self.access)
         archive, = self.access.parent.glob("access.log.*.gz")
@@ -542,6 +543,8 @@ class CopytruncateTests(unittest.TestCase):
         self.assertEqual(raw_logs.prune_rotated_logs(self.access, 1), 0)
         self.assertTrue(index.exists())
         os.utime(archive, (0, 0))
+        self.assertEqual(raw_logs.prune_rotated_logs(self.access, 1), 0)
+        self.assertEqual(sync.sync_activity(self.fail_on_error), 0)
         self.assertEqual(raw_logs.prune_rotated_logs(self.access, 1), 1)
         self.assertFalse(archive.exists())
         self.assertFalse(index.exists())

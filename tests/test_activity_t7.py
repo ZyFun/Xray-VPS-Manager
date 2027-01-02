@@ -216,7 +216,7 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertEqual(self.box.processes.calls, [])
 
     def test_rotation_drains_and_compresses_without_restarting(self):
-        """XR-REV-018 исправлен. Оба открытых файла остаются у Xray без try-restart."""
+        """XR-REV-018 без try-restart. VIREI-269, корзина B: backfill ждёт освобождения очереди активности."""
         self.prepare()
         self.access.write_bytes(ACCESS)
         self.paths.error_log.write_bytes(ERROR)
@@ -237,6 +237,9 @@ class ActivityT7Tests(unittest.TestCase):
         self.assertFalse(list(self.access.parent.glob(".access.log.traffic-*.open")))
         self.assertIn("not due yet", self.cli("rotate-raw-logs", "--due"))
         self.assertEqual(self.box.processes.calls, [])
+        self.cli("backfill", "all", DAY, DAY, "--apply", "--yes",
+                 error="Pending activity archives. Run xray-activity sync before backfill.")
+        self.assertIn("0 parsed", self.cli("sync"))
         self.assertIn("Duplicates: 5", self.cli("backfill", "all", DAY, DAY, "--apply", "--yes"))
 
     def test_backfill_and_report_use_manager_day(self):

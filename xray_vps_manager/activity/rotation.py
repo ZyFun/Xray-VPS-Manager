@@ -115,8 +115,8 @@ def _pre_sync_failed(emit) -> bool:
     if not drain_logs_before_rotation(emit):
         return False
     emit(
-        "WARN: rotating anyway; unread activity and error lines stay in the archives. "
-        "Backfill restores detailed activity only, not counters, alerts or blocklist hits."
+        "WARN: rotating anyway; activity sync will retry archived access lines. "
+        "Unread error lines stay in the archives."
     )
     return True
 

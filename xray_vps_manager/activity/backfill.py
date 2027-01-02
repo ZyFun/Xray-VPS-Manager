@@ -11,8 +11,9 @@ from typing import Any
 
 from xray_vps_manager.activity import bypass as activity_bypass
 from xray_vps_manager.activity import clients as activity_clients
+from xray_vps_manager.activity import raw_logs
 from xray_vps_manager.activity import settings
-from xray_vps_manager.core import clock, copytruncate
+from xray_vps_manager.core import clock
 from xray_vps_manager.core.errors import StateError
 from xray_vps_manager.core.paths import paths
 from xray_vps_manager.db import database
@@ -190,10 +191,9 @@ def run_backfill(
     end: date,
     apply: bool = False,
 ) -> dict[str, Any]:
-    try:
-        copytruncate.require_stable(paths().access_log)
-    except OSError as exc:
-        raise StateError(str(exc)) from exc
+    # Проверка стабильности ротации и очереди едина для просмотра и импорта.
+    if next(raw_logs.activity_archives(paths().access_log), None) is not None:
+        raise StateError("Pending activity archives. Run xray-activity sync before backfill.")
     files = access_log_files()
     display_tz, label = clock.activity_display_timezone(period=(start, end))
     stats: dict[str, Any] = {

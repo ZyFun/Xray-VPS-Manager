@@ -63,7 +63,9 @@ def next_traffic_archive_stamp(path: Path, now: datetime, *others: Path) -> str:
     while True:
         stamp = now.strftime(stamp_format)
         names = [log.with_name(f"{log.name}.{stamp}{suffix}") for log in (path, *others) for suffix in ("", ".gz")]
-        names.append(copytruncate.reference_path(path, stamp).with_suffix(".index"))
+        activity = copytruncate.activity_reference_path(path, stamp)
+        names.extend((copytruncate.reference_path(path, stamp).with_suffix(".index"),
+                      activity, activity.with_suffix(".index")))
         if not any(item.exists() or item.is_symlink() for item in names):
             return stamp
         now += timedelta(microseconds=1)
@@ -102,7 +104,7 @@ def _indexed_archive_path(path: Path, reference: Path) -> Path:
 
 
 def prepare_traffic_archive_removal(path: Path, archive: Path, cutoff: float) -> bool:
-    """Проверить открытый inode и удалить истёкшую служебную ссылку перед gzip."""
+    """Под обеими блокировками сохранить gzip, пока он нужен хотя бы одному читателю."""
     stamp = archive.name.removeprefix(f"{path.name}.").removesuffix(".gz")
     if not re.fullmatch(r"\d{8}-\d{12}Z", stamp) or archive.suffix != ".gz":
         return True
@@ -110,6 +112,16 @@ def prepare_traffic_archive_removal(path: Path, archive: Path, cutoff: float) ->
     if path.with_name(prefix + _ARCHIVE_OPEN).exists():
         return False
     indexed = path.with_name(prefix + _ARCHIVE_INDEXED)
+    activity = copytruncate.activity_reference_path(path, stamp)
+    if copytruncate.link_exists(activity):
+        return False
+    # Если активность закончила первой, её ссылка на индекс отличает новую
+    # пару от старой очереди, которая по-прежнему живёт до срока хранения.
+    activity_index = activity.with_suffix(".index")
+    if copytruncate.link_exists(activity_index):
+        if copytruncate.link_exists(indexed):
+            return False
+        activity_index.unlink()
     if indexed.exists():
         remove_traffic_archive(indexed)
         return True
@@ -202,6 +214,21 @@ class TrafficBatch:
         return partial_through is not None and target[0] == cursor[0] and target[1] <= partial_through
 
 
+def indexed_archive(path: Path, reference: Path, record: copytruncate.Generation) -> IndexedGzip:
+    """Обе очереди указывают на одни и те же inode индекса и gzip."""
+    compressed = copytruncate.archive_path(path, record.stamp)
+    index = reference.with_suffix(".index")
+    try:
+        if index.lstat().st_ino != record.index or compressed.lstat().st_ino != record.compressed:
+            raise OSError(f"Invalid indexed log generation: {reference}")
+        archived = IndexedGzip.from_index(compressed, index)
+    except FileNotFoundError as exc:
+        raise OSError(f"Incomplete indexed log generation: {reference}") from exc
+    if archived.size != record.size or archived.inode != record.compressed:
+        raise OSError(f"Invalid indexed log generation: {reference}")
+    return archived
+
+
 def _traffic_file_info(path: Path, candidate: Path) -> tuple[int, int, IndexedGzip | None] | None:
     try:
         info = candidate.stat()
@@ -213,20 +240,9 @@ def _traffic_file_info(path: Path, candidate: Path) -> tuple[int, int, IndexedGz
         return copytruncate.active_generation(path, info), size, None
     if candidate.suffix == _ARCHIVE_INDEXED:
         record = copytruncate.Generation.read(candidate)
-        compressed = _indexed_archive_path(path, candidate)
-        try:
-            archived = IndexedGzip.from_index(compressed, index)
-            index_inode = index.stat().st_ino
-            compressed_inode = compressed.stat().st_ino
-        except FileNotFoundError as exc:
-            # Отсутствие части очереди не равнозначно отсутствию активного журнала
-            # при выборе владельца счётчика во время удаления подключения.
-            raise OSError(f"Incomplete indexed log generation: {candidate}") from exc
-        if (candidate != copytruncate.reference_path(path, record.stamp)
-                or index_inode != record.index or archived.size != record.size
-                or archived.inode != record.compressed or compressed_inode != record.compressed):
+        if candidate != copytruncate.reference_path(path, record.stamp):
             raise OSError(f"Invalid indexed log generation: {candidate}")
-        return record.previous, record.size, archived
+        return record.previous, record.size, indexed_archive(path, candidate, record)
     # До фиксации индекса и освобождения блоков читается исходный файл.
     if candidate.suffix == _ARCHIVE_SEALED and size == 0 and index.exists():
         archived = IndexedGzip.from_index(_indexed_archive_path(path, candidate), index)
