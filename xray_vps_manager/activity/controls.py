@@ -190,13 +190,14 @@ def set_detail_mode_locked(mode: str) -> bool:
     enabled = mode != DETAIL_MODE_OFF
     message = "Activity enable failed" if mode == DETAIL_MODE_ALL else "Activity detail mode update failed"
     initialized = False
+    start_at_end = mode == DETAIL_MODE_ALL and sync.drain_before_replacement()
     with _settings_change(
         "ACTIVITY_LOGGING_ENABLED", "true" if enabled else "false", message=message,
     ) as (connection, env):
         sqlite_activity.set_detail_mode(connection, mode)
         if mode == DETAIL_MODE_ALL:
             try:
-                initialized = sync.initialize_access_offset(connection)
+                initialized = sync.initialize_access_offset(connection, start_at_end=start_at_end)
             except OSError as exc:
                 raise StateError(f"Cannot read access log position: {exc}") from exc
         metadata = sqlite_activity.get_source_metadata(connection)

@@ -550,6 +550,7 @@ def record_pipeline_event(
     window_state: dict | sqlite_activity.AlertWindows | None,
     risk_limits: dict | None,
     display_tz,
+    detail_cutoff: str | None = None,
 ) -> dict:
     """Все записи события выполняются в транзакции вызывающего. Ошибка прерывает батч."""
     if display_tz is None:
@@ -557,7 +558,11 @@ def record_pipeline_event(
     detail_event_id = None
     if not sqlite_activity.upsert_cached_client_counters(connection, event, display_tz):
         return {"storedDetail": False, "storedAlerts": 0, "storedCounters": False}
-    if should_store_detail_event(event, detail_mode, selected_clients):
+    # Та же граница в UTC, что и при DELETE. Срок подробностей не ограничивает
+    # счётчики, предупреждения и срабатывания блокировок.
+    if (detail_cutoff is None or event["time"] >= detail_cutoff) and should_store_detail_event(
+        event, detail_mode, selected_clients,
+    ):
         detail_event_id = sqlite_activity.add_event(connection, event)
     alert_ids = []
     if alerts_enabled:
